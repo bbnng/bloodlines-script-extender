@@ -1,0 +1,2883 @@
+#include "plugin_manager.h"
+#include "chargen.h"
+#include "menu_sounds.h"
+#include "model_anims.h"
+#include "item_classes.h"
+#include "mod_files.h"
+#include "dialog_content.h"
+#include "game_entities.h"
+#include "npc_ai.h"
+#include "world.h"
+#include "menus.h"
+#include "gameplay_events.h"
+#include "input.h"
+#include "saveload.h"
+#include "patch_registry.h"
+#include "signature.h"
+#include "cvars.h"
+#include "gameplay_events.h"
+#include "items.h"
+#include "game_events.h"
+#include "game_files.h"
+#include "ini_files.h"
+#include "menus.h"
+#include "menu_contents.h"
+#include "camera_sound.h"
+#include "hud_overlay.h"
+#include "models.h"
+#include "appearance.h"
+#include "translations.h"
+#include "frame_stats.h"
+#include "entity_data.h"
+#include "json_files.h"
+#include "shared_db.h"
+#include "damage.h"
+#include "companions.h"
+#include "animation.h"
+#include "draw_callbacks.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+namespace blse {
+namespace {
+// Owners are unique across all managers so log lines can be attributed unambiguously. The last
+// value before the Python owner (~0) is never reached in practice.
+Owner next_owner = 1;
+struct Named { Owner owner; const std::string* name; BLSE_LogFn sink; const bool* crashed; const PluginMeta* meta; };
+std::vector<Named>& named() { static std::vector<Named> v; return v; } // live sessions
+BLSE_LogFn fallback_sink = nullptr;
+}
+
+const char* PluginManager::plugin_name(Owner owner) {
+    for (const auto& n : named()) if (n.owner == owner) return n.name->c_str();
+    return nullptr;
+}
+
+const PluginMeta* PluginManager::own_plugin(const char* name) const {
+    if (!name || !*name) return nullptr;
+    for (const auto& x : sessions_)
+        if (!x->crashed && (!_stricmp(x->meta.name.c_str(), name) || !_stricmp(x->meta.file.c_str(), name))) return &x->meta;
+    return nullptr;
+}
+
+const PluginMeta* PluginManager::find_plugin(const char* name) {
+    if (!name || !*name) return nullptr;
+    for (const auto& n : named()) {
+        if (n.crashed && *n.crashed) continue;
+        if (n.meta && (!_stricmp(n.meta->name.c_str(), name) || !_stricmp(n.meta->file.c_str(), name))) return n.meta;
+    }
+    return nullptr;
+}
+
+void PluginManager::for_each_meta(void (*fn)(const PluginMeta& meta, bool crashed, void* context), void* context) {
+    if (!fn) return;
+    for (const auto& n : named()) if (n.meta) fn(*n.meta, n.crashed && *n.crashed, context);
+}
+
+void PluginManager::for_each_plugin(void (*fn)(const char* name, bool crashed, void* context), void* context) {
+    if (!fn) return;
+    for (const auto& n : named()) fn(n.name->c_str(), n.crashed && *n.crashed, context);
+}
+
+void BLSE_CALL PluginManager::plugin_log(const char* message) {
+    if (!message) return;
+    // current_owner() is 0 on other threads, and the list is only read on the main thread (where it
+    // is also modified), so a plugin logging from its own thread never races with plugin loading.
+    const Owner owner = current_owner();
+    if (owner) for (const auto& n : named()) {
+        if (n.owner != owner) continue;
+        char line[1200];
+        sprintf_s(line, "[%.64s] %.1100s", n.name->c_str(), message);
+        n.sink(line);
+        return;
+    }
+    // Not attributable (another thread, or called outside a BLSE callback).
+    if (fallback_sink) {
+        char line[1200];
+        sprintf_s(line, "[plugin] %.1100s", message);
+        fallback_sink(line);
+    }
+}
+
+PluginManager::~PluginManager() {
+    // Their records go with this manager: global registries must not keep pointers to them (draw,
+    // animation, clan, input and file filters), and their model animations and button sounds go too. Only global
+    // state here: objects passed in (bus, console, HUD, ...) may already be destroyed. In the game the
+    // manager lives as long as the process; this matters for tests.
+    for (const auto& s : sessions_) {
+        draw_remove_owner(s->owner);
+        animation_remove_owner(s->owner);
+        chargen_remove_owner(s->owner);
+        blse::clear_button_sounds(s->owner);
+        model_anims_remove_owner(s->owner);
+        item_classes_remove_owner(s->owner);
+        input_control().remove_owner(s->owner);
+        mod_remove_filters(s->owner);
+    }
+    auto& v = named();
+    v.erase(std::remove_if(v.begin(), v.end(), [this](const Named& n) {
+        for (const auto& s : sessions_) if (s->owner == n.owner) return true;
+        return false;
+    }), v.end());
+    if (fallback_sink == log_) fallback_sink = nullptr;
+}
+const char* describe(LoadResult result) {
+    switch (result) {
+    case LoadResult::loaded: return "loaded";
+    case LoadResult::invalid_path: return "invalid path";
+    case LoadResult::already_loaded: return "already loaded";
+    case LoadResult::open_failed: return "could not be opened (missing dependency or not a 32-bit DLL?)";
+    case LoadResult::entry_missing: return "no BLSE_PluginLoad export; skipped";
+    case LoadResult::rejected: return "declined to load (BLSE_PluginLoad returned 0)";
+    case LoadResult::crashed: return "crashed while loading and was disabled (see the line above)";
+    case LoadResult::refused: return "not loaded (its requirements are not met)";
+    }
+    return "unknown result";
+}
+
+PluginManager::PluginManager(MessageBus& bus, BLSE_LogFn log, HostInfo info, SaveStore* saves, ConsoleRegistry* console,
+                             ScriptHost* scripts)
+    : bus_(bus), log_(log), info_(info), saves_(saves), console_(console), scripts_(scripts), thread_(GetCurrentThreadId()) {
+    fallback_sink = log;
+}
+
+// For host functions documented to work from any thread (translations, frame figures, JSON files:
+// their modules lock themselves).
+PluginManager::Session* PluginManager::any_thread(void* context) {
+    auto* s = static_cast<Session*>(context);
+    return s && !s->crashed ? s : nullptr;
+}
+
+PluginManager::Session* PluginManager::session(void* context) {
+    auto* s = static_cast<Session*>(context);
+    return (s && !s->crashed && s->manager->on_thread()) ? s : nullptr;
+}
+
+void PluginManager::disable(Session& s, const char* where, const Fault& fault, const Checkpoint& before) {
+    before.globals.restore();
+    bus_.restore_depth(before.bus_depth);
+    disable(s, where, fault);
+}
+
+void PluginManager::disable(Session& s, const char* where, const Fault& fault) {
+    if (s.crashed) return;
+    s.crashed = true;
+    ++crashed_;
+    bus_.remove_owner(s.owner);
+    if (console_) console_->clear_handlers(s.owner);
+    if (damage_) damage_->remove_owner(s.owner);
+    if (scripts_) scripts_->remove_functions(s.owner);
+    if (hud_) hud_->remove_owner(s.owner);
+    remove_input_owner(s.owner);
+    animation_remove_owner(s.owner); // b0.5.49: its animation rules and filters
+    chargen_remove_owner(s.owner);   // b0.5.49: its clan rules and filters
+    blse::clear_button_sounds(s.owner); // its button sounds
+    draw_remove_owner(s.owner);      // b0.5.49: its draw and device callbacks
+    model_anims_remove_owner(s.owner); // its model animations (loaded models keep them until reloaded)
+    // Its new item classes stay: they are data and call no plugin code, and items of them may
+    // already be in the world, the inventory and saves; a save holding one crashes the game on load
+    // once the class is gone. They end when the plugin declines to load or its manager goes.
+    if (disciplines_) disciplines_->remove_owner(s.owner);
+    if (dialogs_) dialogs_->remove_owner(s.owner);
+    mod_remove_filters(s.owner);
+    dialog_content().clear(s.owner);
+    input_control().remove_owner(s.owner);
+    remove_menu_labels(s.owner);
+    clear_camera_view_of(s.owner);
+    try { reset_items_of(s.owner); } catch (...) {}
+    forget(s.owner);
+    char what[512];
+    describe_fault(fault, what, sizeof(what));
+    // Inside a BLSE function it called (b0.5.37): say which; if that ran Python, a Python error it
+    // left pending is cleared (the interpreter's frame was put back by the checkpoint).
+    char inside[160] = "";
+    if (fault.host_call) {
+        sprintf_s(inside, " (inside BLSE's %.64s, which it called)", fault.host_call);
+        if (scripts_ && (!std::strcmp(fault.host_call, "python_exec") || !std::strcmp(fault.host_call, "python_eval")) &&
+            scripts_->clear_pending_error())
+            strcat_s(inside, "; a pending Python error was cleared");
+    }
+    char line[1400];
+    sprintf_s(line, "plugin %.64s crashed in %.200s%s: %s. The plugin is disabled (its message handlers, commands, damage "
+                    "filters, Discipline and dialogue filters and Python functions no longer run). The game may be unstable now: save to a new slot and restart.",
+              s.name.c_str(), where, inside, what);
+    log_(line);
+    if (console_) { console_->print(line); console_->print("\n"); }
+}
+
+void PluginManager::forget(Owner owner) {
+    subs_.erase(std::remove_if(subs_.begin(), subs_.end(), [=](const std::unique_ptr<NativeSub>& n) { return n->session->owner == owner; }),
+                subs_.end());
+    // filters_ entries are kept: DamageFilters::run may still hold them in its snapshot.
+}
+
+void PluginManager::deliver(const char* topic, const void* payload, std::size_t size, void* user) {
+    const auto* n = static_cast<const NativeSub*>(user);
+    // Copy first: the callback may unsubscribe, which frees `n`.
+    Session* s = n->session;
+    const BLSE_MessageFn callback = n->callback;
+    void* const data = n->user;
+    if (s->crashed) return;
+    auto call = [&] { callback(topic, payload, size, data); };
+    const Checkpoint before = s->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) {
+        char where[200];
+        sprintf_s(where, "its handler for '%.128s'", topic ? topic : "");
+        s->manager->disable(*s, where, fault, before);
+    }
+}
+
+void BLSE_CALL PluginManager::run_filter(BLSE_Damage* damage, void* user) {
+    const auto* n = static_cast<const NativeFilter*>(user);
+    if (n->session->crashed) return;
+    auto call = [&] { n->filter(damage, n->user); };
+    const Checkpoint before = n->session->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) n->session->manager->disable(*n->session, "its damage filter", fault, before);
+}
+
+uint64_t BLSE_CALL PluginManager::subscribe(void* ctx, const char* topic, BLSE_MessageFn callback, void* user) {
+    HostCallScope host_call_("subscribe");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    if (!callback) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        m.subs_.reserve(m.subs_.size() + 1);
+        auto n = std::make_unique<NativeSub>(NativeSub{callback, user, s, 0});
+        n->id = m.bus_.subscribe(s->owner, topic, deliver, n.get());
+        if (!n->id) return 0;
+        const Subscription id = n->id;
+        m.subs_.push_back(std::move(n));
+        return id;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::unsubscribe(void* ctx, uint64_t token) {
+    HostCallScope host_call_("unsubscribe");
+    auto* s = session(ctx);
+    if (!s || !s->manager->bus_.unsubscribe(s->owner, token)) return 0;
+    auto& subs = s->manager->subs_;
+    subs.erase(std::remove_if(subs.begin(), subs.end(), [=](const std::unique_ptr<NativeSub>& n) { return n->session == s && n->id == token; }),
+               subs.end());
+    return 1;
+}
+
+int BLSE_CALL PluginManager::publish(void* ctx, const char* topic, const void* payload, size_t size) {
+    HostCallScope host_call_("publish");
+    auto* s = session(ctx);
+    if (!s || reserved_topic(topic) || (size && !payload)) return 0;
+    try {
+        const std::string copy(size ? static_cast<const char*>(payload) : "", size); // read here, inside the publisher's call
+        return s->manager->bus_.publish(topic, copy.data(), copy.size()) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::save_set(void* ctx, const char* key, const void* data, size_t size) {
+    HostCallScope host_call_("save_set");
+    auto* s = session(ctx);
+    if (!s || !s->manager->saves_) return 0;
+    try { return s->manager->saves_->set(key, data, size) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::save_get(void* ctx, const char* key, void* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("save_get");
+    auto* s = session(ctx);
+    if (size) *size = 0;
+    if (!s || !s->manager->saves_) return 0;
+    try {
+        std::string value;
+        if (!s->manager->saves_->get(key, value)) return 0;
+        if (size) *size = value.size();
+        if (buffer) std::memcpy(buffer, value.data(), value.size() < capacity ? value.size() : capacity);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::save_set_versioned(void* ctx, const char* key, uint32_t version, const void* data, size_t size) {
+    HostCallScope host_call_("save_set_versioned");
+    auto* s = session(ctx);
+    if (!s || !s->manager->saves_) return 0;
+    try {
+        const std::string vkey = version_key(key);
+        if (vkey.empty()) return 0;
+        if ((data || size) && !save_key_fits_line(vkey.c_str())) return 0; // checked first: the value is not stored without its version
+        SaveStore& store = *s->manager->saves_;
+        if (!data && !size) return store.set(key, nullptr, 0) && store.set_reserved(vkey.c_str(), nullptr, 0) ? 1 : 0;
+        unsigned char v[4];
+        std::memcpy(v, &version, 4);
+        return store.set(key, data, size) && store.set_reserved(vkey.c_str(), v, 4) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::save_get_versioned(void* ctx, const char* key, void* buffer, size_t capacity, size_t* size, uint32_t* version) {
+    HostCallScope host_call_("save_get_versioned");
+    if (version) *version = 0;
+    if (!save_get(ctx, key, buffer, capacity, size)) return 0;
+    auto* s = session(ctx);
+    try {
+        const std::string vkey = version_key(key);
+        std::string v;
+        if (version && !vkey.empty() && s->manager->saves_->get_reserved(vkey.c_str(), v) && v.size() == 4) std::memcpy(version, v.data(), 4);
+    } catch (...) {}
+    return 1;
+}
+
+void PluginManager::run_command(void* user, const CommandArgs& a) {
+    auto* c = static_cast<NativeCommand*>(user);
+    if (c->session->crashed) return;
+    auto call = [&] { c->callback(a.argc, a.argv, a.args, c->user); };
+    const Checkpoint before = c->session->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) {
+        char where[120];
+        sprintf_s(where, "its console command '%.63s'", a.argc > 0 && a.argv[0] ? a.argv[0] : "?");
+        c->session->manager->disable(*c->session, where, fault, before);
+    }
+}
+
+int BLSE_CALL PluginManager::add_command(void* ctx, const char* name, const char* help, BLSE_CommandFn callback, void* user) {
+    HostCallScope host_call_("add_command");
+    auto* s = session(ctx);
+    if (!s || !s->manager->console_ || !callback) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        m.commands_.reserve(m.commands_.size() + 1);
+        auto c = std::make_unique<NativeCommand>(NativeCommand{callback, user, s});
+        const AddCommand r = m.console_->add(s->owner, name, help, run_command, c.get());
+        if (r != AddCommand::ok) {
+            char line[200];
+            sprintf_s(line, "console: command '%.63s' not added: %s", name ? name : "", describe(r));
+            m.log_(line);
+            return 0;
+        }
+        m.commands_.push_back(std::move(c));
+        return 1;
+    } catch (...) { return 0; }
+}
+
+void BLSE_CALL PluginManager::console_print(void* ctx, const char* text) {
+    HostCallScope host_call_("console_print");
+    auto* s = session(ctx);
+    if (s && s->manager->console_ && text) s->manager->console_->print(text);
+}
+
+int BLSE_CALL PluginManager::python_exec(void* ctx, const char* code) {
+    HostCallScope host_call_("python_exec");
+    auto* s = session(ctx);
+    if (!s || !s->manager->scripts_ || !code) return 0;
+    try {
+        switch (s->manager->scripts_->exec(code)) {
+        case ExecResult::ran: return 1;
+        case ExecResult::queued: return 2;
+        case ExecResult::failed: return 0;
+        }
+    } catch (...) {}
+    return 0;
+}
+
+int BLSE_CALL PluginManager::python_eval(void* ctx, const char* expression, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("python_eval");
+    auto* s = session(ctx);
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!s || !s->manager->scripts_ || !expression) return 0;
+    try {
+        std::string value;
+        if (!s->manager->scripts_->eval(expression, value)) return 0;
+        if (size) *size = value.size();
+        if (buffer && capacity) {
+            const size_t n = value.size() < capacity - 1 ? value.size() : capacity - 1;
+            std::memcpy(buffer, value.data(), n);
+            buffer[n] = 0;
+        }
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::add_damage_filter(void* ctx, BLSE_DamageFilterFn filter, void* user) {
+    HostCallScope host_call_("add_damage_filter");
+    auto* s = session(ctx);
+    if (!s || !s->manager->damage_) return 0;
+    if (!filter) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        m.filters_.reserve(m.filters_.size() + 1);
+        auto n = std::make_unique<NativeFilter>(NativeFilter{filter, user, s});
+        if (!m.damage_->add(s->owner, run_filter, n.get())) return 0;
+        m.filters_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::add_python_function(void* ctx, const char* name, const char* help, BLSE_PythonFunctionFn fn, void* user) {
+    HostCallScope host_call_("add_python_function");
+    auto* s = session(ctx);
+    if (!s || !s->manager->scripts_ || !fn) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        m.functions_.reserve(m.functions_.size() + 1);
+        auto n = std::make_unique<NativePyFunction>(NativePyFunction{fn, user, s, name ? name : ""});
+        const AddFunction r = m.scripts_->add_function(s->owner, name, help, call_function, n.get());
+        if (r != AddFunction::ok) {
+            char line[220];
+            sprintf_s(line, "python: function '%.63s' not added: %s", name ? name : "", describe(r));
+            m.log_(line);
+            return 0;
+        }
+        m.functions_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::list_inventory(void* ctx, const char* name, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("list_inventory");
+    auto* s = session(ctx);
+    if (size) *size = 0;
+    if (!s || !s->manager->inventory_) return 0;
+    try {
+        std::vector<std::string> items;
+        if (!s->manager->inventory_(name ? name : "", items)) return 0;
+        std::string all;
+        for (const auto& i : items) all.append(i).push_back('\0');
+        if (size) *size = all.size();
+        if (buffer && capacity) std::memcpy(buffer, all.data(), all.size() < capacity ? all.size() : capacity);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::add_discipline_filter(void* ctx, BLSE_DisciplineFilterFn filter, void* user) {
+    HostCallScope host_call_("add_discipline_filter");
+    auto* s = session(ctx);
+    if (!s || !s->manager->disciplines_ || !filter) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        m.discipline_filters_.reserve(m.discipline_filters_.size() + 1);
+        auto n = std::make_unique<NativeDisciplineFilter>(NativeDisciplineFilter{filter, user, s});
+        if (!m.disciplines_->add(s->owner, run_discipline_filter, n.get())) return 0;
+        m.discipline_filters_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+
+void BLSE_CALL PluginManager::run_discipline_filter(BLSE_Discipline* d, void* user) {
+    const auto* n = static_cast<const NativeDisciplineFilter*>(user);
+    if (n->session->crashed) return;
+    auto call = [&] { n->filter(d, n->user); };
+    const Checkpoint before = n->session->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) n->session->manager->disable(*n->session, "its Discipline filter", fault, before);
+}
+
+int BLSE_CALL PluginManager::add_dialog_filter(void* ctx, BLSE_DialogFilterFn filter, void* user) {
+    HostCallScope host_call_("add_dialog_filter");
+    auto* s = session(ctx);
+    if (!s || !s->manager->dialogs_ || !filter) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        m.dialog_filters_.reserve(m.dialog_filters_.size() + 1);
+        auto n = std::make_unique<NativeDialogFilter>(NativeDialogFilter{filter, user, s});
+        if (!m.dialogs_->add_filter(s->owner, run_dialog_filter, n.get())) return 0;
+        m.dialog_filters_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+
+void BLSE_CALL PluginManager::run_dialog_filter(BLSE_DialogLine* d, void* user) {
+    const auto* n = static_cast<const NativeDialogFilter*>(user);
+    if (n->session->crashed) return;
+    auto call = [&] { n->filter(d, n->user); };
+    const Checkpoint before = n->session->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) n->session->manager->disable(*n->session, "its dialogue filter", fault, before);
+}
+
+int BLSE_CALL PluginManager::hud_set(void* ctx, const char* id, const char* text, float x, float y, uint32_t color, int size) {
+    HostCallScope host_call_("hud_set");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_) return 0;
+    try { return s->manager->hud_->set(s->owner, id, text, x, y, color, size) == HudSet::ok ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::hud_remove(void* ctx, const char* id) {
+    HostCallScope host_call_("hud_remove");
+    auto* s = session(ctx);
+    return s && s->manager->hud_ && s->manager->hud_->remove(s->owner, id) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::hud_box(void* ctx, const char* id, float x, float y, float w, float h, uint32_t color, uint32_t border) {
+    HostCallScope host_call_("hud_box");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_) return 0;
+    try { return s->manager->hud_->set_box(s->owner, id, x, y, w, h, color, border) == HudSet::ok ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::hud_image(void* ctx, const char* id, const char* material, float x, float y, float w, float h, uint32_t color) {
+    HostCallScope host_call_("hud_image");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_) return 0;
+    try { return s->manager->hud_->set_image(s->owner, id, material, x, y, w, h, color) == HudSet::ok ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::hud_clickable(void* ctx, const char* id, int clickable) {
+    HostCallScope host_call_("hud_clickable");
+    auto* s = session(ctx);
+    return s && s->manager->hud_ && s->manager->hud_->set_clickable(s->owner, id, clickable != 0) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::hud_cursor(void* ctx, int on) {
+    HostCallScope host_call_("hud_cursor");
+    auto* s = session(ctx);
+    return s && set_cursor_mode(s->owner, on != 0) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::key_state(void* ctx, const char* key) {
+    HostCallScope host_call_("key_state");
+    auto* s = session(ctx);
+    const int k = s && key ? key_from_name(key) : -1;
+    return k < 0 ? -1 : blse::key_state(k);
+}
+
+int BLSE_CALL PluginManager::key_binding(void* ctx, const char* key, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("key_binding");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    auto* s = session(ctx);
+    const int k = s && key ? key_from_name(key) : -1;
+    std::string binding;
+    try { if (k < 0 || !blse::key_binding(k, binding)) return 0; } catch (...) { return 0; }
+    if (size) *size = binding.size();
+    if (buffer && capacity) {
+        const std::size_t n = (std::min)(binding.size(), capacity - 1);
+        std::memcpy(buffer, binding.data(), n);
+        buffer[n] = '\0';
+    }
+    return 1;
+}
+
+int BLSE_CALL PluginManager::block_key(void* ctx, const char* key, int blocked) {
+    HostCallScope host_call_("block_key");
+    auto* s = session(ctx);
+    const int k = s && key ? key_from_name(key) : -1;
+    if (k < 0 || !input_available()) return 0;
+    try { key_blocks().set(s->owner, k, blocked != 0); } catch (...) { return 0; }
+    return 1;
+}
+
+int BLSE_CALL PluginManager::hud_input(void* ctx, const char* id, float x, float y, float w, float h, const char* text, int size,
+                                       int max_chars, uint32_t background, uint32_t border, uint32_t text_color) {
+    HostCallScope host_call_("hud_input");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_) return 0;
+    try { return s->manager->hud_->set_input(s->owner, id, x, y, w, h, text, size, max_chars, background, border, text_color) == HudSet::ok ? 1 : 0; }
+    catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::hud_focus(void* ctx, const char* id) {
+    HostCallScope host_call_("hud_focus");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_) return 0;
+    HudOverlay& hud = *s->manager->hud_;
+    if (!id || !*id) {
+        const HudElement* f = hud.focused();
+        if (f && f->owner == s->owner) hud.clear_focus(); // only its own
+        return 1;
+    }
+    return hud.focus(s->owner, id) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::hud_input_text(void* ctx, const char* id, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("hud_input_text");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    auto* s = session(ctx);
+    const HudElement* e = s && s->manager->hud_ ? s->manager->hud_->find(s->owner, id) : nullptr;
+    if (!e || e->kind != HudKind::input) return 0;
+    std::string text;
+    try { text = narrow(e->text); } catch (...) { return 0; }
+    if (size) *size = text.size();
+    if (buffer && capacity) {
+        const std::size_t n = (std::min)(text.size(), capacity - 1);
+        std::memcpy(buffer, text.data(), n);
+        buffer[n] = 0;
+    }
+    return 1;
+}
+
+int BLSE_CALL PluginManager::hud_align(void* ctx, const char* id, int align) {
+    HostCallScope host_call_("hud_align");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_ || align < 0 || align > 2) return 0;
+    return s->manager->hud_->set_align(s->owner, id, static_cast<HudAlign>(align)) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::hud_size(void* ctx, const char* id, float* w, float* h) {
+    HostCallScope host_call_("hud_size");
+    auto* s = session(ctx);
+    float fw = 0, fh = 0;
+    if (!s || !s->manager->hud_ || !s->manager->hud_->size_of(s->owner, id, fw, fh)) return 0;
+    if (w) *w = fw;
+    if (h) *h = fh;
+    return 1;
+}
+
+int BLSE_CALL PluginManager::press_key(void* ctx, const char* key, int mode) {
+    HostCallScope host_call_("press_key");
+    auto* s = session(ctx);
+    const int k = s && key ? key_from_name(key) : -1;
+    return k >= 0 && blse::press_key(k, mode, s->owner) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::show_text(void* ctx, const char* text, int kind) {
+    HostCallScope host_call_("show_text");
+    auto* s = session(ctx);
+    if (!s || !s->manager->text_ || !text || kind < BLSE_TEXT_CONSOLE || kind > BLSE_TEXT_CENTER) return 0;
+    return s->manager->text_(static_cast<TextKind>(kind), text) ? 1 : 0;
+}
+
+bool PluginManager::call_function(void* user, const std::vector<ScriptValue>& args, ScriptValue& result, std::string& error) {
+    auto* n = static_cast<NativePyFunction*>(user);
+    Session* s = n->session;
+    if (s->crashed) { error = "its plugin was disabled after a crash"; return false; }
+    std::vector<BLSE_Value> in(args.size());
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const ScriptValue& a = args[i];
+        BLSE_Value& v = in[i];
+        switch (a.type) {
+        case ScriptValue::none: v.type = BLSE_VALUE_NONE; break;
+        case ScriptValue::integer: v.type = BLSE_VALUE_INT; v.i = static_cast<int32_t>(a.i); break;
+        case ScriptValue::real: v.type = BLSE_VALUE_FLOAT; v.f = a.f; break;
+        case ScriptValue::string: v.type = BLSE_VALUE_STRING; v.s = a.s.c_str(); v.size = a.s.size(); break;
+        }
+    }
+    BLSE_Value out = {};
+    out.type = BLSE_VALUE_NONE;
+    int returned = 0;
+    ScriptValue copy;
+    // The result is copied inside the guard: a bad string pointer from the plugin is its crash.
+    auto call = [&] {
+        returned = n->fn(in.data(), static_cast<int>(in.size()), &out, n->user);
+        switch (out.type) {
+        case BLSE_VALUE_INT: copy.type = ScriptValue::integer; copy.i = out.i; break;
+        case BLSE_VALUE_FLOAT: copy.type = ScriptValue::real; copy.f = out.f; break;
+        case BLSE_VALUE_STRING: copy.type = ScriptValue::string; if (out.s) copy.s.assign(out.s, out.size); break;
+        default: copy.type = ScriptValue::none; break;
+        }
+    };
+    Fault fault;
+    bool ok;
+    {
+        OwnerScope scope(s->owner);
+        const Checkpoint inside = s->manager->checkpoint();
+        ok = guarded(call, fault);
+        if (!ok) { inside.globals.restore(); s->manager->bus_.restore_depth(inside.bus_depth); }
+    }
+    if (!ok) {
+        char where[120];
+        sprintf_s(where, "its Python function '%.63s'", n->name.c_str());
+        s->manager->disable(*s, where, fault);
+        error = "its plugin crashed and was disabled (see the BLSE log)";
+        return false;
+    }
+    if (!returned) {
+        error = copy.type == ScriptValue::string ? copy.s : std::string();
+        return false;
+    }
+    result = std::move(copy);
+    return true;
+}
+
+LoadResult PluginManager::load(const std::wstring& path, DWORD* system_error) {
+    if (system_error) *system_error = ERROR_SUCCESS;
+    const bool drive = path.size() >= 4 && iswalpha(path[0]) && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/');
+    if (!on_thread() || !drive || !log_ || next_owner >= ~static_cast<Owner>(0) - 1) return LoadResult::invalid_path;
+    std::vector<wchar_t> full(32768);
+    const DWORD count = GetFullPathNameW(path.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
+    if (!count || count >= full.size()) {
+        if (system_error) *system_error = count ? ERROR_INSUFFICIENT_BUFFER : GetLastError();
+        return LoadResult::invalid_path;
+    }
+    std::wstring normalized(full.data());
+    if (std::any_of(paths_.begin(), paths_.end(), [&](const std::wstring& p) { return _wcsicmp(p.c_str(), normalized.c_str()) == 0; }))
+        return LoadResult::already_loaded;
+    // Reserve first so recording a successful load cannot fail after plugin code ran.
+    paths_.reserve(paths_.size() + 1);
+    sessions_.reserve(sessions_.size() + 1);
+    auto& live = named();
+    live.reserve(live.size() + 1);
+    const std::size_t slash = normalized.find_last_of(L"\\/");
+    std::wstring stem = normalized.substr(slash == std::wstring::npos ? 0 : slash + 1);
+    if (stem.size() > 4 && !_wcsicmp(stem.c_str() + stem.size() - 4, L".dll")) stem.resize(stem.size() - 4);
+    char name[256];
+    if (!WideCharToMultiByte(CP_UTF8, 0, stem.c_str(), -1, name, sizeof(name), nullptr, nullptr)) strcpy_s(name, "plugin");
+    auto s = std::make_unique<Session>(Session{this, next_owner++, name});
+    HMODULE module = LoadLibraryExW(normalized.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!module) { if (system_error) *system_error = GetLastError(); return LoadResult::open_failed; }
+    auto entry = reinterpret_cast<BLSE_PluginLoadFn>(GetProcAddress(module, "BLSE_PluginLoad"));
+    if (!entry) { FreeLibrary(module); return LoadResult::entry_missing; }
+    // Its declared information and requirements (b0.5.26), checked against the plugins loaded so far.
+    {
+        std::string error;
+        if (!read_plugin_info(reinterpret_cast<const BLSE_PluginInfo*>(GetProcAddress(module, "BLSE_Plugin")), s->name, s->meta, error)) {
+            last_reason_ = "its BLSE_Plugin information is invalid: " + error;
+            FreeLibrary(module);
+            return LoadResult::refused;
+        }
+        last_reason_ = check_blse_requirement(s->meta, info_.version);
+        if (last_reason_.empty() && own_plugin(s->meta.name.c_str())) last_reason_ = "a plugin named '" + s->meta.name + "' is already loaded";
+        for (const auto& d : s->meta.dependencies) {
+            if (!last_reason_.empty()) break;
+            const PluginMeta* dep = own_plugin(d.name.c_str());
+            if (!dep) last_reason_ = "needs the plugin '" + d.name + "', which is not loaded";
+            else if (!d.min_version.empty() && compare_versions(dep->version.c_str(), d.min_version.c_str()) < 0)
+                last_reason_ = "needs '" + d.name + "' " + d.min_version + " or newer (loaded: " + (dep->version.empty() ? std::string("no version") : dep->version) + ")";
+        }
+        if (!last_reason_.empty()) { FreeLibrary(module); return LoadResult::refused; }
+    }
+    live.push_back({s->owner, &s->name, log_, &s->crashed, &s->meta});
+    s->api = {sizeof(BLSE_HostAPI), BLSE_API_VERSION, plugin_log, s.get(), subscribe, unsubscribe, publish,
+              info_.version, info_.build_profile, save_set, save_get, add_command, console_print,
+              python_exec, python_eval, add_damage_filter, add_python_function, list_inventory, show_text,
+              hud_set, hud_remove, add_discipline_filter, add_dialog_filter, hud_box, hud_image, hud_clickable,
+              hud_cursor, key_state, key_binding, block_key, press_key, hud_input, hud_focus, hud_input_text, hud_align, hud_size,
+              save_set_versioned, save_get_versioned, plugin_version, list_plugins, hud_valign, control_state,
+              add_task, player_target, hook_function, hook_call, hook_pointer, unhook, find_pattern,
+              cvar_get, cvar_set, item_info, list_items, add_input_filter,
+              open_menus, menu_panels, menu_set_text, menu_set_visible, menu_move, camera_get, camera_set, play_sound, stop_sound,
+              menu_set_image, menu_press, menu_command, menu_add_label, menu_remove, camera_view, play_sound_at, play_sound_on,
+              stop_sound_on, sound_length, menu_add_button, menu_add_image, camera_override,
+              combat_npcs, item_set, item_reset, cvar_list, read_file, find_files, item_files,
+              window_create, window_show, window_remove, menu_add_text_entry, hud_multiline, hud_hint,
+              menu_set_colors, menu_set_font, menu_reset_style, menu_set_hint, ini_get, ini_set, menu_set_border,
+              bone_names, bone_position, model_scale, set_model_scale, translate, translation_language, frame_stats,
+              entity_data_set, entity_data_get, entity_data_keys, entity_data_find, entity_position, find_entities, json_get, json_set,
+              damage_entity, entity_velocity, push_entity, fix_state, console_command, db_get, db_set, translate_text,
+              fire_input, set_relationship, relationship, set_enemy, npc_enemy, start_schedule, npc_schedule, npc_state,
+              move_npc, follow_npc, npc_senses, set_npc_sense, npc_leader,
+              spawn_entity, teleport_entity, give_item, remove_item, item_count, equip_item, drop_item, move_item,
+              menu_add_checkbox, menu_add_slider, menu_add_dropdown, menu_add_progress, menu_add_list, menu_list_add,
+              menu_list_clear, menu_value, menu_set_value, menu_set_items, menu_block, hud_in_menus,
+              bone_transform, set_bone_transform, reset_bones, modified_bones, flex_names, flex_value, set_flex, release_flex,
+              entity_skin, set_entity_skin, body_groups, set_body_group, render_color, set_render_color, set_render_mode,
+              set_entity_material, model_materials, entity_materials,
+              provide_file, add_file_filter, add_map_filter, list_mods, mod_file_owner,
+              add_dialog, extend_dialog, add_dialog_reply, set_keyvalue,
+              set_companion, list_companions, block_companion_map, npc_conditions, npc_weapon, mod_info,
+              hud_line, hud_polygon, hud_rotate, hud_font,
+              list_sequences, lookup_sequence, play_animation, stop_animation, animation_state, set_animation_rule,
+              add_animation_filter, activity_id, activity_name, screen_size, set_chargen_clan_rule, add_chargen_clan_filter,
+              set_button_sound, clear_button_sounds, play_ui_sound,
+              add_draw_callback, remove_draw_callback, d3d9_device, add_device_callback,
+              add_model_animations, model_animations, add_item_class, list_item_classes};
+    const BLSE_HostAPI* api = &s->api;
+    int accepted = 0;
+    bool ok = true;
+    Fault fault;
+    try {
+        OwnerScope scope(s->owner);
+        const Checkpoint inside = checkpoint();
+        auto call = [&] { accepted = entry(api); };
+        ok = guarded(call, fault);
+        if (!ok) { inside.globals.restore(); bus_.restore_depth(inside.bus_depth); }
+        if (!ok && fault.code == cpp_exception_code) { ok = true; accepted = 0; } // a C++ exception: declined (unloaded)
+    } catch (...) { accepted = 0; }
+    if (!ok) {
+        // Keep the DLL and the session: its code may already run elsewhere (threads, hooks) and may
+        // still hold the context, which host functions now refuse.
+        disable(*s, "BLSE_PluginLoad", fault);
+        paths_.push_back(std::move(normalized));
+        sessions_.push_back(std::move(s));
+        return LoadResult::crashed;
+    }
+    if (!accepted) {
+        bus_.remove_owner(s->owner);
+        forget(s->owner);
+        live.pop_back();
+        if (console_) console_->clear_handlers(s->owner); // its commands must not call into the unloaded DLL
+        if (damage_) damage_->remove_owner(s->owner);
+        if (scripts_) scripts_->remove_functions(s->owner);
+        if (hud_) hud_->remove_owner(s->owner);
+        remove_input_owner(s->owner);
+        animation_remove_owner(s->owner);
+        chargen_remove_owner(s->owner); // its clan filters point at clan_filters_ records erased below
+        blse::clear_button_sounds(s->owner);
+        draw_remove_owner(s->owner);    // b0.5.49: its draw and device callbacks (records erased below)
+        model_anims_remove_owner(s->owner);
+        item_classes_remove_owner(s->owner);
+        if (disciplines_) disciplines_->remove_owner(s->owner);
+        if (dialogs_) dialogs_->remove_owner(s->owner);
+        mod_remove_filters(s->owner);
+        dialog_content().clear(s->owner);
+        // Drop the trampoline records too: they point at this session, which ends here.
+        const Session* gone = s.get();
+        auto mine = [gone](const auto& record) { return record->session == gone; };
+        commands_.erase(std::remove_if(commands_.begin(), commands_.end(), mine), commands_.end());
+        filters_.erase(std::remove_if(filters_.begin(), filters_.end(), mine), filters_.end());
+        discipline_filters_.erase(std::remove_if(discipline_filters_.begin(), discipline_filters_.end(), mine), discipline_filters_.end());
+        dialog_filters_.erase(std::remove_if(dialog_filters_.begin(), dialog_filters_.end(), mine), dialog_filters_.end());
+        text_filters_.erase(std::remove_if(text_filters_.begin(), text_filters_.end(), mine), text_filters_.end());
+        functions_.erase(std::remove_if(functions_.begin(), functions_.end(), mine), functions_.end());
+        input_control().remove_owner(s->owner);
+        remove_menu_labels(s->owner);
+        clear_camera_view_of(s->owner);
+        try { reset_items_of(s->owner); } catch (...) {}
+        input_filters_.erase(std::remove_if(input_filters_.begin(), input_filters_.end(), mine), input_filters_.end());
+        animation_filters_.erase(std::remove_if(animation_filters_.begin(), animation_filters_.end(), mine), animation_filters_.end());
+        clan_filters_.erase(std::remove_if(clan_filters_.begin(), clan_filters_.end(), mine), clan_filters_.end());
+        draws_.erase(std::remove_if(draws_.begin(), draws_.end(), mine), draws_.end());
+        device_listeners_.erase(std::remove_if(device_listeners_.begin(), device_listeners_.end(), mine), device_listeners_.end());
+        // Its game patches go too: they would jump into the unloaded DLL.
+        if (const std::size_t undone = undo_patches(s->owner)) {
+            char line[200];
+            sprintf_s(line, "plugin %.100s: %u game patch(es) undone (it declined to load)", s->name.c_str(), static_cast<unsigned>(undone));
+            log_(line);
+        }
+        {
+            // Tasks it queued while loading would call into the unloaded DLL.
+            std::lock_guard<std::mutex> lock(tasks_lock_);
+            tasks_.erase(std::remove_if(tasks_.begin(), tasks_.end(), [gone](const Task& t) { return t.session == gone; }), tasks_.end());
+        }
+        FreeLibrary(module);
+        return LoadResult::rejected;
+    }
+    paths_.push_back(std::move(normalized));
+    sessions_.push_back(std::move(s));
+    ++loaded_;
+    return LoadResult::loaded;
+}
+
+void PluginManager::load_directory(const std::wstring& directory) {
+    std::wstring base = directory;
+    if (!base.empty() && base.back() != L'\\' && base.back() != L'/') base += L'\\';
+    WIN32_FIND_DATAW data = {};
+    HANDLE search = FindFirstFileW((base + L"*.dll").c_str(), &data);
+    if (search == INVALID_HANDLE_VALUE) return;
+    std::vector<std::wstring> names;
+    do { if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(data.cFileName); } while (FindNextFileW(search, &data));
+    FindClose(search);
+    std::sort(names.begin(), names.end(), [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
+    // Read every plugin's declared information first, without running its code (the image is mapped
+    // without DllMain or imports and released again), to order dependencies before dependents.
+    std::vector<PluginMeta> metas(names.size());
+    std::vector<std::string> invalid(names.size());
+    std::vector<std::string> utf8(names.size());
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        char u[1024];
+        if (!WideCharToMultiByte(CP_UTF8, 0, names[i].c_str(), -1, u, sizeof(u), nullptr, nullptr)) strcpy_s(u, "<unprintable name>");
+        utf8[i] = u;
+        std::string stem = u;
+        if (stem.size() > 4 && !_stricmp(stem.c_str() + stem.size() - 4, ".dll")) stem.resize(stem.size() - 4);
+        metas[i].file = metas[i].name = stem;
+        HMODULE peek = LoadLibraryExW((base + names[i]).c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+        if (!peek) continue; // load() reports why
+        std::string error;
+        if (!read_plugin_info(reinterpret_cast<const BLSE_PluginInfo*>(GetProcAddress(peek, "BLSE_Plugin")), stem, metas[i], error))
+            invalid[i] = "its BLSE_Plugin information is invalid: " + error;
+        FreeLibrary(peek);
+    }
+    std::vector<std::size_t> order;
+    std::vector<std::string> refused;
+    plan_load_order(metas, info_.version, order, refused);
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const std::string& why = !invalid[i].empty() ? invalid[i] : refused[i];
+        if (why.empty()) continue;
+        char line[1400];
+        sprintf_s(line, "plugin %.300s: not loaded: %.1000s", utf8[i].c_str(), why.c_str());
+        log_(line);
+    }
+    for (const std::size_t i : order) {
+        if (!invalid[i].empty()) continue;
+        DWORD error = ERROR_SUCCESS;
+        const LoadResult result = load(base + names[i], &error);
+        const PluginMeta* meta = result == LoadResult::loaded ? own_plugin(metas[i].name.c_str()) : nullptr;
+        char line[1400];
+        if (error != ERROR_SUCCESS) sprintf_s(line, "plugin %.300s: %s (Windows error %lu)", utf8[i].c_str(), describe(result), error);
+        else if (result == LoadResult::refused) sprintf_s(line, "plugin %.300s: not loaded: %.1000s", utf8[i].c_str(), last_reason_.c_str());
+        else if (meta && meta->declared)
+            sprintf_s(line, "plugin %.300s: loaded (%.63s %.31s%s%.120s)", utf8[i].c_str(), meta->name.c_str(),
+                      meta->version.empty() ? "(no version)" : meta->version.c_str(), meta->author.empty() ? "" : " by ", meta->author.c_str());
+        else sprintf_s(line, "plugin %.300s: %s", utf8[i].c_str(), describe(result));
+        log_(line);
+    }
+}
+
+namespace {
+void copy_out(const std::string& text, char* buffer, size_t capacity, size_t* size) {
+    if (size) *size = text.size();
+    if (buffer && capacity) {
+        const std::size_t n = text.size() < capacity - 1 ? text.size() : capacity - 1;
+        std::memcpy(buffer, text.data(), n);
+        buffer[n] = 0;
+    }
+}
+}
+
+// Any thread: the context is the plugin's own session (valid for the process lifetime).
+int BLSE_CALL PluginManager::add_task(void* ctx, BLSE_TaskFn task, void* user) {
+    auto* s = static_cast<Session*>(ctx);
+    if (!s || !task || s->crashed) return 0;
+    try {
+        std::lock_guard<std::mutex> lock(s->manager->tasks_lock_);
+        if (s->manager->tasks_.size() >= 4096) return 0;
+        s->manager->tasks_.push_back({s, task, user});
+    } catch (...) { return 0; }
+    return 1;
+}
+
+std::size_t PluginManager::queued_tasks() {
+    std::lock_guard<std::mutex> lock(tasks_lock_);
+    return tasks_.size();
+}
+
+void PluginManager::run_tasks() {
+    if (!on_thread()) return;
+    std::vector<Task> batch;
+    try {
+        std::lock_guard<std::mutex> lock(tasks_lock_);
+        if (tasks_.empty()) return;
+        batch.swap(tasks_); // tasks added while these run wait for the next frame
+    } catch (...) { return; }
+    for (const Task& t : batch) {
+        if (t.session->crashed) continue;
+        auto call = [&] { t.fn(t.user); };
+        Fault fault;
+        bool ok;
+        {
+            OwnerScope scope(t.session->owner);
+            const Checkpoint inside = checkpoint();
+            ok = guarded(call, fault);
+            if (!ok) { inside.globals.restore(); bus_.restore_depth(inside.bus_depth); }
+        }
+        if (!ok) disable(*t.session, "a main-thread task", fault);
+    }
+}
+
+int BLSE_CALL PluginManager::player_target(void* ctx, int kind, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("player_target");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx) || kind < 0 || kind > 3) return 0;
+    TargetInfo t;
+    try {
+        if (!blse::player_target(static_cast<TargetKind>(kind), t)) return 0;
+        copy_out(target_payload(t), buffer, capacity, size);
+    } catch (...) { return 0; }
+    return 1;
+}
+
+int BLSE_CALL PluginManager::hud_valign(void* ctx, const char* id, int valign) {
+    HostCallScope host_call_("hud_valign");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_ || valign < 0 || valign > 2) return 0;
+    return s->manager->hud_->set_valign(s->owner, id, static_cast<HudVAlign>(valign)) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::control_state(void* ctx, const char* command) {
+    HostCallScope host_call_("control_state");
+    if (!session(ctx) || !input_available()) return -1;
+    return control_active(command) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::plugin_version(void* ctx, const char* name, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("plugin_version");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    const PluginMeta* meta = find_plugin(name);
+    if (!meta) return 0;
+    try { copy_out(meta->version, buffer, capacity, size); } catch (...) { return 0; }
+    return 1;
+}
+
+int BLSE_CALL PluginManager::list_plugins(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("list_plugins");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::string all;
+        for_each_meta([](const PluginMeta& m, bool crashed, void* context) {
+            if (crashed) return;
+            auto& out = *static_cast<std::string*>(context);
+            if (!out.empty()) out.push_back('\n');
+            out += m.name;
+            out.push_back(' ');
+            out += m.version;
+        }, &all);
+        copy_out(all, buffer, capacity, size);
+    } catch (...) { return 0; }
+    return 1;
+}
+
+// ---------------------------------------------------------------- Hooks for plugins (b0.5.28)
+namespace {
+// "engine.dll+0x1234" or the plain address, for log lines.
+std::string where_is(const void* address) {
+    char out[160];
+    HMODULE module = nullptr;
+    char name[MAX_PATH] = {};
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<const char*>(address), &module) && module && GetModuleFileNameA(module, name, sizeof(name))) {
+        const char* file = std::strrchr(name, '\\');
+        sprintf_s(out, "%.100s+0x%x", file ? file + 1 : name,
+                  static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(address) - reinterpret_cast<std::uintptr_t>(module)));
+    } else {
+        sprintf_s(out, "0x%08x", static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(address)));
+    }
+    return out;
+}
+// Copies `n` bytes from possibly unreadable memory; false if it faults.
+bool read_bytes(const void* from, void* to, std::size_t n) {
+    __try { std::memcpy(to, from, n); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// True if a plugin's call or pointer patch is still what it wrote. BLSE chains its own
+// pointer hooks over whatever is in a slot (game events), so a slot can hold BLSE's hook on top of a
+// plugin's: writing the plugin's original back would silently remove BLSE's.
+bool still_written(const Patch& p) {
+    if (p.patched.empty()) return true; // nothing recorded: undone as before
+    unsigned char now[16];
+    return p.patched.size() <= sizeof(now) && read_bytes(reinterpret_cast<const void*>(p.address), now, p.patched.size()) &&
+           std::memcmp(now, p.patched.data(), p.patched.size()) == 0;
+}
+// Matches of a pattern in a module's executable sections: 0, 1 (`found` set) or 2 (more); -1 if
+// the image cannot be read.
+int scan_code(const std::uint8_t* base, const std::uint8_t* bytes, const std::uint8_t* mask, std::size_t n, const std::uint8_t*& found) {
+    int matches = 0;
+    __try {
+        auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+        const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+        for (unsigned i = 0; i < nt->FileHeader.NumberOfSections && matches < 2; ++i, ++section) {
+            if (!(section->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+            const Match r = find_unique(base + section->VirtualAddress, section->Misc.VirtualSize, bytes, mask, n);
+            if (r.status == MatchStatus::unique) { found = base + section->VirtualAddress + r.offset; ++matches; }
+            else if (r.status == MatchStatus::ambiguous) matches = 2;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+    return matches;
+}
+// "8B 0D ?? ?? 8B 01" -> bytes and mask (0xFF exact, 0 wildcard); false if malformed.
+bool parse_pattern(const char* text, std::vector<std::uint8_t>& bytes, std::vector<std::uint8_t>& mask) {
+    bytes.clear();
+    mask.clear();
+    if (!text) return false;
+    auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    for (const char* s = text; *s;) {
+        if (*s == ' ' || *s == '\t') { ++s; continue; }
+        if (s[0] == '?') {
+            bytes.push_back(0);
+            mask.push_back(0);
+            s += s[1] == '?' ? 2 : 1;
+            continue;
+        }
+        const int hi = hex(s[0]), lo = s[1] ? hex(s[1]) : -1;
+        if (hi < 0 || lo < 0) return false;
+        bytes.push_back(static_cast<std::uint8_t>(hi * 16 + lo));
+        mask.push_back(0xFF);
+        s += 2;
+        if (bytes.size() > 256) return false;
+    }
+    return !bytes.empty();
+}
+}
+
+void PluginManager::log_patch(const Session& s, const char* what, const void* address, const char* result) {
+    char line[400];
+    sprintf_s(line, "plugin %.100s: %s at %.160s: %.100s", s.name.c_str(), what, where_is(address).c_str(), result);
+    log_(line);
+}
+
+int BLSE_CALL PluginManager::hook_function(void* ctx, void* target, const unsigned char* expected, size_t size, void* detour, void** original) {
+    HostCallScope host_call_("hook_function");
+    auto* s = session(ctx);
+    if (original) *original = nullptr;
+    if (!s || s->crashed || !target || !expected || !detour || !original || size < 5 || size > 16) return BLSE_HOOK_INVALID;
+    try {
+        PluginManager& m = *s->manager;
+        for (auto it = m.hooks_.begin(); it != m.hooks_.end(); ++it) { // the same plugin hooking the same function again: the first hook
+            if (it->session != s || it->hook->target() != target) continue;
+            // Hooked anew only when the original bytes are back (an engine restart loaded the DLL again at
+            // the same address); with another hook on top of it, the first one still runs through that.
+            unsigned char now[16];
+            const bool back = !it->hook->in_place() && read_bytes(target, now, size) && std::memcmp(now, expected, size) == 0;
+            if (!back) { *original = it->hook->original(); return BLSE_HOOK_OK; }
+            it->hook->uninstall(); // writes nothing (not in place); drops the old record
+            m.hooks_.erase(it);
+            break;
+        }
+        auto hook = std::make_unique<InlineHook>();
+        const HookResult r = hook->install(target, expected, size, detour, s->owner, s->meta.name.c_str());
+        if (r == HookResult::installed) {
+            *original = hook->original();
+            m.hooks_.push_back({s, std::move(hook)});
+            m.log_patch(*s, "hooked a function", target, "ok");
+            return BLSE_HOOK_OK;
+        }
+        if (r == HookResult::conflict) {
+            const std::string why = "refused: it overlaps a patch of " + hook->conflict();
+            m.log_patch(*s, "hook", target, why.c_str());
+            return BLSE_HOOK_CONFLICT;
+        }
+        m.log_patch(*s, "hook", target, describe(r));
+        if (r == HookResult::bytes_differ) return BLSE_HOOK_BYTES_DIFFER;
+        if (r == HookResult::bad_arguments) return BLSE_HOOK_INVALID;
+        return BLSE_HOOK_FAILED;
+    } catch (...) { return BLSE_HOOK_FAILED; }
+}
+
+int BLSE_CALL PluginManager::hook_call(void* ctx, void* call_site, void* detour, void** original) {
+    HostCallScope host_call_("hook_call");
+    auto* s = session(ctx);
+    if (original) *original = nullptr;
+    if (!s || s->crashed || !call_site || !detour || !original) return BLSE_HOOK_INVALID;
+    auto* site = static_cast<unsigned char*>(call_site);
+    unsigned char code[5];
+    if (!read_bytes(site, code, 5)) return BLSE_HOOK_INVALID;
+    // Its own call hook here already: the call now goes to its earlier detour, so the original is
+    // the target recorded when it first hooked (else the new detour would call itself).
+    if (const Patch* mine = patch_registry().overlapping(reinterpret_cast<std::uintptr_t>(site), 5))
+        if (mine->owner == s->owner && mine->address == reinterpret_cast<std::uintptr_t>(site) && mine->kind == PatchKind::call &&
+            mine->original.size() == 5)
+            std::memcpy(code, mine->original.data(), 5);
+    if (code[0] != 0xE8) { s->manager->log_patch(*s, "call hook", site, "not a call instruction"); return BLSE_HOOK_BYTES_DIFFER; }
+    std::int32_t rel = 0;
+    std::memcpy(&rel, code + 1, 4);
+    try {
+        Patch p;
+        p.address = reinterpret_cast<std::uintptr_t>(site);
+        p.size = 5;
+        p.owner = s->owner;
+        p.kind = PatchKind::call;
+        p.label = s->meta.name;
+        p.original.assign(code, code + 5);
+        unsigned char patched[5] = {0xE8};
+        const std::int32_t to_detour = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(detour) - reinterpret_cast<std::intptr_t>(site + 5));
+        std::memcpy(patched + 1, &to_detour, 4);
+        p.patched.assign(patched, patched + 5);
+        std::string conflict;
+        const bool again = patch_registry().overlapping(p.address, 5) != nullptr; // its own (others conflict below)
+        if (again) patch_registry().release(p.address, s->owner); // recorded anew with what is written now
+        if (!patch_registry().claim(p, &conflict)) {
+            s->manager->log_patch(*s, "call hook", site, ("refused: it overlaps a patch of " + conflict).c_str());
+            return BLSE_HOOK_CONFLICT;
+        }
+        if (!write_protected(site, patched, 5)) {
+            if (!again) patch_registry().release(p.address, s->owner);
+            return BLSE_HOOK_FAILED;
+        }
+        *original = site + 5 + rel;
+        s->manager->log_patch(*s, "hooked a call", site, "ok");
+        return BLSE_HOOK_OK;
+    } catch (...) { return BLSE_HOOK_FAILED; }
+}
+
+int BLSE_CALL PluginManager::hook_pointer(void* ctx, void** slot, void* detour, void** original) {
+    HostCallScope host_call_("hook_pointer");
+    auto* s = session(ctx);
+    if (original) *original = nullptr;
+    if (!s || s->crashed || !slot || !detour || !original) return BLSE_HOOK_INVALID;
+    void* old = nullptr;
+    if (!read_bytes(slot, &old, sizeof(old))) return BLSE_HOOK_INVALID;
+    // Its own pointer hook here already: the original is the pointer recorded the first time.
+    if (const Patch* mine = patch_registry().overlapping(reinterpret_cast<std::uintptr_t>(slot), sizeof(void*)))
+        if (mine->owner == s->owner && mine->address == reinterpret_cast<std::uintptr_t>(slot) && mine->kind == PatchKind::pointer &&
+            mine->original.size() == sizeof(old))
+            std::memcpy(&old, mine->original.data(), sizeof(old));
+    try {
+        Patch p;
+        p.address = reinterpret_cast<std::uintptr_t>(slot);
+        p.size = sizeof(void*);
+        p.owner = s->owner;
+        p.kind = PatchKind::pointer;
+        p.label = s->meta.name;
+        p.original.assign(reinterpret_cast<const unsigned char*>(&old), reinterpret_cast<const unsigned char*>(&old) + sizeof(old));
+        p.patched.assign(reinterpret_cast<const unsigned char*>(&detour), reinterpret_cast<const unsigned char*>(&detour) + sizeof(detour));
+        std::string conflict;
+        const bool again = patch_registry().overlapping(p.address, sizeof(void*)) != nullptr;
+        if (again) patch_registry().release(p.address, s->owner); // recorded anew with what is written now
+        if (!patch_registry().claim(p, &conflict)) {
+            s->manager->log_patch(*s, "pointer hook", slot, ("refused: it overlaps a patch of " + conflict).c_str());
+            return BLSE_HOOK_CONFLICT;
+        }
+        if (!write_protected(slot, &detour, sizeof(detour))) {
+            if (!again) patch_registry().release(p.address, s->owner);
+            return BLSE_HOOK_FAILED;
+        }
+        *original = old;
+        s->manager->log_patch(*s, "hooked a pointer", slot, "ok");
+        return BLSE_HOOK_OK;
+    } catch (...) { return BLSE_HOOK_FAILED; }
+}
+
+int BLSE_CALL PluginManager::unhook(void* ctx, void* target) {
+    HostCallScope host_call_("unhook");
+    auto* s = session(ctx);
+    if (!s || !target) return 0;
+    PluginManager& m = *s->manager;
+    for (auto it = m.hooks_.begin(); it != m.hooks_.end(); ++it) {
+        if (it->session != s || it->hook->target() != target) continue;
+        const bool ok = it->hook->uninstall();
+        if (ok) m.hooks_.erase(it); // the trampoline itself stays allocated
+        if (ok) m.log_patch(*s, "removed its hook", target, "ok");
+        return ok ? 1 : 0;
+    }
+    Patch p;
+    const auto address = reinterpret_cast<std::uintptr_t>(target);
+    const Patch* found = patch_registry().overlapping(address, 1);
+    if (!found || found->owner != s->owner || found->address != address || found->kind == PatchKind::inline_hook) return 0;
+    p = *found;
+    if (!still_written(p)) { // another hook was put over it (BLSE chains): writing back would remove that one too
+        patch_registry().release(address, s->owner);
+        m.log_patch(*s, "unhook", target, "left in place: another hook now goes through it");
+        return 0;
+    }
+    if (!write_protected(target, p.original.data(), p.original.size())) return 0;
+    patch_registry().release(address, s->owner);
+    m.log_patch(*s, "removed its hook", target, "ok");
+    return 1;
+}
+
+std::size_t PluginManager::undo_patches(Owner owner) {
+    std::size_t undone = 0;
+    for (auto it = hooks_.begin(); it != hooks_.end();) {
+        if (it->session->owner != owner) { ++it; continue; }
+        if (it->hook->uninstall()) ++undone;
+        it = hooks_.erase(it);
+    }
+    for (const Patch& p : patch_registry().owned_by(owner)) {
+        if (p.kind == PatchKind::inline_hook || p.original.empty()) continue;
+        if (still_written(p) && write_protected(reinterpret_cast<void*>(p.address), p.original.data(), p.original.size())) ++undone;
+        patch_registry().release(p.address, owner);
+    }
+    return undone;
+}
+
+int BLSE_CALL PluginManager::find_pattern(void* ctx, const char* module, const char* pattern, void** address) {
+    HostCallScope host_call_("find_pattern");
+    if (address) *address = nullptr;
+    if (!session(ctx) || !address) return BLSE_HOOK_INVALID;
+    std::vector<std::uint8_t> bytes, mask;
+    try { if (!parse_pattern(pattern, bytes, mask)) return BLSE_HOOK_INVALID; } catch (...) { return BLSE_HOOK_INVALID; }
+    bool any_exact = false;
+    for (const auto b : mask) any_exact = any_exact || b != 0;
+    if (!any_exact) return BLSE_HOOK_INVALID;
+    HMODULE m = GetModuleHandleA(module); // NULL: the exe
+    if (!m) return BLSE_HOOK_INVALID;
+    const std::uint8_t* found = nullptr;
+    const int matches = scan_code(reinterpret_cast<const std::uint8_t*>(m), bytes.data(), mask.data(), bytes.size(), found);
+    if (matches < 0) return BLSE_HOOK_INVALID;
+    if (matches != 1) return matches; // 0 none, 2 several: a longer pattern is needed
+    *address = const_cast<std::uint8_t*>(found);
+    return 1;
+}
+// ---------------------------------------------------------------- Cvars, items, input filters (b0.5.29)
+int BLSE_CALL PluginManager::cvar_get(void* ctx, const char* name, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("cvar_get");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    try {
+        CvarInfo info;
+        if (!blse::cvar_get(name, info)) return 0;
+        copy_out(info.value, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::cvar_set(void* ctx, const char* name, const char* value) {
+    HostCallScope host_call_("cvar_set");
+    if (!session(ctx)) return 0;
+    return blse::cvar_set(name, value) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::item_info(void* ctx, const char* classname, BLSE_ItemInfo* out) {
+    HostCallScope host_call_("item_info");
+    if (!session(ctx) || !out || out->struct_size < sizeof(BLSE_ItemInfo)) return 0;
+    try {
+        ItemInfo info;
+        if (!blse::item_info(classname, info) && !item_file_info(classname, info)) return 0; // b0.5.35: also unloaded items
+        strncpy_s(out->name, info.name.c_str(), _TRUNCATE);
+        strncpy_s(out->type, info.type.c_str(), _TRUNCATE);
+        strncpy_s(out->model, info.model.c_str(), _TRUNCATE);
+        strncpy_s(out->description, info.description.c_str(), _TRUNCATE);
+        out->price = info.price;
+        out->sell_price = info.sell_price;
+        out->weight = info.weight;
+        out->flags = info.flags;
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::list_items(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("list_items");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::string all;
+        for (const auto& c : item_classes()) {
+            if (!all.empty()) all.push_back('\n');
+            all += c;
+        }
+        copy_out(all, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::add_input_filter(void* ctx, BLSE_InputFilterFn filter, void* user) {
+    HostCallScope host_call_("add_input_filter");
+    auto* s = session(ctx);
+    if (!s || s->crashed || !filter) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        m.input_filters_.reserve(m.input_filters_.size() + 1);
+        auto n = std::make_unique<NativeInputFilter>(NativeInputFilter{filter, user, s});
+        if (!input_control().add_filter(s->owner, run_input_filter, n.get())) return 0;
+        m.input_filters_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+
+void BLSE_CALL PluginManager::run_input_filter(BLSE_Input* input, void* user) {
+    const auto* n = static_cast<const NativeInputFilter*>(user);
+    if (n->session->crashed) return;
+    auto call = [&] { n->filter(input, n->user); };
+    const Checkpoint before = n->session->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) n->session->manager->disable(*n->session, "its input filter", fault, before);
+}
+// ---------------------------------------------------------------- Menus' contents, camera, sounds (b0.5.30)
+int BLSE_CALL PluginManager::open_menus(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("open_menus");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::string all;
+        for (const auto& n : open_screen_names()) {
+            if (!all.empty()) all.push_back('\n');
+            all += n;
+        }
+        copy_out(all, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::menu_panels(void* ctx, const char* screen, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("menu_panels");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<MenuPanel> panels;
+        if (!blse::menu_panels(screen, panels)) return 0;
+        std::string all;
+        char numbers[96];
+        // The separators cannot appear inside a field (a label's text could hold them).
+        auto field = [&all](const std::string& v) {
+            for (char c : v) all.push_back(c == '\x1e' || c == '\x1f' ? ' ' : c);
+        };
+        for (const auto& p : panels) {
+            if (!all.empty()) all.push_back('\x1e');
+            field(p.path);
+            all.push_back('\x1f');
+            field(p.cls);
+            sprintf_s(numbers, "\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f%d\x1f", p.visible ? 1 : 0, p.x, p.y, p.w, p.h, p.label ? 1 : 0);
+            all += numbers;
+            field(p.text);
+            all.push_back('\x1f');
+            field(p.kind);
+            all.push_back('\x1f');
+            field(p.image);
+            all.push_back('\x1f');
+            field(p.command);
+        }
+        copy_out(all, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::menu_set_text(void* ctx, const char* screen, const char* path, const char* text) {
+    HostCallScope host_call_("menu_set_text");
+    if (!session(ctx) || !text) return 0;
+    return blse::menu_set_text(screen, path, text) == MenuResult::ok ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::menu_set_visible(void* ctx, const char* screen, const char* path, int visible) {
+    HostCallScope host_call_("menu_set_visible");
+    if (!session(ctx)) return 0;
+    return blse::menu_set_visible(screen, path, visible != 0) == MenuResult::ok ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::menu_move(void* ctx, const char* screen, const char* path, int x, int y, int w, int h) {
+    HostCallScope host_call_("menu_move");
+    if (!session(ctx)) return 0;
+    return blse::menu_move(screen, path, x, y, w, h) == MenuResult::ok ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::camera_get(void* ctx, int* third_person, int* fov) {
+    HostCallScope host_call_("camera_get");
+    if (!session(ctx)) return 0;
+    const int third = camera_third_person(), degrees = player_fov();
+    if (third_person) *third_person = third;
+    if (fov) *fov = degrees;
+    return third >= 0 || degrees >= 0 ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::camera_set(void* ctx, int third_person, int fov) {
+    HostCallScope host_call_("camera_set");
+    if (!session(ctx)) return 0;
+    bool ok = true;
+    if (third_person >= 0) ok = set_camera_third_person(third_person != 0) && ok;
+    if (fov >= 0) ok = set_player_fov(fov) && ok;
+    return ok ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::play_sound(void* ctx, const char* file, float volume, int pitch) {
+    HostCallScope host_call_("play_sound");
+    if (!session(ctx)) return 0;
+    return blse::play_sound(file, volume, pitch) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::stop_sound(void* ctx, const char* file) {
+    HostCallScope host_call_("stop_sound");
+    if (!session(ctx)) return 0;
+    return blse::stop_sound(file) ? 1 : 0;
+}
+
+// ---------------------------------------------------------------- More menus, camera view, positional sounds (b0.5.31)
+int BLSE_CALL PluginManager::menu_set_image(void* ctx, const char* screen, const char* path, const char* image) {
+    HostCallScope host_call_("menu_set_image");
+    if (!session(ctx)) return 0;
+    return blse::menu_set_image(screen, path, image) == MenuResult::ok ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::menu_press(void* ctx, const char* screen, const char* path) {
+    HostCallScope host_call_("menu_press");
+    if (!session(ctx)) return 0;
+    return blse::menu_press(screen, path) == MenuResult::ok ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::menu_command(void* ctx, const char* screen, const char* path, const char* command) {
+    HostCallScope host_call_("menu_command");
+    if (!session(ctx)) return 0;
+    return blse::menu_command(screen, path, command) == MenuResult::ok ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::menu_add_label(void* ctx, const char* screen, const char* parent_path, const char* name, const char* text,
+                                            int x, int y, int w, int h) {
+    HostCallScope host_call_("menu_add_label");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_add_label(s->owner, screen, parent_path, name, text, x, y, w, h) == MenuResult::ok ? 1 : 0; }
+    catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::menu_remove(void* ctx, const char* screen, const char* path) {
+    HostCallScope host_call_("menu_remove");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    return blse::menu_remove(s->owner, screen, path) == MenuResult::ok ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::camera_view(void* ctx, float origin[3], float angles[3]) {
+    HostCallScope host_call_("camera_view");
+    if (!session(ctx) || !origin || !angles) return 0;
+    float o[3], a[3];
+    if (!blse::camera_view(o, a)) return 0;
+    for (int i = 0; i < 3; ++i) { origin[i] = o[i]; angles[i] = a[i]; }
+    return 1;
+}
+
+int BLSE_CALL PluginManager::play_sound_at(void* ctx, const char* file, const float origin[3], float volume, int pitch, float attenuation) {
+    HostCallScope host_call_("play_sound_at");
+    if (!session(ctx) || !origin) return 0;
+    const float o[3] = {origin[0], origin[1], origin[2]};
+    return blse::play_sound_at(file, o, volume, pitch, attenuation) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::play_sound_on(void* ctx, const char* file, uint32_t entity, float volume, int pitch, float attenuation) {
+    HostCallScope host_call_("play_sound_on");
+    if (!session(ctx)) return 0;
+    return blse::play_sound_on(file, static_cast<int>(entity & 0x1fff), volume, pitch, attenuation) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::stop_sound_on(void* ctx, const char* file, uint32_t entity) {
+    HostCallScope host_call_("stop_sound_on");
+    if (!session(ctx)) return 0;
+    return blse::stop_sound(file, static_cast<int>(entity & 0x1fff)) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::sound_length(void* ctx, const char* file, float* seconds) {
+    HostCallScope host_call_("sound_length");
+    if (seconds) *seconds = 0;
+    if (!session(ctx)) return 0;
+    const double length = blse::sound_length(file);
+    if (length < 0) return 0;
+    if (seconds) *seconds = static_cast<float>(length);
+    return 1;
+}
+
+// ---------------------------------------------------------------- Added buttons and images, camera override (b0.5.32)
+int BLSE_CALL PluginManager::menu_add_button(void* ctx, const char* screen, const char* parent_path, const char* name, const char* text,
+                                             int x, int y, int w, int h) {
+    HostCallScope host_call_("menu_add_button");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_add_button(s->owner, screen, parent_path, name, text, x, y, w, h) == MenuResult::ok ? 1 : 0; }
+    catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::menu_add_image(void* ctx, const char* screen, const char* parent_path, const char* name, const char* image,
+                                            int x, int y, int w, int h) {
+    HostCallScope host_call_("menu_add_image");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_add_image(s->owner, screen, parent_path, name, image, x, y, w, h) == MenuResult::ok ? 1 : 0; }
+    catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::camera_override(void* ctx, const float* origin, const float* angles) {
+    HostCallScope host_call_("camera_override");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    if (!origin && !angles) { clear_camera_view_of(s->owner); return 1; } // only its own
+    return set_camera_view(s->owner, origin, angles) ? 1 : 0;
+}
+
+// ---------------------------------------------------------------- NPC fights, item changes (b0.5.33)
+int BLSE_CALL PluginManager::combat_npcs(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("combat_npcs");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx) || !level_running()) return 0;
+    try {
+        std::string all;
+        char number[16];
+        auto field = [&all](const std::string& v) {
+            for (char c : v) all.push_back(c == '' || c == '' ? ' ' : c);
+        };
+        for (const auto& f : blse::combat_npcs()) {
+            if (!all.empty()) all.push_back('');
+            sprintf_s(number, "%u", static_cast<unsigned>(f.npc));
+            all += number;
+            all.push_back('');
+            field(f.npc_class);
+            all.push_back('');
+            field(f.npc_name);
+            all.push_back('');
+            sprintf_s(number, "%u", static_cast<unsigned>(f.target));
+            all += number;
+            all.push_back('');
+            field(f.target_class);
+            all.push_back('');
+            field(f.target_name);
+        }
+        copy_out(all, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::item_set(void* ctx, const char* classname, const char* field, const char* value) {
+    HostCallScope host_call_("item_set");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try {
+        const int r = blse::set_item(s->owner, classname, field, value);
+        return r == 1 ? 1 : r == 0 ? 2 : 0;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::item_reset(void* ctx, const char* classname) {
+    HostCallScope host_call_("item_reset");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::reset_item(s->owner, classname) ? 1 : 0; } catch (...) { return 0; }
+}
+
+// ---------------------------------------------------------------- Settings, files, items not loaded yet (b0.5.35)
+namespace {
+std::string joined(const std::vector<std::string>& names) {
+    std::string all;
+    for (const auto& n : names) {
+        if (!all.empty()) all.push_back('\n');
+        all += n;
+    }
+    return all;
+}
+}
+
+int BLSE_CALL PluginManager::cvar_list(void* ctx, int commands, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("cvar_list");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx) || !cvar_list_available()) return 0;
+    try { copy_out(joined(cvar_names(commands != 0)), buffer, capacity, size); return 1; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::read_file(void* ctx, const char* path, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("read_file");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::string text;
+        if (!read_game_file(path, text, 4u << 20)) return 0;
+        copy_out(text, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::find_files(void* ctx, const char* wildcard, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("find_files");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<std::string> names;
+        if (!find_game_files(wildcard, names)) return 0;
+        copy_out(joined(names), buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+// ---------------------------------------------------------------- Windows and text fields (b0.5.36)
+int BLSE_CALL PluginManager::window_create(void* ctx, const char* name, const char* title, int x, int y, int w, int h) {
+    HostCallScope host_call_("window_create");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::window_create(s->owner, name, title, x, y, w, h) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::window_show(void* ctx, const char* name, int visible) {
+    HostCallScope host_call_("window_show");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    return blse::window_show(s->owner, name, visible != 0) == MenuResult::ok ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::window_remove(void* ctx, const char* name) {
+    HostCallScope host_call_("window_remove");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::window_remove(s->owner, name) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::menu_add_text_entry(void* ctx, const char* screen, const char* parent_path, const char* name, const char* text,
+                                                 int x, int y, int w, int h, int multiline) {
+    HostCallScope host_call_("menu_add_text_entry");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_add_text_entry(s->owner, screen, parent_path, name, text, x, y, w, h, multiline != 0) == MenuResult::ok ? 1 : 0; }
+    catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::hud_multiline(void* ctx, const char* id, int multiline) {
+    HostCallScope host_call_("hud_multiline");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_) return 0;
+    return s->manager->hud_->set_multiline(s->owner, id, multiline != 0) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::hud_hint(void* ctx, const char* id, const char* hint) {
+    HostCallScope host_call_("hud_hint");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_) return 0;
+    try { return s->manager->hud_->set_hint(s->owner, id, hint) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::item_files(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("item_files");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx) || !game_files_available()) return 0;
+    try { copy_out(joined(blse::item_files()), buffer, capacity, size); return 1; } catch (...) { return 0; }
+}
+
+// ---------------------------------------------------------------- Restyling, settings files (b0.5.37)
+int BLSE_CALL PluginManager::menu_set_colors(void* ctx, const char* screen, const char* path, const char* fg, const char* bg) {
+    HostCallScope host_call_("menu_set_colors");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    std::uint32_t f = 0, b = 0;
+    if ((fg && !parse_color(fg, f)) || (bg && !parse_color(bg, b))) return 0;
+    try { return blse::menu_set_colors(s->owner, screen, path, fg ? &f : nullptr, bg ? &b : nullptr) == MenuResult::ok ? 1 : 0; }
+    catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::menu_set_font(void* ctx, const char* screen, const char* path, const char* face, int size, int weight) {
+    HostCallScope host_call_("menu_set_font");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_set_font(s->owner, screen, path, face, size, weight) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::menu_set_border(void* ctx, const char* screen, const char* path, int visible) {
+    HostCallScope host_call_("menu_set_border");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_set_border(s->owner, screen, path, visible != 0) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::menu_reset_style(void* ctx, const char* screen, const char* path) {
+    HostCallScope host_call_("menu_reset_style");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_reset_style(s->owner, screen, path) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::menu_set_hint(void* ctx, const char* screen, const char* path, const char* hint) {
+    HostCallScope host_call_("menu_set_hint");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_set_hint(s->owner, screen, path, hint ? hint : "") == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::ini_get(void* ctx, const char* mod, const char* section, const char* key, char* buffer, size_t capacity,
+                                     size_t* size) {
+    HostCallScope host_call_("ini_get");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::string value;
+        if (!blse::ini_get(mod, section, key, value)) return 0;
+        copy_out(value, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::ini_set(void* ctx, const char* mod, const char* section, const char* key, const char* value) {
+    HostCallScope host_call_("ini_set");
+    if (!session(ctx)) return 0;
+    try { return blse::ini_set(mod, section, key, value) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::bone_names(void* ctx, uint32_t entity, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("bone_names");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<std::string> names;
+        if (!blse::bone_names(entity, names)) return 0;
+        std::string text;
+        for (const auto& n : names) { text += n; text += '\n'; }
+        copy_out(text, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::bone_position(void* ctx, uint32_t entity, const char* bone, float* origin, float* angles) {
+    HostCallScope host_call_("bone_position");
+    if (!session(ctx) || !origin || !angles) return 0;
+    try {
+        float o[3], a[3];
+        if (!blse::bone_position(entity, bone, o, a)) return 0;
+        for (int i = 0; i < 3; ++i) { origin[i] = o[i]; angles[i] = a[i]; }
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::model_scale(void* ctx, uint32_t entity, float* scale, unsigned* parts) {
+    HostCallScope host_call_("model_scale");
+    if (parts) *parts = 0;
+    if (!session(ctx) || !scale) return 0;
+    float v = 0;
+    unsigned p = 0;
+    try { if (!blse::model_scale(entity, v, &p)) return 0; } catch (...) { return 0; }
+    *scale = v;
+    if (parts) *parts = p;
+    return 1;
+}
+
+int BLSE_CALL PluginManager::set_model_scale(void* ctx, uint32_t entity, float scale, unsigned parts) {
+    HostCallScope host_call_("set_model_scale");
+    if (!session(ctx)) return 0;
+    try { return blse::set_model_scale(entity, scale, parts) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::translate(void* ctx, const char* mod, const char* key, char* buffer, size_t capacity, size_t* size) {
+    // Any thread (documented): no HostCallScope, which is the main thread's.
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!any_thread(ctx)) return 0;
+    try {
+        std::string text;
+        if (!blse::translate(mod, key, text)) return 0;
+        copy_out(text, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::translation_language(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    // Any thread (documented): no HostCallScope, which is the main thread's.
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!any_thread(ctx)) return 0;
+    try { copy_out(blse::translation_language(), buffer, capacity, size); return 1; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::frame_stats(void* ctx, BLSE_FrameStats* out) {
+    // Any thread (documented): no HostCallScope, which is the main thread's.
+    if (!any_thread(ctx) || !out || out->struct_size < sizeof(BLSE_FrameStats)) return 0;
+    FrameStats f;
+    if (!blse::frame_stats(f)) return 0;
+    out->fps = f.fps;
+    out->last_ms = f.last_ms;
+    out->average_ms = f.average_ms;
+    out->worst_ms = f.worst_ms;
+    out->frames = f.frames;
+    return 1;
+}
+
+int BLSE_CALL PluginManager::entity_data_set(void* ctx, uint32_t entity, const char* key, const char* value) {
+    HostCallScope host_call_("entity_data_set");
+    if (!session(ctx)) return 0;
+    try {
+        if (!value) return blse::entity_data_set(entity, key, nullptr) ? 1 : 0;
+        const std::string typed = std::string("s:") + value;
+        return blse::entity_data_set(entity, key, &typed) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::entity_data_get(void* ctx, uint32_t entity, const char* key, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("entity_data_get");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::string typed;
+        if (!blse::entity_data_get(entity, key, typed)) return 0;
+        copy_out(typed.size() >= 2 ? typed.substr(2) : std::string(), buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::entity_data_keys(void* ctx, uint32_t entity, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("entity_data_keys");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<std::string> keys;
+        if (!blse::entity_data_keys(entity, keys)) return 0;
+        std::string text;
+        for (const auto& k : keys) { text += k; text += '\n'; }
+        copy_out(text, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::entity_data_find(void* ctx, const char* key, uint32_t* handles, size_t capacity, size_t* count) {
+    HostCallScope host_call_("entity_data_find");
+    if (count) *count = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<std::uint32_t> found;
+        if (!blse::entity_data_find(key, found)) return 0;
+        if (count) *count = found.size();
+        for (std::size_t k = 0; handles && k < found.size() && k < capacity; ++k) handles[k] = found[k];
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::entity_position(void* ctx, uint32_t entity, float* origin) {
+    HostCallScope host_call_("entity_position");
+    if (!session(ctx) || !origin) return 0;
+    float o[3];
+    if (!blse::entity_position(entity, o)) return 0;
+    for (int k = 0; k < 3; ++k) origin[k] = o[k];
+    return 1;
+}
+
+int BLSE_CALL PluginManager::find_entities(void* ctx, const float* center, float radius, const char* classname, unsigned flags, uint32_t* handles,
+                                           size_t capacity, size_t* count) {
+    HostCallScope host_call_("find_entities");
+    if (count) *count = 0;
+    if (!session(ctx) || !center) return 0;
+    try {
+        const float c[3] = {center[0], center[1], center[2]};
+        std::vector<FoundEntity> found;
+        if (!blse::find_entities(c, radius, classname ? classname : "", flags & 7u, 512, found)) return 0;
+        if (count) *count = found.size();
+        for (std::size_t k = 0; handles && k < found.size() && k < capacity; ++k) handles[k] = found[k].handle;
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::json_get(void* ctx, const char* file, const char* path, char* buffer, size_t capacity, size_t* size) {
+    // Any thread (documented): no HostCallScope, which is the main thread's.
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!any_thread(ctx) || !file) return 0;
+    try {
+        Json doc;
+        std::string error;
+        if (blse::json_read_file(file, doc, error) != JsonRead::ok) return 0;
+        const Json* at = json_path_get(doc, path ? path : "");
+        if (!at) return 0;
+        std::string text = json_dump(*at, false);
+        copy_out(text, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::json_set(void* ctx, const char* file, const char* path, const char* json) {
+    // Any thread (documented): no HostCallScope, which is the main thread's.
+    if (!any_thread(ctx) || !file || !valid_json_name(file) || !json_path_valid(path ? path : "")) return 0;
+    try {
+        Json doc;
+        std::string error;
+        if (blse::json_read_file(file, doc, error) == JsonRead::invalid) return 0;
+        if (!json) {
+            json_path_remove(doc, path ? path : "");
+        } else {
+            Json v;
+            if (!json_parse(json, v, error) || json_depth(v) > json_max_value_depth || !json_path_set(doc, path ? path : "", v)) return 0;
+        }
+        return blse::json_write_file(file, doc, true) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::damage_entity(void* ctx, uint32_t entity, float amount, uint32_t attacker, int type_bits) {
+    HostCallScope host_call_("damage_entity");
+    if (!session(ctx) || !(amount >= 0) || amount > 1000000.0f) return 0;
+    void* victim = const_cast<void*>(entity_from_ref(entity));
+    void* from = attacker == BLSE_NO_ENTITY ? nullptr : const_cast<void*>(entity_from_ref(attacker));
+    if (!victim || (attacker != BLSE_NO_ENTITY && !from)) return 0;
+    return deal_damage(victim, from, amount, type_bits) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::entity_velocity(void* ctx, uint32_t entity, float* velocity) {
+    HostCallScope host_call_("entity_velocity");
+    if (!session(ctx) || !velocity) return 0;
+    float v[3];
+    if (!blse::entity_velocity(entity, v)) return 0;
+    for (int k = 0; k < 3; ++k) velocity[k] = v[k];
+    return 1;
+}
+
+int BLSE_CALL PluginManager::push_entity(void* ctx, uint32_t entity, const float* velocity, int add) {
+    HostCallScope host_call_("push_entity");
+    if (!session(ctx) || !velocity) return 0;
+    const float v[3] = {velocity[0], velocity[1], velocity[2]};
+    return blse::push_entity(entity, v, add != 0) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::fix_state(void*, const char*) {
+    return -1; // b0.5.49: BLSE applies no game fixes (they belong to a separate fixes mod)
+}
+
+int BLSE_CALL PluginManager::console_command(void* ctx, const char* line) {
+    HostCallScope host_call_("console_command");
+    auto* s = session(ctx);
+    if (!s || !line) return 0;
+    return s->manager->console_ && s->manager->console_->execute(line) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::db_get(void* ctx, const char* path, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("db_get");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx) || !path) return 0;
+    try {
+        Json v;
+        if (!blse::db_get(path, v)) return 0;
+        copy_out(json_dump(v, false), buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::db_set(void* ctx, const char* path, const char* json) {
+    HostCallScope host_call_("db_set");
+    if (!session(ctx) || !path) return 0;
+    try {
+        if (!json) return blse::db_set(path, nullptr) ? 1 : 0;
+        Json v;
+        std::string error;
+        return json_parse(json, v, error) && json_depth(v) <= json_max_value_depth && blse::db_set(path, &v) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::translate_text(void* ctx, const char* text, char* buffer, size_t capacity, size_t* size) {
+    // Any thread (documented): no HostCallScope, which is the main thread's.
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!any_thread(ctx) || !text) return 0;
+    try { copy_out(ui_text(text), buffer, capacity, size); return 1; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::fire_input(void* ctx, uint32_t entity, const char* input, const char* value, uint32_t activator) {
+    HostCallScope host_call_("fire_input");
+    if (!session(ctx) || !input) return 0;
+    return blse::fire_input(entity, input, value, activator) ? 1 : 0;
+}
+int BLSE_CALL PluginManager::set_relationship(void* ctx, uint32_t npc, uint32_t target, int disposition, int priority) {
+    HostCallScope host_call_("set_relationship");
+    if (!session(ctx)) return 0;
+    return blse::set_relationship(npc, target, disposition, priority) ? 1 : 0;
+}
+int BLSE_CALL PluginManager::relationship(void* ctx, uint32_t npc, uint32_t target, int* disposition, int* priority) {
+    HostCallScope host_call_("relationship");
+    if (!session(ctx)) return 0;
+    int d = 0, p = 0;
+    if (!blse::relationship(npc, target, d, p)) return 0;
+    if (disposition) *disposition = d;
+    if (priority) *priority = p;
+    return 1;
+}
+int BLSE_CALL PluginManager::set_enemy(void* ctx, uint32_t npc, uint32_t target) {
+    HostCallScope host_call_("set_enemy");
+    if (!session(ctx)) return 0;
+    return blse::set_enemy(npc, target) ? 1 : 0;
+}
+uint32_t BLSE_CALL PluginManager::npc_enemy(void* ctx, uint32_t npc) {
+    HostCallScope host_call_("npc_enemy");
+    if (!session(ctx)) return BLSE_NO_ENTITY;
+    return blse::npc_enemy(npc);
+}
+int BLSE_CALL PluginManager::start_schedule(void* ctx, uint32_t npc, const char* schedule) {
+    HostCallScope host_call_("start_schedule");
+    if (!session(ctx) || !schedule) return 0;
+    return blse::start_schedule(npc, schedule) ? 1 : 0;
+}
+int BLSE_CALL PluginManager::npc_schedule(void* ctx, uint32_t npc, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("npc_schedule");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::string name;
+        if (!blse::npc_schedule(npc, name)) return 0;
+        copy_out(name, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::npc_state(void* ctx, uint32_t npc) {
+    HostCallScope host_call_("npc_state");
+    if (!session(ctx)) return -1;
+    return blse::npc_state(npc);
+}
+int BLSE_CALL PluginManager::move_npc(void* ctx, uint32_t npc, uint32_t goal, const float* position, int run) {
+    HostCallScope host_call_("move_npc");
+    if (!session(ctx)) return 0;
+    if (goal != BLSE_NO_ENTITY) return blse::move_npc(npc, goal, run != 0) ? 1 : 0;
+    if (!position) return 0;
+    const float p[3] = {position[0], position[1], position[2]};
+    return blse::move_npc_to(npc, p, run != 0) ? 1 : 0;
+}
+int BLSE_CALL PluginManager::follow_npc(void* ctx, uint32_t npc, uint32_t leader) {
+    HostCallScope host_call_("follow_npc");
+    if (!session(ctx)) return 0;
+    return blse::follow_npc(npc, leader) ? 1 : 0;
+}
+uint32_t BLSE_CALL PluginManager::npc_leader(void* ctx, uint32_t npc) {
+    HostCallScope host_call_("npc_leader");
+    if (!session(ctx)) return BLSE_NO_ENTITY;
+    return blse::npc_leader(npc);
+}
+int BLSE_CALL PluginManager::npc_senses(void* ctx, uint32_t npc, float* values) {
+    HostCallScope host_call_("npc_senses");
+    if (!session(ctx) || !values) return 0;
+    NpcSenses s;
+    if (!blse::npc_senses(npc, s)) return 0;
+    values[0] = s.sight;
+    values[1] = s.fov;
+    values[2] = s.vision;
+    values[3] = s.hearing;
+    values[4] = static_cast<float>(s.inspection);
+    return 1;
+}
+int BLSE_CALL PluginManager::set_npc_sense(void* ctx, uint32_t npc, const char* sense, float value) {
+    HostCallScope host_call_("set_npc_sense");
+    if (!session(ctx) || !sense) return 0;
+    return blse::set_npc_sense(npc, sense, value) ? 1 : 0;
+}
+
+namespace {
+std::vector<std::string> strings_of(const char* const* items, size_t count) {
+    std::vector<std::string> out;
+    if (count > 4096) return out; // a garbage count (callers then fail: no items)
+    for (size_t i = 0; items && i < count; ++i) out.push_back(items[i] ? items[i] : "");
+    return out;
+}
+}
+uint32_t BLSE_CALL PluginManager::spawn_entity(void* ctx, const char* cls, const float* origin, float yaw, const char* const* pairs, size_t pair_count) {
+    HostCallScope host_call_("spawn_entity");
+    if (!session(ctx) || !cls || !origin || pair_count > 256 || (pair_count && !pairs)) return BLSE_NO_ENTITY;
+    try {
+        KeyValuePairs kv;
+        for (size_t i = 0; i < pair_count; ++i) kv.push_back({pairs[2 * i] ? pairs[2 * i] : "", pairs[2 * i + 1] ? pairs[2 * i + 1] : ""});
+        const float p[3] = {origin[0], origin[1], origin[2]};
+        std::string error;
+        return blse::spawn_entity(cls, p, yaw, kv, error);
+    } catch (...) { return BLSE_NO_ENTITY; }
+}
+int BLSE_CALL PluginManager::teleport_entity(void* ctx, uint32_t entity, const float* origin, const float* angles) {
+    HostCallScope host_call_("teleport_entity");
+    return session(ctx) && blse::teleport_entity(entity, origin, angles) ? 1 : 0;
+}
+int BLSE_CALL PluginManager::give_item(void* ctx, uint32_t owner, const char* cls) {
+    HostCallScope host_call_("give_item");
+    return session(ctx) && cls && blse::give_item(owner, cls) ? 1 : 0;
+}
+int BLSE_CALL PluginManager::remove_item(void* ctx, uint32_t owner, const char* cls, int count) {
+    HostCallScope host_call_("remove_item");
+    return session(ctx) && cls ? blse::remove_item(owner, cls, count) : 0;
+}
+int BLSE_CALL PluginManager::item_count(void* ctx, uint32_t owner, const char* cls) {
+    HostCallScope host_call_("item_count");
+    if (!session(ctx) || !cls) return -1;
+    try { return blse::item_count(owner, cls); } catch (...) { return -1; }
+}
+int BLSE_CALL PluginManager::equip_item(void* ctx, uint32_t owner, const char* cls) {
+    HostCallScope host_call_("equip_item");
+    return session(ctx) && cls && blse::equip_item(owner, cls) ? 1 : 0;
+}
+int BLSE_CALL PluginManager::drop_item(void* ctx, uint32_t owner, const char* cls) {
+    HostCallScope host_call_("drop_item");
+    if (!session(ctx) || !cls) return 0;
+    try { return blse::drop_item(owner, cls) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::move_item(void* ctx, uint32_t from, uint32_t to, const char* cls) {
+    HostCallScope host_call_("move_item");
+    return session(ctx) && cls && blse::move_item(from, to, cls) ? 1 : 0;
+}
+int BLSE_CALL PluginManager::menu_add_checkbox(void* ctx, const char* screen, const char* parent, const char* name, const char* text, int checked,
+                                               int x, int y, int w, int h) {
+    HostCallScope host_call_("menu_add_checkbox");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_add_checkbox(s->owner, screen, parent, name, text, checked != 0, x, y, w, h) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::menu_add_slider(void* ctx, const char* screen, const char* parent, const char* name, int minimum, int maximum, int value,
+                                             int x, int y, int w, int h) {
+    HostCallScope host_call_("menu_add_slider");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_add_slider(s->owner, screen, parent, name, minimum, maximum, value, x, y, w, h) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::menu_add_dropdown(void* ctx, const char* screen, const char* parent, const char* name, const char* const* items,
+                                               size_t count, const char* selected, int x, int y, int w, int h) {
+    HostCallScope host_call_("menu_add_dropdown");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_add_dropdown(s->owner, screen, parent, name, strings_of(items, count), selected, x, y, w, h) == MenuResult::ok ? 1 : 0; }
+    catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::menu_add_progress(void* ctx, const char* screen, const char* parent, const char* name, float value, int x, int y, int w, int h) {
+    HostCallScope host_call_("menu_add_progress");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_add_progress(s->owner, screen, parent, name, value, x, y, w, h) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::menu_add_list(void* ctx, const char* screen, const char* parent, const char* name, int x, int y, int w, int h) {
+    HostCallScope host_call_("menu_add_list");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_add_list(s->owner, screen, parent, name, x, y, w, h) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::menu_list_add(void* ctx, const char* screen, const char* list, const char* row, const char* text, int height) {
+    HostCallScope host_call_("menu_list_add");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_list_add(s->owner, screen, list, row, text, height) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::menu_list_clear(void* ctx, const char* screen, const char* list) {
+    HostCallScope host_call_("menu_list_clear");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_list_clear(s->owner, screen, list) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::menu_value(void* ctx, const char* screen, const char* path, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("menu_value");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::string v;
+        if (blse::menu_value(screen, path, v) != MenuResult::ok) return 0;
+        copy_out(v, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::menu_set_value(void* ctx, const char* screen, const char* path, const char* value) {
+    HostCallScope host_call_("menu_set_value");
+    if (!session(ctx) || !value) return 0;
+    try { return blse::menu_set_value(screen, path, value) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::menu_set_items(void* ctx, const char* screen, const char* path, const char* const* items, size_t count) {
+    HostCallScope host_call_("menu_set_items");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try { return blse::menu_set_items(s->owner, screen, path, strings_of(items, count)) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::menu_block(void* ctx, const char* screen, int blocked) {
+    HostCallScope host_call_("menu_block");
+    auto* s = session(ctx);
+    return s && blse::menu_block(s->owner, screen, blocked != 0) ? 1 : 0;
+}
+int BLSE_CALL PluginManager::hud_in_menus(void* ctx, const char* id, int on) {
+    HostCallScope host_call_("hud_in_menus");
+    auto* s = session(ctx);
+    return s && s->manager->hud_ && s->manager->hud_->set_in_menus(s->owner, id, on != 0) ? 1 : 0;
+}
+
+// ---- appearance (b0.5.47)
+namespace {
+int names_out(const std::vector<std::string>& names, char* buffer, size_t capacity, size_t* size) {
+    std::string text;
+    for (const auto& n : names) { text += n; text += '\n'; }
+    copy_out(text, buffer, capacity, size);
+    return 1;
+}
+void clear_out(char* buffer, size_t capacity, size_t* size) {
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+}
+}
+int BLSE_CALL PluginManager::bone_transform(void* ctx, uint32_t entity, const char* bone, BLSE_BoneTransform* t) {
+    HostCallScope host_call_("bone_transform");
+    if (!session(ctx) || !t || !bone) return 0;
+    try {
+        BoneMod m;
+        if (!blse::bone_transform(entity, bone, m)) return 0;
+        for (int k = 0; k < 3; ++k) { t->scale[k] = m.scale[k]; t->offset[k] = m.offset[k]; t->angles[k] = m.angles[k]; }
+        t->flags = m.options;
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::set_bone_transform(void* ctx, uint32_t entity, const char* bone, const BLSE_BoneTransform* t) {
+    HostCallScope host_call_("set_bone_transform");
+    if (!session(ctx) || !t || !bone) return 0;
+    try {
+        BoneMod m;
+        for (int k = 0; k < 3; ++k) { m.scale[k] = t->scale[k]; m.offset[k] = t->offset[k]; m.angles[k] = t->angles[k]; }
+        m.options = t->flags;
+        return blse::set_bone_transform(entity, bone, m) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::reset_bones(void* ctx, uint32_t entity, const char* bone) {
+    HostCallScope host_call_("reset_bones");
+    if (!session(ctx)) return 0;
+    try { return blse::reset_bones(entity, bone) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::modified_bones(void* ctx, uint32_t entity, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("modified_bones");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<std::string> names;
+        return blse::modified_bones(entity, names) ? names_out(names, buffer, capacity, size) : 0;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::flex_names(void* ctx, uint32_t entity, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("flex_names");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<std::string> names;
+        return blse::flex_names(entity, names) ? names_out(names, buffer, capacity, size) : 0;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::flex_value(void* ctx, uint32_t entity, const char* name, float* value, float* minimum, float* maximum, int* held) {
+    HostCallScope host_call_("flex_value");
+    if (!session(ctx) || !name) return 0;
+    try {
+        float v = 0, lo = 0, hi = 0;
+        bool h = false;
+        if (!blse::flex_value(entity, name, v, &lo, &hi, &h)) return 0;
+        if (value) *value = v;
+        if (minimum) *minimum = lo;
+        if (maximum) *maximum = hi;
+        if (held) *held = h ? 1 : 0;
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::set_flex(void* ctx, uint32_t entity, const char* name, float value, unsigned flags) {
+    HostCallScope host_call_("set_flex");
+    if (!session(ctx) || !name) return 0;
+    try { return blse::set_flex(entity, name, value, flags) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::release_flex(void* ctx, uint32_t entity, const char* name) {
+    HostCallScope host_call_("release_flex");
+    if (!session(ctx)) return 0;
+    try { return blse::release_flex(entity, name) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::entity_skin(void* ctx, uint32_t entity, int* skin, int* count) {
+    HostCallScope host_call_("entity_skin");
+    if (!session(ctx) || !skin) return 0;
+    int s = 0, c = 0;
+    if (!blse::entity_skin(entity, s, &c)) return 0;
+    *skin = s;
+    if (count) *count = c;
+    return 1;
+}
+int BLSE_CALL PluginManager::set_entity_skin(void* ctx, uint32_t entity, int skin, unsigned flags) {
+    HostCallScope host_call_("set_entity_skin");
+    if (!session(ctx)) return 0;
+    try { return blse::set_entity_skin(entity, skin, flags) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::body_groups(void* ctx, uint32_t entity, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("body_groups");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<BodyGroup> groups;
+        if (!blse::body_groups(entity, groups)) return 0;
+        std::string text;
+        for (const auto& g : groups) text += g.name + '\t' + std::to_string(g.count) + '\t' + std::to_string(g.value) + '\n';
+        copy_out(text, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::set_body_group(void* ctx, uint32_t entity, const char* group, int value, unsigned flags) {
+    HostCallScope host_call_("set_body_group");
+    if (!session(ctx) || !group) return 0;
+    try { return blse::set_body_group(entity, group, value, flags) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::render_color(void* ctx, uint32_t entity, int* rgba, int* mode, int* fx) {
+    HostCallScope host_call_("render_color");
+    if (!session(ctx) || !rgba) return 0;
+    int c[4], m = 0, f = 0;
+    if (!blse::render_color(entity, c, &m, &f)) return 0;
+    for (int k = 0; k < 4; ++k) rgba[k] = c[k];
+    if (mode) *mode = m;
+    if (fx) *fx = f;
+    return 1;
+}
+int BLSE_CALL PluginManager::set_render_color(void* ctx, uint32_t entity, int r, int g, int b, int a, unsigned flags) {
+    HostCallScope host_call_("set_render_color");
+    if (!session(ctx)) return 0;
+    try { return blse::set_render_color(entity, r, g, b, a, flags) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::set_entity_material(void* ctx, uint32_t entity, const char* original, const char* replacement, unsigned flags) {
+    HostCallScope host_call_("set_entity_material");
+    if (!session(ctx)) return 0;
+    try {
+        if (!replacement) return blse::remove_entity_material(entity, original) ? 1 : 0;
+        return original && blse::set_entity_material(entity, original, replacement, flags) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::model_materials(void* ctx, uint32_t entity, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("model_materials");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<std::string> names;
+        return blse::model_materials(entity, names) ? names_out(names, buffer, capacity, size) : 0;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::entity_materials(void* ctx, uint32_t entity, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("entity_materials");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<std::pair<std::string, std::string>> swaps;
+        if (!blse::entity_materials(entity, swaps)) return 0;
+        std::string text;
+        for (const auto& s : swaps) text += s.first + '\t' + s.second + '\n';
+        copy_out(text, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+// Companions.
+int BLSE_CALL PluginManager::set_companion(void* ctx, uint32_t npc, int on, const char* options) {
+    HostCallScope host_call_("set_companion");
+    if (!session(ctx)) return 0;
+    try { return blse::set_companion(npc, on != 0, options) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::list_companions(void* ctx, int all_maps, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("list_companions");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<CompanionInfo> found;
+        if (!blse::list_companions(all_maps != 0, found)) return 0;
+        std::string text;
+        for (const auto& c : found)
+            text += (c.handle == 0xFFFFFFFFu ? std::string() : std::to_string(c.handle)) + '\t' + c.map + '\t' + c.classname + '\t' + c.name + '\t' + c.options + '\n';
+        copy_out(text, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::npc_conditions(void* ctx, uint32_t npc, int* ids, size_t capacity, size_t* count) {
+    HostCallScope host_call_("npc_conditions");
+    if (count) *count = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<int> found;
+        if (!blse::npc_conditions(npc, found)) return 0;
+        for (std::size_t i = 0; ids && i < found.size() && i < capacity; ++i) ids[i] = found[i];
+        if (count) *count = found.size();
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::npc_weapon(void* ctx, uint32_t npc, char* classname, size_t capacity, size_t* size, int* clip) {
+    HostCallScope host_call_("npc_weapon");
+    clear_out(classname, capacity, size);
+    if (clip) *clip = 0;
+    if (!session(ctx)) return 0;
+    try {
+        std::string cls;
+        int rounds = 0;
+        if (!blse::npc_weapon(npc, cls, rounds)) return 0;
+        copy_out(cls, classname, capacity, size);
+        if (clip) *clip = rounds;
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_line(void* ctx, const char* id, float x0, float y0, float x1, float y1, uint32_t color, int width) {
+    HostCallScope host_call_("hud_line");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_) return 0;
+    try { return s->manager->hud_->set_line(s->owner, id, x0, y0, x1, y1, color, width) == HudSet::ok ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_polygon(void* ctx, const char* id, const float* xy, size_t count, uint32_t color, uint32_t border, int strip) {
+    HostCallScope host_call_("hud_polygon");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_ || count > static_cast<size_t>(max_shape_points)) return 0;
+    try { return s->manager->hud_->set_polygon(s->owner, id, xy, static_cast<int>(count), color, border, strip != 0) == HudSet::ok ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_rotate(void* ctx, const char* id, float degrees) {
+    HostCallScope host_call_("hud_rotate");
+    auto* s = session(ctx);
+    return s && s->manager->hud_ && s->manager->hud_->set_rotation(s->owner, id, degrees) ? 1 : 0;
+}
+int BLSE_CALL PluginManager::hud_font(void* ctx, const char* id, const char* face, int weight, int flags) {
+    HostCallScope host_call_("hud_font");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_) return 0;
+    try { return s->manager->hud_->set_font(s->owner, id, face, weight, flags) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::screen_size(void* ctx, int* width, int* height) {
+    HostCallScope host_call_("screen_size");
+    int w = 0, h = 0;
+    const bool ok = session(ctx) && hud_overlay().screen_size(w, h);
+    if (width) *width = ok ? w : 0;
+    if (height) *height = ok ? h : 0;
+    return ok ? 1 : 0;
+}
+int BLSE_CALL PluginManager::mod_info(void* ctx, const char* folder, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("mod_info");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx) || !folder) return 0;
+    try {
+        std::vector<std::pair<std::string, std::string>> fields;
+        if (!blse::mod_info(folder, fields)) return 0;
+        std::string text;
+        for (const auto& f : fields) text += f.first + '\t' + f.second + '\n';
+        copy_out(text, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::block_companion_map(void* ctx, const char* map, int block) {
+    HostCallScope host_call_("block_companion_map");
+    if (!session(ctx)) return 0;
+    try { return blse::block_companion_map(map, block != 0) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::set_render_mode(void* ctx, uint32_t entity, int mode, int fx, unsigned flags) {
+    HostCallScope host_call_("set_render_mode");
+    if (!session(ctx)) return 0;
+    try { return blse::set_render_mode(entity, mode, fx, flags) ? 1 : 0; } catch (...) { return 0; }
+}
+
+// ---------------------------------------------------------------- mod folders (b0.5.48)
+int BLSE_CALL PluginManager::provide_file(void* ctx, const char* path, const void* data, size_t size) {
+    HostCallScope host_call_("provide_file");
+    if (!session(ctx) || !path) return 0;
+    try { return mod_provide_file(path, static_cast<const char*>(data), data ? size : 0) ? 1 : 0; } catch (...) { return 0; }
+}
+namespace {
+void BLSE_CALL set_bytes(void* set_context, const char* data, size_t size) {
+    auto* out = static_cast<std::pair<std::string, bool>*>(set_context);
+    if (!out || (!data && size)) return;
+    try { out->first.assign(data ? data : "", size); out->second = true; } catch (...) {}
+}
+}
+bool PluginManager::run_text_filter(void* user, const char* name, std::string& data) {
+    const auto* n = static_cast<const NativeTextFilter*>(user);
+    if (n->session->crashed) return false;
+    std::pair<std::string, bool> out;
+    auto call = [&] { n->filter(n->user, name, data.data(), data.size(), set_bytes, &out); };
+    const Checkpoint before = n->session->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) { n->session->manager->disable(*n->session, "its file or map filter", fault, before); return false; }
+    if (!out.second) return false;
+    data.swap(out.first);
+    return true;
+}
+int BLSE_CALL PluginManager::add_file_filter(void* ctx, const char* path, BLSE_TextFilterFn filter, void* user) {
+    HostCallScope host_call_("add_file_filter");
+    auto* s = session(ctx);
+    if (!s || !path || !filter) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        m.text_filters_.reserve(m.text_filters_.size() + 1);
+        auto n = std::make_unique<NativeTextFilter>(NativeTextFilter{filter, user, s});
+        if (!mod_add_file_filter(s->owner, path, run_text_filter, n.get())) return 0;
+        m.text_filters_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::add_map_filter(void* ctx, BLSE_TextFilterFn filter, void* user) {
+    HostCallScope host_call_("add_map_filter");
+    auto* s = session(ctx);
+    if (!s || !filter) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        m.text_filters_.reserve(m.text_filters_.size() + 1);
+        auto n = std::make_unique<NativeTextFilter>(NativeTextFilter{filter, user, s});
+        if (!mod_add_map_filter(s->owner, run_text_filter, n.get())) return 0;
+        m.text_filters_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::list_mods(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("list_mods");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        std::string text;
+        for (const auto& m : mod_list()) text += m.name + '\t' + m.dir_ansi + '\n';
+        copy_out(text, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::mod_file_owner(void* ctx, const char* path, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("mod_file_owner");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx) || !path) return 0;
+    try {
+        const std::string owner = blse::mod_file_owner(path);
+        if (owner.empty()) return 0;
+        copy_out(owner, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+// ---------------------------------------------------------------- conversations from mods
+namespace {
+int content_result(const std::string& plugin, BLSE_LogFn log, bool ok, const std::string& error, const char* what) {
+    if (!ok && log) {
+        const std::string line = "plugin " + plugin + ": " + what + ": " + error;
+        log(line.c_str());
+    }
+    return ok ? 1 : 0;
+}
+}
+int BLSE_CALL PluginManager::add_dialog(void* ctx, const char* name, const char* rows) {
+    HostCallScope host_call_("add_dialog");
+    auto* s = session(ctx);
+    if (!s || !name || !rows) return 0;
+    try {
+        std::string e;
+        const bool ok = dialog_content().define(s->owner, name, rows, e);
+        return content_result(s->name, s->manager->log_, ok, e, "add_dialog");
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::extend_dialog(void* ctx, const char* file, const char* rows) {
+    HostCallScope host_call_("extend_dialog");
+    auto* s = session(ctx);
+    if (!s || !file || !rows) return 0;
+    try {
+        std::string e;
+        const bool ok = dialog_content().extend(s->owner, file, rows, e);
+        return content_result(s->name, s->manager->log_, ok, e, "extend_dialog");
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::add_dialog_reply(void* ctx, const char* file, int npc_line, const char* row, int first) {
+    HostCallScope host_call_("add_dialog_reply");
+    auto* s = session(ctx);
+    if (!s || !file || !row) return 0;
+    try {
+        std::string e;
+        const bool ok = dialog_content().add_reply(s->owner, file, npc_line, row, first != 0, e);
+        return content_result(s->name, s->manager->log_, ok, e, "add_dialog_reply");
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::set_keyvalue(void* ctx, uint32_t entity, const char* key, const char* value) {
+    HostCallScope host_call_("set_keyvalue");
+    if (!session(ctx) || !key || !value) return 0;
+    try { return blse::set_keyvalue(entity, key, value) ? 1 : 0; } catch (...) { return 0; }
+}
+
+// ---------------------------------------------------------------- Animation (b0.5.49)
+int BLSE_CALL PluginManager::list_sequences(void* ctx, uint32_t entity, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("list_sequences");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<SequenceInfo> list;
+        if (!blse::list_sequences(entity, list)) return 0;
+        std::string text;
+        char line[320];
+        for (const auto& q : list) {
+            sprintf_s(line, "%d\t%.127s\t%.127s\t%d\t%.3f\n", q.index, q.name.c_str(), q.activity_name.c_str(), (q.flags & 1) ? 1 : 0,
+                      static_cast<double>(q.duration));
+            text += line;
+        }
+        copy_out(text, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::lookup_sequence(void* ctx, uint32_t entity, const char* sequence) {
+    HostCallScope host_call_("lookup_sequence");
+    if (!session(ctx)) return -1;
+    try { return blse::lookup_sequence(entity, sequence); } catch (...) { return -1; }
+}
+int BLSE_CALL PluginManager::play_animation(void* ctx, uint32_t entity, const char* sequence, float rate, unsigned flags) {
+    HostCallScope host_call_("play_animation");
+    if (!session(ctx) || (flags & ~(BLSE_ANIM_LOOP | BLSE_ANIM_STILL))) return 0;
+    try { return blse::play_animation(entity, sequence, rate, flags) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::stop_animation(void* ctx, uint32_t entity) {
+    HostCallScope host_call_("stop_animation");
+    if (!session(ctx)) return 0;
+    try { return blse::stop_animation(entity) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::animation_state(void* ctx, uint32_t entity, BLSE_Animation* out) {
+    HostCallScope host_call_("animation_state");
+    if (!session(ctx) || !out || out->struct_size < sizeof(BLSE_Animation)) return 0;
+    try {
+        AnimationState a;
+        if (!blse::animation_state(entity, a)) return 0;
+        BLSE_Animation r = {};
+        r.struct_size = sizeof(BLSE_Animation);
+        r.sequence = a.sequence;
+        r.activity = a.activity;
+        r.npc_activity = a.npc_activity;
+        r.ideal_activity = a.ideal_activity;
+        r.cycle = a.cycle;
+        r.rate = a.rate;
+        r.loops = a.loops ? 1 : 0;
+        r.finished = a.finished ? 1 : 0;
+        r.held = a.held ? 1 : 0;
+        strncpy_s(r.name, a.name.c_str(), _TRUNCATE);
+        strncpy_s(r.activity_name, a.activity_name.c_str(), _TRUNCATE);
+        *out = r;
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::set_animation_rule(void* ctx, const char* who, const char* activity, const char* sequences) {
+    HostCallScope host_call_("set_animation_rule");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return blse::set_animation_rule(s->owner, who, activity, sequences) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::add_animation_filter(void* ctx, BLSE_AnimationFilterFn filter, void* user) {
+    HostCallScope host_call_("add_animation_filter");
+    auto* s = session(ctx);
+    if (!s || s->crashed || !filter) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        m.animation_filters_.reserve(m.animation_filters_.size() + 1);
+        auto n = std::make_unique<NativeAnimationFilter>(NativeAnimationFilter{filter, user, s});
+        if (!blse::add_animation_filter(s->owner, run_animation_filter, n.get())) return 0;
+        m.animation_filters_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+int PluginManager::run_animation_filter(void* user, uint32_t entity, int activity, int translated, int sequence) {
+    const auto* n = static_cast<const NativeAnimationFilter*>(user);
+    if (n->session->crashed) return sequence;
+    int result = sequence;
+    auto call = [&] { result = n->filter(n->user, entity, activity, translated, sequence); };
+    const Checkpoint before = n->session->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) {
+        n->session->manager->disable(*n->session, "its animation filter", fault, before);
+        return sequence;
+    }
+    return result;
+}
+int BLSE_CALL PluginManager::add_model_animations(void* ctx, const char* target, const char* anim, uint32_t flags) {
+    HostCallScope host_call_("add_model_animations");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return blse::add_model_animations(s->owner, target, anim, flags, plugin_name(s->owner)); } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::model_animations(void* ctx, const char* filter, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("model_animations");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        copy_out(model_anims_report(filter), buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::add_item_class(void* ctx, const char* classname, const char* template_class) {
+    HostCallScope host_call_("add_item_class");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try {
+        std::string why;
+        const int r = blse::add_item_class(s->owner, classname, template_class, plugin_name(s->owner), &why);
+        if (r == 0) plugin_log(("add_item_class refused: " + why).c_str()); // attributed to the calling plugin
+        return r;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::list_item_classes(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("item_classes");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        copy_out(item_classes_report(), buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::set_chargen_clan_rule(void* ctx, const char* clan, const char* replacement) {
+    HostCallScope host_call_("set_chargen_clan_rule");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return blse::set_chargen_clan_rule(s->owner, clan, replacement) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::add_chargen_clan_filter(void* ctx, BLSE_ChargenClanFilterFn filter, void* user) {
+    HostCallScope host_call_("add_chargen_clan_filter");
+    auto* s = session(ctx);
+    if (!s || s->crashed || !filter) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        m.clan_filters_.reserve(m.clan_filters_.size() + 1);
+        auto n = std::make_unique<NativeClanFilter>(NativeClanFilter{filter, user, s});
+        if (!blse::add_chargen_clan_filter(s->owner, run_clan_filter, n.get())) return 0;
+        m.clan_filters_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::set_button_sound(void* ctx, const char* screen, const char* button, const char* kind, const char* file,
+                                              float volume, int pitch) {
+    HostCallScope host_call_("set_button_sound");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    return blse::set_button_sound(s->owner, screen, button, kind, file, volume, pitch) ? 1 : 0;
+}
+int BLSE_CALL PluginManager::clear_button_sounds(void* ctx) {
+    HostCallScope host_call_("clear_button_sounds");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    blse::clear_button_sounds(s->owner);
+    return 1;
+}
+int BLSE_CALL PluginManager::play_ui_sound(void* ctx, const char* file, float volume, int pitch) {
+    HostCallScope host_call_("play_ui_sound");
+    if (!session(ctx)) return 0;
+    return blse::play_ui_sound(file, volume, pitch) ? 1 : 0;
+}
+int PluginManager::run_clan_filter(void* user, int clan, const char* clan_name, int old_clan) {
+    const auto* n = static_cast<const NativeClanFilter*>(user);
+    if (n->session->crashed) return clan;
+    BLSE_ChargenClan c = {clan, clan_name, old_clan, 0};
+    auto call = [&] { n->filter(&c, n->user); };
+    const Checkpoint before = n->session->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) {
+        n->session->manager->disable(*n->session, "its clan filter", fault, before);
+        return clan;
+    }
+    return c.block ? -1 : c.clan;
+}
+int BLSE_CALL PluginManager::activity_id(void* ctx, const char* name) {
+    HostCallScope host_call_("activity_id");
+    if (!session(ctx)) return -1;
+    try { return blse::activity_id(name); } catch (...) { return -1; }
+}
+int BLSE_CALL PluginManager::activity_name(void* ctx, int activity, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("activity_name");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        const std::string name = blse::activity_name(activity);
+        if (name.empty()) return 0;
+        copy_out(name, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+// ---------------------------------------------------------------- drawing with Direct3D 9 (b0.5.49)
+int BLSE_CALL PluginManager::add_draw_callback(void* ctx, int when, BLSE_DrawFn callback, void* user) {
+    HostCallScope host_call_("add_draw_callback");
+    auto* s = session(ctx);
+    if (!s || !callback || (when != BLSE_DRAW_BEFORE_OVERLAY && when != BLSE_DRAW_AFTER_OVERLAY)) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        for (const auto& d : m.draws_)
+            if (d->session == s && d->when == when && d->callback == callback && d->user == user) return 0; // already added
+        m.draws_.reserve(m.draws_.size() + 1);
+        auto n = std::make_unique<NativeDraw>(NativeDraw{when, callback, user, s});
+        if (!blse::add_draw_callback(s->owner, when, run_draw, n.get())) return 0;
+        m.draws_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::remove_draw_callback(void* ctx, int when, BLSE_DrawFn callback, void* user) {
+    HostCallScope host_call_("remove_draw_callback");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    auto& v = s->manager->draws_;
+    for (auto it = v.begin(); it != v.end(); ++it) {
+        const NativeDraw& d = **it;
+        if (d.session != s || d.when != when || d.callback != callback || d.user != user) continue;
+        blse::remove_draw_callback(s->owner, when, run_draw, it->get()); // skipped from now on, even mid-frame
+        v.erase(it);
+        return 1;
+    }
+    return 0;
+}
+void* BLSE_CALL PluginManager::d3d9_device(void* ctx) {
+    HostCallScope host_call_("d3d9_device");
+    if (!session(ctx)) return nullptr;
+    try { return blse::d3d9_device(); } catch (...) { return nullptr; }
+}
+int BLSE_CALL PluginManager::add_device_callback(void* ctx, BLSE_DeviceEventFn callback, void* user) {
+    HostCallScope host_call_("add_device_callback");
+    auto* s = session(ctx);
+    if (!s || !callback) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        for (const auto& d : m.device_listeners_)
+            if (d->session == s && d->callback == callback && d->user == user) return 0;
+        m.device_listeners_.reserve(m.device_listeners_.size() + 1);
+        auto n = std::make_unique<NativeDeviceListener>(NativeDeviceListener{callback, user, s});
+        if (!blse::add_device_callback(s->owner, run_device_event, n.get())) return 0;
+        m.device_listeners_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+void PluginManager::run_draw(void* user, const DrawFrame& frame) {
+    // Copies first: the callback may remove itself, which frees the record.
+    const auto* n = static_cast<const NativeDraw*>(user);
+    Session* s = n->session;
+    const BLSE_DrawFn callback = n->callback;
+    void* const data = n->user;
+    if (s->crashed) return;
+    BLSE_DrawFrame f = {};
+    f.struct_size = sizeof(BLSE_DrawFrame);
+    f.when = frame.when;
+    f.width = frame.width;
+    f.height = frame.height;
+    f.flags = frame.flags;
+    f.overlay_alpha = frame.overlay_alpha;
+    f.device = frame.device;
+    f.frame = frame.frame;
+    OwnerScope scope(s->owner);
+    auto call = [&] { callback(&f, data); };
+    const Checkpoint before = s->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) s->manager->disable(*s, "its draw callback", fault, before);
+}
+void PluginManager::run_device_event(void* user, int event, void* device) {
+    const auto* n = static_cast<const NativeDeviceListener*>(user);
+    Session* s = n->session;
+    const BLSE_DeviceEventFn callback = n->callback;
+    void* const data = n->user;
+    if (s->crashed) return;
+    OwnerScope scope(s->owner);
+    auto call = [&] { callback(event, device, data); };
+    const Checkpoint before = s->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) s->manager->disable(*s, event == BLSE_DEVICE_LOST ? "its device-lost callback" : "its device-reset callback", fault, before);
+}
+}

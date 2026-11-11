@@ -1,0 +1,460 @@
+#include "camera_sound.h"
+#include "game_entities.h"
+#include "game_events.h"
+#include "module_check.h"
+#include "inline_hook.h"
+#include "game_files.h"
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+namespace blse {
+namespace {
+// ---------------------------------------------------------------- camera
+constexpr std::uint32_t rva_input_pointer = 0x27ba58, rva_input_vtable = 0x224d4c;
+constexpr int slot_toggle_camera = 36;
+constexpr std::size_t input_third_person = 0xf0;
+// push ebp; push esi; push edi; mov esi,ecx; push 0; mov ecx, <cvar>
+const unsigned char code_toggle[8] = {0x55, 0x56, 0x57, 0x8B, 0xF1, 0x6A, 0x00, 0xB9};
+constexpr std::size_t player_fov_field = 0x1e40 + 0x38; // m_Local.m_iFOV
+
+HMODULE camera_module = nullptr;
+unsigned char* input_object = nullptr;
+void* toggle_fn = nullptr;
+DWORD camera_thread = 0;
+
+typedef void (__fastcall* ToggleFn)(void*, void*);
+
+int read_byte(const unsigned char* p) {
+    __try { return *p; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+bool call_toggle(void* fn, void* object) {
+    __try { reinterpret_cast<ToggleFn>(fn)(object, nullptr); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool read_int_at(const void* base, std::size_t offset, int& out) {
+    __try { out = *reinterpret_cast<const int*>(static_cast<const unsigned char*>(base) + offset); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool write_int_at(const void* base, std::size_t offset, int value) {
+    __try { *reinterpret_cast<int*>(const_cast<unsigned char*>(static_cast<const unsigned char*>(base)) + offset) = value; return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool matches(const void* code, const unsigned char* expected, const unsigned char* mask, std::size_t size) {
+    __try {
+        const auto* c = static_cast<const unsigned char*>(code);
+        for (std::size_t i = 0; i < size; ++i) if ((!mask || mask[i]) && c[i] != expected[i]) return false;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+void* pointer_at(const void* p) {
+    __try { return *static_cast<void* const*>(p); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+// ---------------------------------------------------------------- sound
+// IEngineSoundClient003 slot 3 EmitSound(filter, entity, channel, sample, volume, attenuation, flags,
+// pitch, origin, direction, update_positions, sound_time) (ret 0x30). client.dll plays
+// player/stealth_discovered.wav this way: entity -1 (the view entity), channel 0 (auto), volume 1,
+// attenuation 0 (heard everywhere), flags 0x800, pitch 100. The engine plays it only if the filter
+// lists the local player (GetRecipientCount slot 2, GetRecipientIndex slot 3; index 1 in single
+// player). Slot 10 EmitAmbientSound (a static channel, no filter) was accepted but never heard.
+constexpr int slot_emit_sound = 3;
+// slot 10 EmitAmbientSound(sample, volume, pitch, flags, sound_time) (ret 0x14): how the game's
+// main menu (= the Esc menu) plays its sounds (client.dll 0x100666d0: pitch 100, flags | 0x2800, time
+// 0), also with no level loaded. The engine plays it on a static channel at the view entity
+// (S_StartStaticSound). BLSE's earlier try of slot 10 was with flags 0 and was never heard.
+constexpr int slot_emit_ambient = 10;
+// fld [esp+14h]; push esi; fcomp [abs]; xor esi,esi; fnstsw ax; test ah,44h
+const unsigned char code_ambient[18] = {0xD9, 0x44, 0x24, 0x14, 0x56, 0xD8, 0x1D, 0, 0, 0, 0, 0x33, 0xF6, 0xDF, 0xE0, 0xF6, 0xC4, 0x44};
+typedef void (__fastcall* AmbientFn)(void*, void*, const char* sample, float volume, int pitch, int flags, float sound_time);
+constexpr int snd_stop = 4, snd_play_flags = 0x2800; // 0x800 as client.dll's stealth sound; 0x2000 as its interface sounds, which play while menus pause the game
+// fld [esp+18h]; push esi; fcomp [abs]; push edi; mov esi,ecx; fnstsw ax; test ah,44h
+const unsigned char code_emit[18] = {0xD9, 0x44, 0x24, 0x18, 0x56, 0xD8, 0x1D, 0, 0, 0, 0, 0x57, 0x8B, 0xF1, 0xDF, 0xE0, 0xF6, 0xC4};
+const unsigned char mask_emit[18] = {1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1};
+typedef void* (__cdecl* CreateInterfaceFn)(const char*, int*);
+typedef void (__fastcall* EmitFn)(void*, void*, void* filter, int entity, int channel, const char* sample, float volume,
+                                  float attenuation, int flags, int pitch, const float* origin, const float* direction,
+                                  bool update_positions, float sound_time);
+// IRecipientFilter: the local player only.
+class LocalPlayerFilter {
+public:
+    virtual ~LocalPlayerFilter() {}
+    virtual bool IsReliable() const { return false; }
+    virtual int GetRecipientCount() const { return 1; }
+    virtual int GetRecipientIndex(int) const { return 1; }
+};
+LocalPlayerFilter local_player;
+void* sound_iface = nullptr;
+void* emit_fn = nullptr;
+void* ambient_fn = nullptr; // play_ui_sound
+DWORD sound_thread = 0;
+
+// Positional sounds as client.dll's emitters play them (its EmitSound calls with an origin): the
+// world entity 0 on the static channel 6 with an origin and an attenuation (0.8 is normal), flags 0.
+// A sound that follows an entity: its index on the auto channel 0 without an origin (the engine
+// takes the entity's own each update).
+constexpr int channel_auto = 0, channel_static = 6, world_entity = 0, view_entity = -1;
+bool call_emit(int entity, int channel, const char* file, float volume, float attenuation, int flags, int pitch,
+               const float* origin, bool update) {
+    __try {
+        reinterpret_cast<EmitFn>(emit_fn)(sound_iface, nullptr, &local_player, entity, channel, file, volume, attenuation, flags, pitch,
+                                          origin, nullptr, update, 0.0f);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool call_ambient(const char* file, float volume, int pitch) {
+    __try {
+        reinterpret_cast<AmbientFn>(ambient_fn)(sound_iface, nullptr, file, volume, pitch, snd_play_flags, 0.0f);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool sound_ready() { return sound_iface && emit_fn && GetCurrentThreadId() == sound_thread; }
+bool valid_file(const char* file) { return file && *file && std::strlen(file) < 260; }
+void clamp_sound(float& volume, int& pitch, float& attenuation) {
+    if (!(volume >= 0.0f)) volume = 0.0f; // also NaN
+    if (volume > 1.0f) volume = 1.0f;
+    if (pitch < 1) pitch = 1;
+    if (pitch > 255) pitch = 255;
+    if (!(attenuation >= 0.0f)) attenuation = 0.0f;
+    if (attenuation > 4.0f) attenuation = 4.0f;
+}
+
+}
+
+namespace {
+// ---------------------------------------------------------------- camera position
+// client.dll MainViewOrigin() (0x1018f340) returns the vector at 0x105fc464, MainViewAngles()
+// (0x1018f350) the angles at 0x105fbe04: the view the last frame was rendered from (third person
+// included); the debug overlay prints them as "cam_pos" / "cam_ang".
+constexpr std::uint32_t rva_view_origin = 0x5fc464, rva_view_angles = 0x5fbe04;
+bool read_vectors(const unsigned char* base, float (&origin)[3], float (&angles)[3]) {
+    __try {
+        std::memcpy(origin, base + rva_view_origin, sizeof(origin));
+        std::memcpy(angles, base + rva_view_angles, sizeof(angles));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+}
+
+namespace {
+std::uint32_t le32(const unsigned char* p) { return p[0] | p[1] << 8 | p[2] << 16 | static_cast<std::uint32_t>(p[3]) << 24; }
+std::uint16_t le16(const unsigned char* p) { return static_cast<std::uint16_t>(p[0] | p[1] << 8); }
+}
+
+double sound_file_length(const unsigned char* d, int n, unsigned total) {
+    if (n >= 12 && !std::memcmp(d, "RIFF", 4) && !std::memcmp(d + 8, "WAVE", 4)) {
+        // RIFF chunks: "fmt " gives the format, "fact" the sample count (compressed formats), "data" the size.
+        unsigned rate = 0, byte_rate = 0, samples = 0, format = 0;
+        for (int at = 12; at + 8 <= n;) {
+            const std::uint32_t size = le32(d + at + 4);
+            if (!std::memcmp(d + at, "fmt ", 4) && at + 8 + 16 <= n) {
+                format = le16(d + at + 8);
+                rate = le32(d + at + 12);
+                byte_rate = le32(d + at + 16);
+            } else if (!std::memcmp(d + at, "fact", 4) && at + 12 <= n) {
+                samples = le32(d + at + 8);
+            } else if (!std::memcmp(d + at, "data", 4)) {
+                std::uint32_t bytes = size;
+                if (total > static_cast<unsigned>(at + 8) && bytes > total - (at + 8)) bytes = total - (at + 8);
+                if (format != 1 && samples && rate) return static_cast<double>(samples) / rate;
+                return byte_rate ? static_cast<double>(bytes) / byte_rate : -1.0;
+            }
+            // A chunk reaching past the bytes read ends the search (and keeps `at` from overflowing).
+            if (size > static_cast<std::uint32_t>(n - at)) break;
+            at += 8 + static_cast<int>(size + (size & 1));
+        }
+        return -1.0;
+    }
+    // MPEG audio: skip an ID3v2 tag, find the first frame; a Xing/Info header gives the frame count,
+    // else the file is taken as constant bit rate.
+    int at = 0;
+    if (n >= 10 && !std::memcmp(d, "ID3", 3)) at = 10 + ((d[6] & 0x7f) << 21 | (d[7] & 0x7f) << 14 | (d[8] & 0x7f) << 7 | (d[9] & 0x7f));
+    for (; at + 4 <= n; ++at) {
+        if (d[at] != 0xFF || (d[at + 1] & 0xE0) != 0xE0) continue;
+        const int version = (d[at + 1] >> 3) & 3; // 3 MPEG-1, 2 MPEG-2, 0 MPEG-2.5
+        const int layer = (d[at + 1] >> 1) & 3;    // 1 layer III, 2 layer II, 3 layer I
+        const int bitrate_index = d[at + 2] >> 4, rate_index = (d[at + 2] >> 2) & 3;
+        if (version == 1 || layer == 0 || bitrate_index == 0 || bitrate_index == 15 || rate_index == 3) continue;
+        static const int rates[3] = {44100, 48000, 32000};
+        static const int bitrates_v1[3][16] = {
+            {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0},      // layer III
+            {0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0},     // layer II
+            {0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0}}; // layer I
+        static const int bitrates_v2[3][16] = {
+            {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0},
+            {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0},
+            {0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0}};
+        const int rate = rates[rate_index] >> (version == 3 ? 0 : version == 2 ? 1 : 2);
+        const int kbps = (version == 3 ? bitrates_v1 : bitrates_v2)[layer - 1][bitrate_index];
+        const int per_frame = layer == 3 ? 384 : (layer == 2 || version == 3) ? 1152 : 576;
+        const int mono = (d[at + 3] >> 6) == 3;
+        const int side = version == 3 ? (mono ? 17 : 32) : (mono ? 9 : 17);
+        const int x = at + 4 + ((d[at + 1] & 1) ? 0 : 2) + side; // protection bit 0: a 2-byte CRC follows the header
+        if (x + 12 <= n && (!std::memcmp(d + x, "Xing", 4) || !std::memcmp(d + x, "Info", 4))) {
+            const std::uint32_t flags = static_cast<std::uint32_t>(d[x + 4]) << 24 | d[x + 5] << 16 | d[x + 6] << 8 | d[x + 7];
+            if (flags & 1) {
+                const std::uint32_t frames = static_cast<std::uint32_t>(d[x + 8]) << 24 | d[x + 9] << 16 | d[x + 10] << 8 | d[x + 11];
+                return static_cast<double>(frames) * per_frame / rate;
+            }
+        }
+        if (!total || static_cast<unsigned>(at) >= total) return -1.0;
+        return (total - at) * 8.0 / (kbps * 1000.0);
+    }
+    return -1.0;
+}
+
+namespace {
+// client.dll's globals are set up by its DllMain, which may not have run when BLSE hears that it was
+// loaded: bound at the first use instead.
+bool bind_camera() {
+    if (input_object) return true;
+    HMODULE client = camera_module;
+    if (!client) return false;
+    auto* base = reinterpret_cast<unsigned char*>(client);
+    auto* object = static_cast<unsigned char*>(pointer_at(base + rva_input_pointer));
+    if (!object || !module_contains(client, object)) return false;
+    void** vtable = static_cast<void**>(pointer_at(object));
+    if (vtable != reinterpret_cast<void**>(base + rva_input_vtable)) return false;
+    void* fn = pointer_at(&vtable[slot_toggle_camera]);
+    if (!is_module_code(client, fn) || !matches(fn, code_toggle, nullptr, sizeof(code_toggle))) return false;
+    input_object = object;
+    toggle_fn = fn;
+    return true;
+}
+}
+
+bool init_camera(HMODULE client) {
+    input_object = nullptr;
+    toggle_fn = nullptr;
+    camera_module = client;
+    camera_thread = GetCurrentThreadId();
+    return client != nullptr;
+}
+
+int camera_third_person() {
+    if (!bind_camera()) return -1;
+    const int v = read_byte(input_object + input_third_person);
+    return v < 0 ? -1 : v != 0 ? 1 : 0;
+}
+
+namespace {
+bool switch_mode(bool third) {
+    if (GetCurrentThreadId() != camera_thread || !level_running() || !bind_camera()) return false;
+    const int now = camera_third_person();
+    if (now < 0) return false;
+    if ((now != 0) == third) return true;
+    return call_toggle(toggle_fn, input_object) && (camera_third_person() != 0) == third;
+}
+bool switched_third_person = false; // BLSE switched to third person for a placed camera
+bool restore_pending = false;       // ... and switches back at the next game frame (the level changed)
+int restore_tries = 0;
+}
+
+bool set_camera_third_person(bool third) {
+    // A mod choosing the mode itself: BLSE does not switch it back later.
+    switched_third_person = restore_pending = false;
+    return switch_mode(third);
+}
+
+int player_fov() {
+    if (!level_running()) return -1;
+    const void* player = entity_by_index(1);
+    int v = 0;
+    return player && read_int_at(player, player_fov_field, v) ? v : -1;
+}
+
+bool set_player_fov(int degrees) {
+    if (degrees < 0 || degrees > 179 || GetCurrentThreadId() != camera_thread || !level_running()) return false;
+    const void* player = entity_by_index(1);
+    return player && write_int_at(player, player_fov_field, degrees);
+}
+
+bool init_sound(HMODULE engine) {
+    sound_iface = nullptr;
+    emit_fn = nullptr;
+    ambient_fn = nullptr;
+    sound_thread = GetCurrentThreadId();
+    auto create = engine ? reinterpret_cast<CreateInterfaceFn>(GetProcAddress(engine, "CreateInterface")) : nullptr;
+    if (!create) return false;
+    int code = 0;
+    void* iface = create("IEngineSoundClient003", &code);
+    if (!iface || !module_contains(engine, iface)) return false;
+    void** vtable = static_cast<void**>(pointer_at(iface));
+    if (!vtable || !module_contains(engine, vtable)) return false;
+    void* emit = pointer_at(&vtable[slot_emit_sound]);
+    if (!is_module_code(engine, emit) || !matches(emit, code_emit, mask_emit, sizeof(code_emit))) return false;
+    sound_iface = iface;
+    emit_fn = emit;
+    void* ambient = pointer_at(&vtable[slot_emit_ambient]);
+    ambient_fn = is_module_code(engine, ambient) && matches(ambient, code_ambient, mask_emit, sizeof(code_ambient)) ? ambient : nullptr;
+    return true;
+}
+
+bool play_ui_sound(const char* file, float volume, int pitch) {
+    if (!sound_ready() || !valid_file(file)) return false;
+    float attenuation = 0.0f;
+    clamp_sound(volume, pitch, attenuation);
+    if (ambient_fn) return call_ambient(file, volume, pitch);
+    return call_emit(view_entity, channel_auto, file, volume, 0.0f, snd_play_flags, pitch, nullptr, true); // play_sound's way
+}
+
+bool ui_sound_uses_ambient() { return ambient_fn != nullptr; }
+
+bool play_sound(const char* file, float volume, int pitch) {
+    if (!sound_ready() || !valid_file(file)) return false;
+    float attenuation = 0.0f;
+    clamp_sound(volume, pitch, attenuation);
+    return call_emit(view_entity, channel_auto, file, volume, 0.0f, snd_play_flags, pitch, nullptr, true);
+}
+
+bool play_sound_at(const char* file, const float (&origin)[3], float volume, int pitch, float attenuation) {
+    if (!sound_ready() || !valid_file(file) || !level_running()) return false;
+    for (float v : origin) if (!(v == v) || v > 1e6f || v < -1e6f) return false;
+    clamp_sound(volume, pitch, attenuation);
+    return call_emit(world_entity, channel_static, file, volume, attenuation, 0, pitch, origin, false);
+}
+
+bool play_sound_on(const char* file, int entity_index, float volume, int pitch, float attenuation) {
+    if (!sound_ready() || !valid_file(file) || !level_running() || entity_index < 1 || entity_index >= 8192) return false;
+    clamp_sound(volume, pitch, attenuation);
+    return call_emit(entity_index, channel_auto, file, volume, attenuation, 0, pitch, nullptr, true);
+}
+
+bool stop_sound(const char* file, int entity_index) {
+    if (!sound_ready() || !valid_file(file)) return false;
+    if (entity_index >= 1) return call_emit(entity_index, channel_auto, file, 0.0f, 0.0f, snd_stop, 100, nullptr, true);
+    // play_sound's (the view entity) and play_sound_at's (the world, static channel).
+    const bool a = call_emit(view_entity, channel_auto, file, 0.0f, 0.0f, snd_stop, 100, nullptr, true);
+    const float zero[3] = {0, 0, 0};
+    const bool b = level_running() && call_emit(world_entity, channel_static, file, 0.0f, 0.0f, snd_stop, 100, zero, false);
+    return a || b;
+}
+
+double sound_length(const char* file) {
+    if (!valid_file(file) || GetCurrentThreadId() != sound_thread) return -1.0;
+    // The engine strips these prefix characters (streaming, spatial hints) from sound names.
+    while (*file && std::strchr("*#@<>^)(}$!?", *file)) ++file;
+    char path[300];
+    if (std::snprintf(path, sizeof(path), "sound/%s", file) <= 0) return -1.0;
+    for (char* p = path; *p; ++p) if (*p == '\\') *p = '/';
+    static unsigned char head[16384];
+    unsigned total = 0;
+    const int n = read_game_file_start(path, head, sizeof(head), total);
+    return n <= 0 ? -1.0 : sound_file_length(head, n, total);
+}
+
+bool camera_view(float (&origin)[3], float (&angles)[3]) {
+    if (!camera_module || !level_running()) return false;
+    return read_vectors(reinterpret_cast<const unsigned char*>(camera_module), origin, angles);
+}
+
+// ---------------------------------------------------------------- camera override (b0.5.32)
+// CViewRender::Render(rect) (client.dll 0x10191f10, thiscall, ret 4) starts with the frame's view
+// setup already in `this` (origin +0x48, angles +0x60, from SetUpView): it computes the direction
+// vectors from them, stores MainViewOrigin/MainViewAngles and renders. BLSE replaces the two vectors
+// at its entry. The first instruction is mov eax,[0x101e3128] (5 bytes, an absolute address).
+namespace {
+constexpr std::uint32_t rva_render = 0x191f10, rva_render_operand = 0x1e3128;
+constexpr std::size_t view_origin = 0x48, view_angles = 0x60;
+InlineHook render_hook;
+struct Override { bool origin, angles; float o[3], a[3]; };
+Override view_override = {false, false, {0, 0, 0}, {0, 0, 0}};
+typedef void (__fastcall* RenderFn)(void*, void*, void*);
+void write_view(void* self) {
+    __try {
+        auto* p = static_cast<unsigned char*>(self);
+        if (view_override.origin) std::memcpy(p + view_origin, view_override.o, sizeof(view_override.o));
+        if (view_override.angles) std::memcpy(p + view_angles, view_override.a, sizeof(view_override.a));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+void __fastcall hook_render(void* self, void* edx, void* rect) {
+    if ((view_override.origin || view_override.angles) && level_running()) write_view(self);
+    reinterpret_cast<RenderFn>(render_hook.original())(self, edx, rect);
+}
+HMODULE render_module = nullptr; // the client.dll the render hook was installed in
+bool install_render_hook() {
+    if (!camera_module) return false;
+    auto* base = reinterpret_cast<unsigned char*>(camera_module);
+    // Checked in the code, not by the module's address: an engine restart can load client.dll again
+    // at the same address, unpatched.
+    if (render_hook.original() && render_module == camera_module && jumps_to(base + rva_render, reinterpret_cast<void*>(&hook_render))) return true;
+    unsigned char expected[5] = {0xA1};
+    const std::uint32_t operand = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(base + rva_render_operand));
+    std::memcpy(expected + 1, &operand, 4);
+    const HookResult r = render_hook.install(base + rva_render, expected, sizeof(expected), reinterpret_cast<void*>(&hook_render),
+                                             internal_owner, "BLSE: camera override");
+    const bool ok = r == HookResult::installed || r == HookResult::already_installed;
+    if (ok) render_module = camera_module;
+    return ok;
+}
+bool finite_value(float v) { return v == v && v < 1e7f && v > -1e7f; }
+Owner camera_owner = 0; // who placed the camera
+void restore_third_person() {
+    if (switched_third_person && camera_third_person() == 1) switch_mode(false);
+    switched_third_person = restore_pending = false;
+}
+}
+
+bool set_camera_view(Owner owner, const float* origin, const float* angles) {
+    if (GetCurrentThreadId() != camera_thread || (!origin && !angles)) return false;
+    for (int i = 0; i < 3; ++i)
+        if ((origin && !finite_value(origin[i])) || (angles && !finite_value(angles[i]))) return false;
+    if (!install_render_hook()) return false;
+    Override o = {origin != nullptr, angles != nullptr, {0, 0, 0}, {0, 0, 0}};
+    if (origin) std::memcpy(o.o, origin, sizeof(o.o));
+    if (angles) std::memcpy(o.a, angles, sizeof(o.a));
+    view_override = o;
+    camera_owner = owner;
+    // The game draws the player's own model only in third person (invisible from a placed
+    // camera): while the camera has its own position, BLSE switches to third person through the
+    // game's toggle and back afterwards. (Setting CInput's flag alone left the game in third person
+    // after the flag was put back: the toggle also tells the player.)
+    if (origin && restore_pending) {
+        restore_pending = false; // still in the third person BLSE switched to before the level changed
+        switched_third_person = true;
+    } else if (origin && !switched_third_person && camera_third_person() == 0) {
+        switched_third_person = switch_mode(true);
+    } else if (!origin) {
+        restore_third_person();
+    }
+    return true;
+}
+
+void clear_camera_view() {
+    view_override.origin = view_override.angles = false;
+    camera_owner = 0;
+    restore_third_person();
+}
+
+void clear_camera_view_of(Owner owner) {
+    if (camera_view_overridden() && camera_owner == owner) clear_camera_view();
+}
+
+void camera_level_changed() {
+    view_override.origin = view_override.angles = false;
+    camera_owner = 0;
+    // In the middle of the level change the game's toggle may not reach the player: at the first
+    // game frame that has one instead (camera_tick).
+    if (switched_third_person) { restore_pending = true; restore_tries = 0; }
+    switched_third_person = false;
+}
+
+void camera_tick() {
+    if (!restore_pending || GetCurrentThreadId() != camera_thread || !level_running()) return;
+    if (camera_third_person() != 1) { restore_pending = false; return; } // first person already
+    if (!entity_by_index(1)) return;
+    if (switch_mode(false) || ++restore_tries >= 100) restore_pending = false;
+}
+
+bool camera_view_overridden() { return view_override.origin || view_override.angles; }
+
+}

@@ -1,0 +1,8 @@
+// Entity patch for the map sm_apartment_1 (Stripper:Source format). Applied when the map is loaded fresh
+// (a new game, the map command, its first visit); a loaded save keeps the entities it saved.
+add:
+{
+	"classname" "info_target"
+	"targetname" "blse_sample_marker"
+	"origin" "0 0 0"
+}

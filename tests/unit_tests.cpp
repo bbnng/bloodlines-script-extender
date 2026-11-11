@@ -1,0 +1,4799 @@
+// BLSE unit tests: one executable, no game required. Fixture plugin DLLs are expected next to it.
+#include "build_profile.h"
+#include "fake_python.h"
+#include "log.h"
+#include "message_bus.h"
+#include "plugin_manager.h"
+#include "python_module.h"
+#include "save_store.h"
+#include "script_loader.h"
+#include "entity_outputs.h"
+#include "inline_hook.h"
+#include "stats.h"
+#include "plugin_guard.h"
+#include "crash_report.h"
+#include "game_events.h"
+#include "dialog.h"
+#include "game_entities.h"
+#include "inventory.h"
+#include "entity_events.h"
+#include "hud_text.h"
+#include "menus.h"
+#include "hud_overlay.h"
+#include "disciplines.h"
+#include "dialog_control.h"
+#include "dialog_content.h"
+#include "input.h"
+#include "plugin_info.h"
+#include "saveload.h"
+#include "patch_registry.h"
+#include "gameplay_events.h"
+#include "cvars.h"
+#include "items.h"
+#include "game_files.h"
+#include "ini_files.h"
+#include "plugin_guard.h"
+#include "menu_contents.h"
+#include "camera_sound.h"
+#include "models.h"
+#include "python_strings.h"
+#include "npc_ai.h"
+#include "animation.h"
+#include "model_anims.h"
+#include "item_classes.h"
+#include "world.h"
+#include "companions.h"
+#include "translations.h"
+#include "frame_stats.h"
+#include "entity_data.h"
+#include "json_files.h"
+#include "shared_db.h"
+#include "damage.h"
+#include "appearance.h"
+#include "chargen.h"
+#include "menu_sounds.h"
+#include "draw_callbacks.h"
+#include <cmath>
+#include <limits>
+#include <cstdarg>
+#include <cstdint>
+#include <map>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+static int failures = 0, checks = 0;
+#define CHECK(cond) do { ++checks; if (!(cond)) { ++failures; std::printf("  FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
+#define SECTION(name) std::printf("[%s]\n", name)
+
+using namespace blse;
+using fake::Object;
+
+// ---------------------------------------------------------------- message bus
+struct Ctx { MessageBus* bus; Subscription other; int first = 0, second = 0, third = 0; };
+static void cb_last(const char*, const void*, std::size_t, void* p) { ++static_cast<Ctx*>(p)->third; }
+static void cb_first(const char* topic, const void* payload, std::size_t size, void* p) {
+    auto& c = *static_cast<Ctx*>(p); ++c.first;
+    if (std::strcmp(topic, "test") || size != 1 || *static_cast<const char*>(payload) != 'x') c.first = -100;
+    c.bus->unsubscribe(2, c.other);
+    if (c.first == 1) c.bus->subscribe(3, "test", cb_last, &c);
+}
+static void cb_second(const char*, const void*, std::size_t, void* p) { ++static_cast<Ctx*>(p)->second; }
+struct Rec { MessageBus* bus; int calls = 0, blocked = 0; };
+static void cb_recurse(const char*, const void*, std::size_t, void* p) {
+    auto& r = *static_cast<Rec*>(p); ++r.calls;
+    if (!r.bus->publish("recursive", nullptr, 0)) ++r.blocked;
+}
+static void cb_throw(const char*, const void*, std::size_t, void*) { throw 7; }
+
+static void test_message_bus() {
+    SECTION("message bus");
+    MessageBus bus; Ctx c; c.bus = &bus;
+    CHECK(!bus.subscribe(0, "test", cb_first, &c));
+    CHECK(!bus.subscribe(1, "", cb_first, &c));
+    CHECK(!bus.subscribe(1, "test", nullptr, &c));
+    auto a = bus.subscribe(1, "test", cb_first, &c);
+    c.other = bus.subscribe(2, "test", cb_second, &c);
+    CHECK(a && c.other && !bus.unsubscribe(3, a));
+    CHECK(bus.subscriber_count("test") == 2);
+    const char x = 'x';
+    // first removes second before it runs and adds a third that must not see this dispatch
+    CHECK(bus.publish("test", &x, 1) && c.first == 1 && c.second == 0 && c.third == 0);
+    CHECK(bus.publish("test", &x, 1) && c.first == 2 && c.third == 1);
+    bus.remove_owner(1); bus.remove_owner(3);
+    CHECK(bus.publish("test", &x, 1) && c.first == 2 && c.third == 1);
+    CHECK(!bus.publish("test", nullptr, 1) && !bus.publish("", nullptr, 0) && !bus.publish(nullptr, nullptr, 0));
+    const std::string max_topic(128, 'x'), too_long(129, 'x');
+    CHECK(valid_topic(max_topic.c_str()) && !valid_topic(too_long.c_str()));
+    CHECK(reserved_topic("blse.x") && !reserved_topic("blsex") && !reserved_topic("mod.blse."));
+    Rec r; r.bus = &bus;
+    CHECK(bus.subscribe(4, "recursive", cb_recurse, &r) && bus.publish("recursive", nullptr, 0));
+    CHECK(r.calls == static_cast<int>(max_publish_depth) && r.blocked == 1);
+    bus.remove_owner(4);
+    auto t = bus.subscribe(5, "throw", cb_throw, nullptr);
+    bool caught = false;
+    try { bus.publish("throw", nullptr, 0); } catch (int) { caught = true; }
+    CHECK(caught && bus.unsubscribe(5, t) && bus.publish("throw", nullptr, 0)); // depth restored after throw
+}
+
+// ---------------------------------------------------------------- build profile
+static void test_build_profile() {
+    SECTION("build profile");
+    Sha256 out{};
+    CHECK(sha256_bytes("abc", 3, out));
+    CHECK(to_hex(out) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    Sha256 known[module_count] = {};
+    BuildProfile profiles[] = {{"one", {}}, {"two", {}}};
+    for (int m = 0; m < module_count; ++m) { profiles[1].hashes[m][0] = static_cast<std::uint8_t>(m + 1); known[m][0] = static_cast<std::uint8_t>(m + 1); }
+    profiles[0].hashes[0][0] = 9;
+    CHECK(identify_build(known, profiles, 2) == &profiles[1]);
+    known[3][31] = 1;
+    CHECK(identify_build(known, profiles, 2) == nullptr);
+    CHECK(identify_build(known) == nullptr);
+    CHECK(!sha256_file(L"C:\\this-file-should-not-exist-blse.bin", out));
+}
+
+// ---------------------------------------------------------------- python module
+static std::vector<std::string> logged;
+static void capture(const char* m) { logged.push_back(m); }
+static bool logged_contains(const char* s) { for (auto& l : logged) if (l.find(s) != std::string::npos) return true; return false; }
+static long as_int(Object* o) { return o && fake::as(o)->kind == fake::k_int ? fake::as(o)->i : -999; }
+
+struct NativeSeen { int count = 0; std::string topic, data; };
+static void native_listener(const char* topic, const void* payload, std::size_t size, void* user) {
+    auto* s = static_cast<NativeSeen*>(user); ++s->count; s->topic = topic; s->data.assign(static_cast<const char*>(payload), size);
+}
+
+static void test_python_module() {
+    SECTION("python module");
+    fake::reset(); logged.clear();
+    const int live_before = fake::live;
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"0.2.0", nullptr}, capture);
+        CHECK(mod.install());
+        CHECK(fake::methods != nullptr);
+        CHECK(!mod.install() && logged_contains("already exists")); // never replaces an existing module
+
+        Object* v = fake::call("version", {});
+        CHECK(v && fake::as(v)->s == "0.2.0"); py::decref(v);
+        CHECK(!fake::call("version", {fake::integer(1)}) && fake::error == fake::p_type_error); fake::ErrClear();
+        Object* b = fake::call("build_id", {});
+        CHECK(b == &fake::none_obj); py::decref(b);
+        Object* l = fake::call("log", {fake::str("hello")});
+        CHECK(l == &fake::none_obj && logged_contains("[python] hello")); py::decref(l);
+
+        // Python subscriber receives native publishes; argument and topic validation
+        std::vector<std::string> got;
+        Object* fn = fake::func([&](Object* args) -> Object* {
+            got.push_back(fake::as(fake::as(args)->items[0])->s + "=" + fake::as(fake::as(args)->items[1])->s);
+            py::incref(&fake::none_obj); return &fake::none_obj;
+        });
+        Object* token = fake::call("subscribe", {fake::str("mod.topic"), (py::incref(fn), fn)});
+        CHECK(as_int(token) > 0);
+        CHECK(fn->refcnt == 2); // ours + the module's
+        CHECK(mod.python_subscriptions() == 1);
+        CHECK(!fake::call("subscribe", {fake::str("mod.topic"), fake::str("not callable")}) && fake::error == fake::p_type_error); fake::ErrClear();
+        CHECK(!fake::call("subscribe", {fake::str(""), (py::incref(fn), fn)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(bus.publish("mod.topic", "a\0b", 3));
+        CHECK(got.size() == 1 && got[0] == std::string("mod.topic=a\0b", 13));
+
+        // Python publish reaches native subscribers, binary-safe; reserved topics are refused
+        NativeSeen seen;
+        bus.subscribe(7, "mod.native", native_listener, &seen);
+        Object* r = fake::call("publish", {fake::str("mod.native"), fake::str(std::string("x\0y", 3))});
+        CHECK(as_int(r) == 1 && seen.count == 1 && seen.data == std::string("x\0y", 3)); py::decref(r);
+        r = fake::call("publish", {fake::str("mod.native")});
+        CHECK(as_int(r) == 1 && seen.count == 2 && seen.data.empty()); py::decref(r);
+        CHECK(!fake::call("publish", {fake::str("blse.post_load")}) && fake::error == fake::p_value_error); fake::ErrClear();
+
+        // A raising subscriber is reported and cleared; SystemExit never reaches PyErr_Print
+        Object* bad = fake::func([](Object*) -> Object* { fake::ErrSetString(fake::p_value_error, "boom"); return nullptr; });
+        Object* t2 = fake::call("subscribe", {fake::str("mod.bad"), (py::incref(bad), bad)});
+        CHECK(bus.publish("mod.bad", nullptr, 0) && fake::printed == 1 && !fake::error);
+        Object* quit = fake::func([](Object*) -> Object* { fake::ErrSetString(fake::p_system_exit, "bye"); return nullptr; });
+        Object* t3 = fake::call("subscribe", {fake::str("mod.quit"), (py::incref(quit), quit)});
+        CHECK(bus.publish("mod.quit", nullptr, 0) && fake::printed == 1 && !fake::error && logged_contains("SystemExit"));
+
+        // A subscriber that unsubscribes itself while running is safe
+        Object* self_token = nullptr;
+        Object* once = fake::func([&](Object*) -> Object* {
+            Object* res = fake::call("unsubscribe", {(py::incref(self_token), self_token)});
+            py::decref(res); py::incref(&fake::none_obj); return &fake::none_obj;
+        });
+        self_token = fake::call("subscribe", {fake::str("mod.once"), (py::incref(once), once)});
+        CHECK(bus.publish("mod.once", nullptr, 0) && bus.subscriber_count("mod.once") == 0);
+        CHECK(once->refcnt == 1);
+
+        // unsubscribe
+        r = fake::call("unsubscribe", {(py::incref(token), token)});
+        CHECK(as_int(r) == 1 && fn->refcnt == 1); py::decref(r);
+        r = fake::call("unsubscribe", {(py::incref(token), token)});
+        CHECK(as_int(r) == 0); py::decref(r);
+        CHECK(bus.publish("mod.topic", "z", 1) && got.size() == 1);
+
+        // many subscriptions are logged (a script subscribing again at every load)
+        {
+            const std::size_t before = mod.python_subscriptions();
+            std::vector<Object*> many;
+            while (mod.python_subscriptions() < 256) many.push_back(fake::call("subscribe", {fake::str("mod.many"), (py::incref(fn), fn)}));
+            CHECK(before < 256 && logged_contains("256 subscriptions now") && logged_contains("'mod.many'"));
+            for (Object* t : many) { Object* res = fake::call("unsubscribe", {t}); CHECK(as_int(res) == 1); py::decref(res); }
+            CHECK(mod.python_subscriptions() == before && fn->refcnt == 1);
+        }
+
+        // engine restart: subscriptions dropped (callables leaked on purpose), module re-registered
+        fake::modules.clear();
+        CHECK(mod.reinstall_after_restart() && mod.python_subscriptions() == 0);
+        CHECK(bus.subscriber_count("mod.bad") == 0 && bad->refcnt == 2 && quit->refcnt == 2);
+        py::decref(bad); py::decref(quit); // the intentionally leaked references
+        py::decref(bad); py::decref(quit);
+        for (Object* o : {token, t2, t3, self_token, fn, once}) py::decref(o);
+    }
+    fake::clear_created_modules(); // blse_native belongs to the interpreter (sys.modules)
+    CHECK(fake::live == live_before);
+
+    // install() failure modes leave no partial state
+    fake::reset(); logged.clear();
+    {
+        PythonModule mod(api, bus, {"0.2.0", "profile"}, capture);
+        fake::error = fake::p_type_error;
+        CHECK(!mod.install() && fake::error == fake::p_type_error && fake::modules.empty()); // existing error untouched
+        fake::ErrClear();
+        fake::initialized = 0;
+        CHECK(!mod.install()); fake::initialized = 1;
+        fake::fail_init = 1;
+        CHECK(!mod.install() && fake::modules.empty() && !fake::error);
+        fake::fail_init = 0;
+        CHECK(mod.install());
+        Object* b = fake::call("build_id", {});
+        CHECK(b && fake::as(b)->s == "profile"); py::decref(b);
+    }
+    fake::clear_created_modules();
+    CHECK(fake::live == live_before);
+}
+
+// ---------------------------------------------------------------- save store (G.blse_data)
+static Object* g_data() { auto it = fake::g_obj.dict.find("blse_data"); return it == fake::g_obj.dict.end() ? nullptr : it->second; }
+static void test_save_store() {
+    SECTION("save store");
+    fake::reset();
+    const int live_before = fake::live;
+    const py::Api api = fake::api();
+    {
+        GameSaveStore store(api);
+        std::string v = "unchanged";
+        CHECK(!store.get("mod.k", v) && v == "unchanged");      // nothing stored yet
+        CHECK(store.set("mod.k", nullptr, 0));                   // removing nothing succeeds ...
+        CHECK(!g_data());                                        // ... without creating G.blse_data
+        CHECK(store.set("mod.k", "a\0b", 3));
+        CHECK(g_data() && g_data()->type == &fake::dict_type);
+        CHECK(store.get("mod.k", v) && v == std::string("a\0b", 3));
+        CHECK(store.set("mod.k", "zz", 2) && store.get("mod.k", v) && v == "zz"); // overwrite
+        // b0.5.40: a long value goes into G as a list of short strings (the game reads long lines badly).
+        std::string long_value;
+        for (int i = 0; i < 300; ++i) long_value += static_cast<char>(i % 7 == 0 ? '\n' : 'a' + i % 26);
+        CHECK(store.set("mod.long", long_value.data(), long_value.size()) && store.get("mod.long", v) && v == long_value);
+        Object* stored = fake::DictGetItemString(g_data(), "mod.long");
+        CHECK(stored && stored->type == &fake::list_type && fake::as(stored)->items.size() > 2);
+        bool short_pieces = true;
+        for (auto* piece : fake::as(stored)->items) if (fake::as(piece)->s.size() > 96) short_pieces = false;
+        CHECK(short_pieces);
+        CHECK(split_for_pickle(std::string(96, 'x')).empty() && split_for_pickle(std::string(97, 'x')).size() == 2 &&
+              split_for_pickle(std::string(30, '\x01')).size() == 2); // 4 characters each when quoted
+        CHECK(store.set("mod.long", "short", 5) && store.get("mod.long", v) && v == "short");
+        CHECK(store.set("mod.empty", "", 0) && store.get("mod.empty", v) && v.empty()); // empty value, not removal
+        CHECK(store.set("mod.k", nullptr, 0) && !store.get("mod.k", v));
+        CHECK(!store.set("blse.k", "1", 1) && !store.set("", "1", 1) && !store.set(nullptr, "1", 1));
+        CHECK(!store.set("mod.k", nullptr, 1));                  // null data with a size
+        CHECK(!store.set("mod.big", "x", max_save_value + 1));
+        CHECK(!fake::error);
+        // BLSE's own entries (b0.5.25): only under "blse.", and invisible to mods.
+        CHECK(store.set_reserved(session_key, "1", 1) && store.get_reserved(session_key, v) && v == "1");
+        CHECK(!store.get(session_key, v) && !store.set_reserved("mod.k", "1", 1) && !store.get_reserved("mod.k", v));
+        CHECK(version_key("mod.rec") == "blse.ver/mod.rec" && version_key("blse.x").empty() && version_key("").empty());
+        CHECK(version_key(std::string(119, 'k').c_str()).size() == 128 && version_key(std::string(120, 'k').c_str()).empty());
+        // A key is one line of the pickled G, read back by the game's own reader when BLSE is
+        // removed: at most 117 plain characters (S'<key>' within 120), also with BLSE's reader.
+        CHECK(save_key_fits_line(std::string(117, 'k').c_str()) && !save_key_fits_line(std::string(118, 'k').c_str()) &&
+              !save_key_fits_line((std::string(112, 'k') + "\"\"\"").c_str()) && !save_key_fits_line(nullptr));
+        CHECK(store.set(std::string(117, 'k').c_str(), "1", 1) && !store.set(std::string(118, 'k').c_str(), "1", 1));
+        CHECK(store.set(std::string(117, 'k').c_str(), nullptr, 0)); // removing needs no line
+        CHECK(store.set_reserved(version_key("mod.rec").c_str(), "\x02\0\0\0", 4) && store.get_reserved(version_key("mod.rec").c_str(), v) && v.size() == 4);
+        CHECK(store.set_reserved(session_key, nullptr, 0) && !store.get_reserved(session_key, v));
+
+        // The game replaces G's dict on load; the store must follow it, not cache it.
+        fake::clear_g();
+        CHECK(!store.get("mod.empty", v));
+        // Unknown G attributes answered with None or 0 count as unset.
+        fake::g_unknown = fake::answer_none;
+        CHECK(store.set("mod.n", "1", 1) && store.get("mod.n", v) && v == "1");
+        fake::clear_g(); fake::g_unknown = fake::answer_zero;
+        CHECK(store.set("mod.n", "2", 1) && store.get("mod.n", v) && v == "2");
+        fake::clear_g(); fake::g_unknown = fake::raise_error;
+
+        // Something else owns G.blse_data: never overwrite it.
+        Object* foreign = fake::str("foreign");
+        fake::ObjectSetAttrString(&fake::g_obj, "blse_data", foreign); py::decref(foreign);
+        CHECK(!store.set("mod.k", "1", 1) && !store.get("mod.k", v));
+        CHECK(fake::as(g_data())->s == "foreign" && !fake::error);
+        fake::clear_g();
+        // A non-string value under a key is not returned.
+        CHECK(store.set("mod.k", "1", 1));
+        Object* number = fake::integer(5);
+        fake::DictSetItemString(g_data(), "mod.k", number); py::decref(number);
+        CHECK(!store.get("mod.k", v));
+        fake::clear_g();
+
+        fake::fail_setattr = true;                               // G refuses the attribute
+        CHECK(!store.set("mod.k", "1", 1) && !fake::error);
+        fake::fail_setattr = false;
+        fake::g_exists = false;                                  // scripts not initialized yet
+        CHECK(!store.set("mod.k", "1", 1) && !store.get("mod.k", v) && !fake::error);
+        fake::g_exists = true;
+        fake::ErrSetString(fake::p_value_error, "pending");      // never clobber a pending exception
+        CHECK(!store.set("mod.k", "1", 1) && fake::error == fake::p_value_error);
+        fake::ErrClear();
+        fake::initialized = 0;
+        CHECK(!store.set("mod.k", "1", 1));
+        fake::initialized = 1;
+    }
+    fake::clear_g();
+    CHECK(fake::live == live_before);
+    fake::reset();
+}
+
+// ---------------------------------------------------------------- console
+struct FakeConsole : ConsoleEngine {
+    std::vector<EngineCommand*> list;
+    std::vector<std::string> game_names, argv_store;
+    std::string args, printed;
+    bool refuse = false;
+    bool contains(const EngineCommand* c) override { for (auto* x : list) if (x == c) return true; return false; }
+    bool name_taken(const char* n) override {
+        for (auto& g : game_names) if (!_stricmp(g.c_str(), n)) return true;
+        for (auto* c : list) if (!_stricmp(c->parent->name, n)) return true;
+        return false;
+    }
+    bool add(EngineCommand* c) override {
+        // Mirrors the engine's RegisterConCommandBase preconditions (next must be null, not registered).
+        if (refuse || c->next || c->parent->registered) return false;
+        list.push_back(c);
+        return true;
+    }
+    void arguments(std::vector<const char*>& v, const char*& a) override { for (auto& s : argv_store) v.push_back(s.c_str()); a = args.c_str(); }
+    void print(const char* t) override { printed += t; }
+};
+// Calls a command the way engine.dll does: through vtable slots on the raw object.
+static void engine_dispatch(EngineCommand* c) {
+    void** vt = *reinterpret_cast<void***>(c);
+    reinterpret_cast<void (__fastcall*)(void*, void*)>(vt[6])(c, nullptr);
+}
+struct Calls { int count = 0; std::string last; };
+static void record_command(void* user, const CommandArgs& a) {
+    auto& c = *static_cast<Calls*>(user);
+    ++c.count;
+    c.last = std::to_string(a.argc) + "|" + a.argv[0] + "|" + (a.argc > 1 ? a.argv[1] : "") + "|" + a.args;
+}
+static void throwing_command(void*, const CommandArgs&) { throw 1; }
+
+static void test_console() {
+    SECTION("console");
+    CHECK(valid_command_name("mymod_cmd", 1) && valid_command_name("a", 1) && valid_command_name(std::string(63, 'x').c_str(), 1));
+    CHECK(!valid_command_name("", 1) && !valid_command_name(nullptr, 1) && !valid_command_name("has space", 1) && !valid_command_name("dot.ted", 1));
+    CHECK(!valid_command_name(std::string(64, 'x').c_str(), 1) && !valid_command_name("BLSE_x", 1) && valid_command_name("blse_x", 0));
+
+    logged.clear();
+    ConsoleRegistry reg(GetCurrentThreadId(), capture);
+    Calls calls;
+    // Commands added before the engine console is ready are registered on attach.
+    CHECK(reg.add(1, "mod_early", "Early.", record_command, &calls) == AddCommand::ok);
+    FakeConsole engine;
+    engine.game_names = {"map", "god"};
+    reg.attach(&engine);
+    CHECK(engine.list.size() == 1);
+    EngineCommand* early = engine.list[0];
+    // Engine-visible layout (ConCommandBase/ConCommand, verified against engine.dll).
+    auto* raw = reinterpret_cast<unsigned char*>(early);
+    CHECK(*reinterpret_cast<void**>(raw + 4) == early);                 // parent
+    CHECK(raw[0xc] == 1);                                               // registered
+    CHECK(!std::strcmp(*reinterpret_cast<const char**>(raw + 0x10), "mod_early"));
+    CHECK(!std::strcmp(*reinterpret_cast<const char**>(raw + 0x14), "Early."));
+    CHECK(*reinterpret_cast<int*>(raw + 0x18) == 0);                    // flags
+    CHECK(*reinterpret_cast<void**>(raw + 0x1c) == nullptr && *reinterpret_cast<void**>(raw + 0x20) == nullptr && raw[0x24] == 0);
+    void** vt = *reinterpret_cast<void***>(early);
+    CHECK(reinterpret_cast<bool (__fastcall*)(void*, void*)>(vt[1])(early, nullptr));        // IsCommand
+    CHECK(reinterpret_cast<int (__fastcall*)(void*, void*, const char*, void*)>(vt[4])(early, nullptr, "m", nullptr) == 0);
+    CHECK(!reinterpret_cast<bool (__fastcall*)(void*, void*)>(vt[5])(early, nullptr));       // CanAutoComplete
+    CHECK(reinterpret_cast<void* (__fastcall*)(void*, void*, unsigned)>(vt[0])(early, nullptr, 1) == early); // never frees
+
+    engine.argv_store = {"mod_early", "one", "two"};
+    engine.args = "one two";
+    engine_dispatch(early);
+    CHECK(calls.count == 1 && calls.last == "3|mod_early|one|one two");
+
+    // Names: game commands, other owners, invalid names; the same owner replaces its handler.
+    CHECK(reg.add(1, "GOD", "", record_command, &calls) == AddCommand::name_taken);
+    CHECK(reg.add(2, "MOD_EARLY", "", record_command, &calls) == AddCommand::owned_by_other);
+    CHECK(reg.add(2, "bad name", "", record_command, &calls) == AddCommand::invalid_name);
+    CHECK(reg.add(2, "mod_x", "", nullptr, &calls) == AddCommand::invalid_name);
+    Calls second;
+    CHECK(reg.add(1, "mod_early", "New help.", record_command, &second) == AddCommand::ok && engine.list.size() == 1);
+    CHECK(!std::strcmp(early->help, "New help."));
+    engine_dispatch(early);
+    CHECK(calls.count == 1 && second.count == 1);
+    // Added while attached: registered immediately. A refusing engine is reported.
+    CHECK(reg.add(2, "mod_late", "", throwing_command, nullptr) == AddCommand::ok && engine.list.size() == 2);
+    engine.argv_store = {"mod_late"}; engine.args = "";
+    engine_dispatch(engine.list[1]);                                    // a throwing handler never unwinds into the engine
+    CHECK(engine.printed.find("mod_late: the command failed") != std::string::npos);
+    engine.refuse = true;
+    CHECK(reg.add(2, "mod_refused", "", record_command, &calls) == AddCommand::name_taken && reg.size() == 2);
+    engine.refuse = false;
+
+    // Handlers cleared (plugin rejected / Python after restart): the command reports it.
+    reg.clear_handlers(1);
+    engine.printed.clear();
+    engine_dispatch(early);
+    CHECK(second.count == 1 && engine.printed.find("mod_early: not available") != std::string::npos);
+    CHECK(reg.add(1, "mod_early", "", record_command, &second) == AddCommand::ok);
+    engine_dispatch(early);
+    CHECK(second.count == 2);
+
+    // Engine restart with a fresh engine list: every command is registered again (next reset).
+    FakeConsole fresh;
+    reg.attach(&fresh);
+    CHECK(fresh.list.size() == 2 && early->next == nullptr && early->registered);
+    // Engine restart where the engine kept its list: nothing is added twice.
+    reg.attach(&fresh);
+    CHECK(fresh.list.size() == 2);
+    // A name the game took meanwhile is skipped and logged.
+    FakeConsole taken; taken.game_names = {"mod_late"};
+    reg.attach(&taken);
+    CHECK(taken.list.size() == 1 && logged_contains("'mod_late' is now taken"));
+    // Calls from another thread are ignored.
+    struct Arg { EngineCommand* c; } arg{early};
+    HANDLE t = CreateThread(nullptr, 0, [](void* p) -> DWORD { engine_dispatch(static_cast<Arg*>(p)->c); return 0; }, &arg, 0, nullptr);
+    WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    CHECK(second.count == 2);
+    reg.attach(nullptr);
+    engine_dispatch(early);                                             // detached: ignored
+    CHECK(second.count == 2);
+}
+
+static void test_python_commands() {
+    SECTION("python commands");
+    fake::reset(); logged.clear();
+    const int live_before = fake::live;
+    py::Api api = fake::api();
+    MessageBus bus;
+    ConsoleRegistry reg(GetCurrentThreadId(), capture);
+    FakeConsole engine;
+    reg.attach(&engine);
+    {
+        PythonModule mod(api, bus, {"0.4.0", nullptr}, capture, &reg);
+        CHECK(mod.install());
+        std::vector<std::string> got;
+        Object* fn = fake::func([&](Object* args) -> Object* {
+            got.push_back(fake::as(fake::as(args)->items[0])->s + "/" + fake::as(fake::as(args)->items[1])->s);
+            py::incref(&fake::none_obj); return &fake::none_obj;
+        });
+        Object* r = fake::call("add_command", {fake::str("py_cmd"), (py::incref(fn), fn), fake::str("Help.")});
+        CHECK(as_int(r) == 1 && engine.list.size() == 1 && fn->refcnt == 2); py::decref(r);
+        engine.argv_store = {"py_cmd", "a"}; engine.args = "a b";
+        engine_dispatch(engine.list[0]);
+        CHECK(got.size() == 1 && got[0] == "py_cmd/a b");
+        r = fake::call("console_print", {fake::str("hi")});
+        CHECK(r == &fake::none_obj && engine.printed == "hi\n"); py::decref(r);
+        // Re-adding replaces the callable and releases the old one.
+        Object* fn2 = fake::func([&](Object*) -> Object* { got.push_back("second"); py::incref(&fake::none_obj); return &fake::none_obj; });
+        r = fake::call("add_command", {fake::str("PY_CMD"), (py::incref(fn2), fn2)});
+        CHECK(as_int(r) == 1 && fn->refcnt == 1 && fn2->refcnt == 2 && engine.list.size() == 1); py::decref(r);
+        engine_dispatch(engine.list[0]);
+        CHECK(got.size() == 2 && got[1] == "second");
+        CHECK(!fake::call("add_command", {fake::str("bad name"), (py::incref(fn), fn)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("add_command", {fake::str("py_x"), fake::str("no")}) && fake::error == fake::p_type_error); fake::ErrClear();
+        engine.game_names = {"god"};
+        CHECK(!fake::call("add_command", {fake::str("god"), (py::incref(fn), fn)}) && fake::error == fake::p_runtime_error); fake::ErrClear();
+        // An exception in the command is printed, not propagated; SystemExit is ignored.
+        Object* bad = fake::func([&](Object*) -> Object* { fake::ErrSetString(fake::p_system_exit, "quit"); return nullptr; });
+        r = fake::call("add_command", {fake::str("py_quit"), bad}); py::decref(r);
+        engine.argv_store = {"py_quit"}; engine.args = "";
+        engine_dispatch(engine.list[1]);
+        CHECK(!fake::error && logged_contains("SystemExit from a console command was ignored"));
+        // Engine restart: Python commands stay registered but lose their handlers.
+        fake::modules.erase("blse"); // the game's _vtmb_reset discards non-builtin modules
+        CHECK(mod.reinstall_after_restart());
+        engine.printed.clear();
+        engine_dispatch(engine.list[0]);
+        CHECK(got.size() == 2 && engine.printed.find("not available") != std::string::npos);
+        py::decref(fn); py::decref(fn2);
+    }
+    // Callables leaked deliberately on restart (they belong to the discarded interpreter state).
+    CHECK(fake::live >= live_before);
+    fake::reset();
+}
+
+// ---------------------------------------------------------------- script loader
+static void write_file(const std::wstring& path, const std::string& bytes) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD n = 0;
+    if (f != INVALID_HANDLE_VALUE) { WriteFile(f, bytes.data(), static_cast<DWORD>(bytes.size()), &n, nullptr); CloseHandle(f); }
+}
+static std::wstring exe_dir() {
+    wchar_t p[MAX_PATH]; GetModuleFileNameW(nullptr, p, MAX_PATH);
+    std::wstring s(p); return s.substr(0, s.find_last_of(L"\\/") + 1);
+}
+static void test_script_loader() {
+    SECTION("script loader");
+    std::string s = "\xEF\xBB\xBF" "a\r\nb\rc";
+    CHECK(normalize_source(s) && s == "a\nb\nc\n");
+    s = "";
+    CHECK(normalize_source(s) && s == "\n");
+    s = std::string("a\0b", 3);
+    CHECK(!normalize_source(s));
+    CHECK(valid_script_name(L"my_mod2") && valid_script_name(L"_x") && !valid_script_name(L"2mod") &&
+          !valid_script_name(L"my-mod") && !valid_script_name(L"") && !valid_script_name(std::wstring(65, L'a')));
+
+    const std::wstring dir = exe_dir() + L"scripts-test\\";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileW((dir + L"*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) { do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW((dir + fd.cFileName).c_str()); } while (FindNextFileW(h, &fd)); FindClose(h); }
+    write_file(dir + L"b_fail.py", "raise\n");
+    write_file(dir + L"A_first.py", "x = 1\r\n");
+    write_file(dir + L"c_quit.py", "raise SystemExit\n");
+    write_file(dir + L"d_syntax.py", "syntax error\n");
+    write_file(dir + L"9bad.py", "x = 1\n");
+    write_file(dir + L"e_bom.py", "\xEF\xBB\xBF" "y = 2");
+    write_file(dir + L"f_nul.py", std::string("x\0", 2));
+    write_file(dir + L"g.pyc", "compiled");
+    write_file(dir + L"notes.txt", "not a script");
+
+    fake::reset(); logged.clear();
+    const int live_before = fake::live;
+    const py::Api api = fake::api();
+    const ScriptRun r = run_scripts(api, dir, capture);
+    CHECK(r.run == 2 && r.failed == 4 && r.skipped == 1);
+    CHECK(fake::executed.size() == 2);
+    CHECK(fake::executed[0].size() > 10 && fake::executed[0].substr(fake::executed[0].size() - 10) == "A_first.py");
+    CHECK(fake::executed[1].substr(fake::executed[1].size() - 8) == "e_bom.py");
+    // Successful scripts stay importable as blsemod_<name>; failed ones are removed like a failed import.
+    Object* first = fake::DictGetItemString(&fake::modules_dict, "blsemod_A_first");
+    CHECK(first && fake::as(fake::as(first)->items[0])->dict.count("x") && fake::as(fake::as(fake::as(first)->items[0])->dict["x"])->s == "1");
+    CHECK(fake::as(fake::as(first)->items[0])->dict.count("__builtins__") && fake::as(fake::as(first)->items[0])->dict.count("__file__"));
+    CHECK(!fake::DictGetItemString(&fake::modules_dict, "blsemod_b_fail") && !fake::DictGetItemString(&fake::modules_dict, "blsemod_c_quit"));
+    CHECK(fake::DictGetItemString(&fake::modules_dict, "blsemod_e_bom"));
+    CHECK(fake::printed == 2 && !fake::error);                  // tracebacks for b and d; SystemExit never printed (it would quit)
+    CHECK(logged_contains("SystemExit from a script was ignored") && logged_contains("script 9bad.py: skipped"));
+    CHECK(logged_contains("script f_nul.py: contains NUL bytes") && logged_contains("script d_syntax.py: compiling failed"));
+    CHECK(logged_contains("script b_fail.py: running failed") && logged_contains("script A_first.py: ok"));
+    // A pending error stops the run instead of being clobbered.
+    fake::clear_created_modules(); logged.clear();
+    fake::ErrSetString(fake::p_value_error, "pending");
+    const ScriptRun r2 = run_scripts(api, dir, capture);
+    CHECK(r2.run == 0 && fake::error == fake::p_value_error && logged_contains("remaining scripts skipped"));
+    fake::ErrClear();
+    CHECK(run_scripts(api, dir + L"missing\\", capture).run == 0);
+    fake::reset();
+    CHECK(fake::live == live_before);
+}
+
+// ---------------------------------------------------------------- deferred Python delivery
+static void test_python_deferred() {
+    SECTION("python deferred delivery");
+    fake::reset(); logged.clear();
+    const int live_before = fake::live;
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"b0.5.1", nullptr}, capture);
+        CHECK(mod.install());
+        CHECK(deferred_for_python(BLSE_MSG_ENTITY_OUTPUT) && !deferred_for_python(BLSE_MSG_LEVEL_INIT) && !deferred_for_python(nullptr));
+        std::vector<std::string> got;
+        bool republish = false;
+        Object* fn = fake::func([&](Object* args) -> Object* {
+            got.push_back(fake::as(fake::as(args)->items[1])->s);
+            if (republish) { republish = false; bus.publish(BLSE_MSG_ENTITY_OUTPUT, "again", 5); }
+            py::incref(&fake::none_obj); return &fake::none_obj;
+        });
+        Object* token = fake::call("subscribe", {fake::str(BLSE_MSG_ENTITY_OUTPUT), (py::incref(fn), fn)});
+        const int t = as_int(token);
+        py::decref(token);
+        CHECK(bus.publish(BLSE_MSG_ENTITY_OUTPUT, "OnDeath\0npc", 11));
+        CHECK(got.empty() && mod.deferred_count() == 1 && fn->refcnt == 3); // queued, holding its own reference
+        mod.flush_deferred();
+        CHECK(got.size() == 1 && got[0] == std::string("OnDeath\0npc", 11) && mod.deferred_count() == 0 && fn->refcnt == 2);
+        // A message published while flushing waits for the next safe point.
+        republish = true;
+        bus.publish(BLSE_MSG_ENTITY_OUTPUT, "x", 1);
+        mod.flush_deferred();
+        CHECK(got.size() == 2 && mod.deferred_count() == 1);
+        mod.flush_deferred();
+        CHECK(got.size() == 3 && got[2] == "again");
+        // Unsubscribed before the safe point: not delivered, reference released.
+        bus.publish(BLSE_MSG_ENTITY_OUTPUT, "late", 4);
+        Object* r = fake::call("unsubscribe", {fake::integer(t)}); py::decref(r);
+        mod.flush_deferred();
+        CHECK(got.size() == 3 && fn->refcnt == 1);
+        // Flood: at most max_deferred are kept, the rest dropped and reported once.
+        token = fake::call("subscribe", {fake::str(BLSE_MSG_ENTITY_OUTPUT), (py::incref(fn), fn)}); py::decref(token);
+        for (std::size_t i = 0; i < max_deferred + 5; ++i) bus.publish(BLSE_MSG_ENTITY_OUTPUT, "f", 1);
+        CHECK(mod.deferred_count() == max_deferred);
+        mod.flush_deferred();
+        CHECK(got.size() == 3 + max_deferred && logged_contains("5 queued message(s) dropped"));
+        // Other topics are still delivered immediately.
+        Object* tok2 = fake::call("subscribe", {fake::str("mod.now"), (py::incref(fn), fn)}); py::decref(tok2);
+        bus.publish("mod.now", "n", 1);
+        CHECK(got.size() == 4 + max_deferred && mod.deferred_count() == 0);
+        // Anything published from inside game internals (e.g. a native entity_output handler
+        // publishing its own topic) is deferred too; outside, the same topic is immediate.
+        const std::size_t before_internal = got.size();
+        {
+            InternalsScope internals;
+            CHECK(in_game_internals());
+            bus.publish("mod.now", "i", 1);
+            CHECK(got.size() == before_internal && mod.deferred_count() == 1);
+        }
+        CHECK(!in_game_internals());
+        // A pending Python exception at the safe point: the queue waits (reported once), nothing is clobbered.
+        fake::ErrSetString(fake::p_value_error, "pending");
+        mod.flush_deferred();
+        mod.flush_deferred();
+        CHECK(mod.deferred_count() == 1 && fake::error == fake::p_value_error && got.size() == before_internal);
+        int reports = 0;
+        for (auto& line : logged) if (line.find("pending at a safe point") != std::string::npos) ++reports;
+        CHECK(reports == 1);
+        fake::ErrClear();
+        mod.flush_deferred();
+        CHECK(got.size() == before_internal + 1 && got.back() == "i" && mod.deferred_count() == 0);
+        // Queued messages at destruction are released.
+        bus.publish(BLSE_MSG_ENTITY_OUTPUT, "q", 1);
+        py::decref(token);
+        py::decref(fn);
+    }
+    fake::reset();
+    CHECK(fake::live == live_before);
+}
+
+// ---------------------------------------------------------------- python_exec / python_eval
+static void test_script_host() {
+    SECTION("python exec/eval");
+    fake::reset(); logged.clear();
+    const int live_before = fake::live;
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"b0.5.2", nullptr}, capture);
+        CHECK(mod.install());
+        CHECK(mod.exec("x = 5\r\n") == ExecResult::ran && fake::main_dict.dict.count("x"));
+        std::string v;
+        CHECK(mod.eval("x", v) && v == "5");
+        CHECK(mod.eval("x\n", v) && v == "5");                  // trailing newline is fine
+        const int printed = fake::printed;
+        CHECK(mod.exec("raise") == ExecResult::failed && fake::printed == printed + 1 && !fake::error);
+        CHECK(!mod.eval("raise", v) && fake::printed == printed + 2 && !fake::error);
+        CHECK(mod.exec("raise SystemExit") == ExecResult::failed && fake::printed == printed + 2 && !fake::error); // never printed (would quit)
+        CHECK(mod.exec(nullptr) == ExecResult::failed && !mod.eval(nullptr, v));
+        CHECK(mod.exec(std::string("a\0b", 3).c_str()) == ExecResult::ran); // stops at NUL like any C string
+        // Inside game internals: exec waits for the safe point, eval refuses.
+        {
+            InternalsScope internals;
+            CHECK(mod.exec("y = 1") == ExecResult::queued && mod.queued_exec_count() == 1);
+            CHECK(!mod.eval("x", v));
+        }
+        CHECK(!fake::main_dict.dict.count("y"));
+        mod.flush_deferred();
+        CHECK(fake::main_dict.dict.count("y") && mod.queued_exec_count() == 0);
+        // A pending exception is never clobbered.
+        fake::ErrSetString(fake::p_value_error, "pending");
+        CHECK(mod.exec("z = 1") == ExecResult::failed && !mod.eval("x", v) && fake::error == fake::p_value_error);
+        fake::ErrClear();
+        // Other threads are refused.
+        struct T { PythonModule* m; ExecResult r; bool e; } t{&mod, ExecResult::ran, true};
+        HANDLE h = CreateThread(nullptr, 0, [](void* p) -> DWORD {
+            auto& t = *static_cast<T*>(p); std::string s; t.r = t.m->exec("w = 1"); t.e = t.m->eval("x", s); return 0;
+        }, &t, 0, nullptr);
+        WaitForSingleObject(h, INFINITE); CloseHandle(h);
+        CHECK(t.r == ExecResult::failed && !t.e);
+
+        // blse.set_damage_multiplier / clear_damage_multipliers
+        CHECK(!fake::call("set_damage_multiplier", {fake::str("player"), fake::integer(0)}) && fake::error == fake::p_runtime_error);
+        fake::ErrClear();                                       // no damage hooks on this build
+        DamageRules rules;
+        mod.set_damage_rules(&rules);
+        Object* r = fake::call("set_damage_multiplier", {fake::str("player"), fake::integer(0)});
+        CHECK(as_int(r) == 1 && rules.factor("player", "", "npc_x", "") == 0.0f); py::decref(r);
+        r = fake::call("set_damage_multiplier", {fake::str("*"), fake::integer(2), fake::str("player")});
+        CHECK(as_int(r) == 1 && rules.factor("npc_x", "", "player", "") == 2.0f && rules.size() == 2); py::decref(r);
+        CHECK(!fake::call("set_damage_multiplier", {fake::str(""), fake::integer(2)}) && fake::error == fake::p_value_error);
+        fake::ErrClear();
+        CHECK(!fake::call("set_damage_multiplier", {fake::str("player")}) && fake::error == fake::p_type_error);
+        fake::ErrClear();
+        rules.set(5, "native", "*", 3.0f);                      // someone else's rule survives
+        r = fake::call("clear_damage_multipliers", {});
+        CHECK(r == &fake::none_obj && rules.size() == 1); py::decref(r);
+        r = fake::call("set_damage_multiplier", {fake::str("player"), fake::integer(0)}); py::decref(r);
+        fake::modules.erase("blse");
+        CHECK(mod.reinstall_after_restart() && rules.size() == 1); // Python's rules are dropped on engine restart
+        mod.set_damage_rules(nullptr);
+    }
+    fake::reset();
+    CHECK(fake::live == live_before);
+}
+
+// ---------------------------------------------------------------- blse_native functions
+static bool native_sum(void* user, const std::vector<ScriptValue>& args, ScriptValue& result, std::string& error) {
+    ++*static_cast<int*>(user);
+    double total = 0;
+    bool real = false;
+    for (auto& a : args) {
+        if (a.type == ScriptValue::integer) total += a.i;
+        else if (a.type == ScriptValue::real) { total += a.f; real = true; }
+        else { error = "numbers only"; return false; }
+    }
+    if (real) { result.type = ScriptValue::real; result.f = total; }
+    else { result.type = ScriptValue::integer; result.i = static_cast<long>(total); }
+    return true;
+}
+static bool native_echo(void*, const std::vector<ScriptValue>& args, ScriptValue& result, std::string&) {
+    result.type = ScriptValue::string;
+    for (auto& a : args) result.s += a.type == ScriptValue::string ? a.s : a.type == ScriptValue::none ? "None" : "?";
+    return true;
+}
+static bool native_nothing(void*, const std::vector<ScriptValue>&, ScriptValue&, std::string&) { return true; }
+static bool native_throws(void*, const std::vector<ScriptValue>&, ScriptValue&, std::string&) { throw 3; }
+static Object* native_function(const char* name) {
+    auto it = fake::created_modules.find("blse_native");
+    if (it == fake::created_modules.end()) return nullptr;
+    return fake::DictGetItemString(it->second->items[0], name);
+}
+static Object* call_native(Object* f, std::vector<Object*> args) {
+    Object* t = fake::tuple(std::move(args));
+    Object* r = fake::Call(f, t, nullptr);
+    py::decref(t);
+    return r;
+}
+static void test_native_functions() {
+    SECTION("python native functions");
+    fake::reset(); logged.clear();
+    const int live_before = fake::live;
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"b0.5.7", nullptr}, capture);
+        int calls = 0;
+        CHECK(mod.add_function(1, "early_sum", "", native_sum, &calls) == AddFunction::ok); // before install: published by it
+        CHECK(mod.install());
+        CHECK(fake::created_modules.count("blse_native") && native_function("early_sum"));
+        CHECK(fake::main_dict.dict.count("blse_native") && fake::main_dict.dict["blse_native"] == fake::created_modules["blse_native"]);
+        // Names
+        for (const char* bad : {"", "1abc", "__x", "a-b", "a b"}) CHECK(mod.add_function(1, bad, "", native_sum, &calls) == AddFunction::invalid_name);
+        CHECK(mod.add_function(1, std::string(64, 'a').c_str(), "", native_sum, &calls) == AddFunction::invalid_name);
+        CHECK(mod.add_function(1, std::string(63, 'a').c_str(), "", native_sum, &calls) == AddFunction::ok);
+        CHECK(mod.add_function(1, "mod_sum", "mod_sum(*numbers) -> number", native_sum, &calls) == AddFunction::ok);
+        CHECK(mod.add_function(2, "mod_sum", "", native_echo, nullptr) == AddFunction::owned_by_other);
+        CHECK(mod.add_function(2, "mod_echo", nullptr, native_echo, nullptr) == AddFunction::ok);
+        CHECK(mod.add_function(1, "mod_none", "", native_nothing, nullptr) == AddFunction::ok);
+        CHECK(mod.add_function(1, "mod_throws", "", native_throws, nullptr) == AddFunction::ok);
+        CHECK(mod.add_function(1, "mod_null", "", nullptr, nullptr) == AddFunction::invalid_name);
+        // Calls and conversions
+        Object* sum = native_function("mod_sum");
+        CHECK(sum != nullptr);
+        Object* r = call_native(sum, {fake::integer(2), fake::integer(40)});
+        CHECK(r && r->type == &fake::int_type && as_int(r) == 42 && calls == 1); py::decref(r);
+        r = call_native(sum, {fake::integer(1), fake::real(0.5), fake::long_int(2)});
+        CHECK(r && r->type == &fake::float_type && fake::as(r)->f == 3.5); py::decref(r);
+        r = call_native(sum, {});
+        CHECK(as_int(r) == 0); py::decref(r);
+        r = call_native(sum, {fake::str("x")});                        // the function refuses: RuntimeError with its message
+        CHECK(!r && fake::error == fake::p_runtime_error && fake::error_message == "mod_sum: numbers only"); fake::ErrClear();
+        r = call_native(sum, {fake::integer(1), fake::new_dict()});    // unsupported type: TypeError, not called
+        CHECK(!r && fake::error == fake::p_type_error && fake::error_message.find("argument 2") != std::string::npos && calls == 4);
+        fake::ErrClear();
+        r = call_native(sum, {fake::long_int(0, true)});               // long overflow: OverflowError from Python
+        CHECK(!r && fake::error == &fake::exc_overflow_error); fake::ErrClear();
+        std::vector<Object*> many;
+        for (int i = 0; i < 33; ++i) many.push_back(fake::integer(i));
+        r = call_native(sum, std::move(many));
+        CHECK(!r && fake::error == fake::p_type_error); fake::ErrClear();
+        r = call_native(native_function("mod_echo"), {fake::str(std::string("a\0b", 3)), &fake::none_obj});
+        py::incref(&fake::none_obj);                                    // the tuple released one reference
+        CHECK(r && fake::as(r)->s == std::string("a\0bNone", 7)); py::decref(r);
+        r = call_native(native_function("mod_none"), {});
+        CHECK(r == &fake::none_obj); py::decref(r);
+        r = call_native(native_function("mod_throws"), {});
+        CHECK(!r && fake::error == fake::p_runtime_error && fake::error_message.find("C++ exception") != std::string::npos); fake::ErrClear();
+        // Replacing keeps the same name; removing makes old references raise instead of calling.
+        CHECK(mod.add_function(1, "mod_sum", "new help", native_echo, nullptr) == AddFunction::ok);
+        r = call_native(sum, {fake::str("k")});
+        CHECK(r && fake::as(r)->s == "k"); py::decref(r);
+        py::incref(sum);                                                // a script keeps a reference
+        CHECK(mod.function_count() == 6);
+        mod.remove_functions(1);
+        CHECK(mod.function_count() == 1 && !native_function("mod_sum") && native_function("mod_echo"));
+        r = call_native(sum, {});
+        CHECK(!r && fake::error == fake::p_runtime_error && fake::error_message.find("not available") != std::string::npos); fake::ErrClear();
+        py::decref(sum);
+        // __main__.blse_native is restored at safe points if the game rebuilt __main__.
+        fake::DictDelItemString(&fake::main_dict, "blse_native");
+        mod.flush_deferred();
+        CHECK(fake::main_dict.dict.count("blse_native"));
+        // Engine restart: a new module with the remaining functions.
+        fake::clear_created_modules();
+        fake::modules.erase("blse");
+        CHECK(mod.reinstall_after_restart() && native_function("mod_echo") && !native_function("mod_sum"));
+        // Other threads are refused.
+        struct T { PythonModule* m; AddFunction r; } t{&mod, AddFunction::ok};
+        HANDLE h = CreateThread(nullptr, 0, [](void* p) -> DWORD {
+            auto& t = *static_cast<T*>(p); t.r = t.m->add_function(1, "thread_fn", "", native_nothing, nullptr); return 0;
+        }, &t, 0, nullptr);
+        WaitForSingleObject(h, INFINITE); CloseHandle(h);
+        CHECK(t.r == AddFunction::unavailable);
+    }
+    fake::reset();
+    CHECK(fake::live == live_before);
+}
+
+// ---------------------------------------------------------------- damage
+static Owner seen_filter_owner = 0;
+static void BLSE_CALL add_one(BLSE_Damage* d, void*) { d->damage += 1.0f; seen_filter_owner = current_owner(); }
+static void BLSE_CALL make_negative(BLSE_Damage* d, void*) { d->damage = -5.0f; }
+
+static void test_damage() {
+    SECTION("damage");
+    DamageRules rules;
+    CHECK(rules.factor("player", "", "npc_VVampire", "thug_1") == 1.0f);
+    CHECK(rules.set(9, "player", "*", 0.5f) && rules.size() == 1);
+    CHECK(rules.factor("player", "", "npc_VVampire", "thug_1") == 0.5f);
+    CHECK(rules.factor("PLAYER", "", "x", "") == 0.5f);                       // case-insensitive
+    CHECK(rules.factor("npc_VVampire", "thug_1", "player", "") == 1.0f);
+    CHECK(rules.set(9, "thug_1", "player", 3.0f));                             // targetname match
+    CHECK(rules.factor("npc_VVampire", "thug_1", "player", "") == 3.0f);
+    CHECK(rules.factor("npc_VVampire", "thug_2", "player", "") == 1.0f);
+    CHECK(rules.set(9, "*", "player", 2.0f));                                  // rules multiply
+    CHECK(rules.factor("npc_VVampire", "thug_1", "player", "") == 6.0f);
+    // One entity by its handle (b0.5.48): only that handle, never a missing one.
+    CHECK(!rules.uses_handles() && rules.set(1, "#40961", "npc_x", 0.0f) && rules.uses_handles());
+    CHECK(rules.factor("npc_VHumanCombatant", "", "npc_x", "", 40961, 5) == 0.0f);
+    CHECK(rules.factor("npc_VHumanCombatant", "", "npc_x", "", 40962, 5) == 1.0f);
+    CHECK(rules.factor("npc_VHumanCombatant", "", "npc_x", "") == 1.0f);
+    CHECK(rules.set(1, "#40961", "npc_x", 1.0f)); // removed
+    CHECK(rules.set(9, "PLAYER", "*", 0.25f) && rules.size() == 3);            // same keys: replaced
+    CHECK(rules.factor("player", "", "npc_x", "") == 0.25f);
+    CHECK(rules.set(9, "player", "*", 1.0f) && rules.size() == 2);             // factor 1 removes
+    CHECK(!rules.set(9, "", "*", 1.0f) && !rules.set(9, "a", nullptr, 1.0f) && !rules.set(9, "a", "*", -1.0f));
+    CHECK(!rules.set(9, std::string(64, 'a').c_str(), "*", 2.0f) && !rules.set(9, "a", "*", std::nanf("")));
+    CHECK(rules.set(8, "player", "*", 0.0f) && rules.factor("player", "", "npc_x", "") == 0.0f);
+    rules.clear(9);
+    CHECK(rules.size() == 1);
+    rules.clear(8);
+
+    DamageFilters filters;
+    CHECK(!filters.add(0, add_one, nullptr) && !filters.add(3, nullptr, nullptr));
+    CHECK(filters.add(3, add_one, nullptr) && filters.size() == 1);
+
+    // process_damage on fake entities with the profile's field offsets.
+    const EntityLayout* layout = entity_layout_for("vtmb-x86-80d73e74-9d00b2c1-c546f4de-2ce854dd");
+    CHECK(layout != nullptr);
+    if (!layout) return;
+    alignas(4) unsigned char victim[0x300] = {}, attacker[0x300] = {}, weapon[0x300] = {};
+    auto set_names = [&](unsigned char* e, const char* cls, const char* name) {
+        std::memcpy(e + layout->classname_offset, &cls, 4); std::memcpy(e + layout->name_offset, &name, 4);
+    };
+    set_names(victim, "player", "");
+    set_names(attacker, "npc_VVampire", "thug_1");
+    set_names(weapon, "weapon_fists", "");
+    alignas(4) unsigned char info[damage_info_size] = {};
+    void* a = attacker; void* w = weapon; float amount = 10.0f; std::uint32_t bits = 4;
+    std::memcpy(info + damage_attacker, &a, 4); std::memcpy(info + damage_inflictor, &w, 4);
+    std::memcpy(info + damage_amount, &amount, 4); std::memcpy(info + damage_type_bits, &bits, 4);
+    rules.set(1, "player", "npc_VVampire", 0.5f);
+    std::string report;
+    CHECK(process_damage(victim, info, *layout, rules, filters, report));       // 10 * 0.5 + 1
+    float after = 0; std::memcpy(&after, info + damage_amount, 4);
+    CHECK(after == 6.0f && seen_filter_owner == 3);
+    CHECK(report == std::string("player\0\0npc_VVampire\0thug_1\0weapon_fists\0\0" "6\0" "10\0" "4", 48));
+    // Nothing to change: the info is left alone.
+    rules.clear(1); filters.remove_owner(3);
+    amount = 7.5f; std::memcpy(info + damage_amount, &amount, 4);
+    CHECK(!process_damage(victim, info, *layout, rules, filters, report));
+    std::memcpy(&after, info + damage_amount, 4);
+    CHECK(after == 7.5f && report.find("7.5") != std::string::npos);
+    // Filters cannot make damage negative or NaN.
+    filters.add(4, make_negative, nullptr);
+    CHECK(process_damage(victim, info, *layout, rules, filters, report));
+    std::memcpy(&after, info + damage_amount, 4);
+    CHECK(after == 0.0f);
+    // An attacker pointer that cannot be read gives empty names, not a crash.
+    void* bad = reinterpret_cast<void*>(0x10);
+    std::memcpy(info + damage_attacker, &bad, 4);
+    std::memcpy(info + damage_amount, &amount, 4);
+    CHECK(process_damage(victim, info, *layout, rules, filters, report) && report.compare(0, 10, std::string("player\0\0\0\0", 10)) == 0);
+}
+
+// ---------------------------------------------------------------- stats
+static void test_stats() {
+    SECTION("stats");
+    // Scope-trace stack: innermost entry last; read_cause lists innermost first.
+    ScopeEntry stack[4] = {{"CGameRules::Think", "", ""}, {"CBaseCombatCharacter::Feed", "", ""},
+                           {"CBaseCombatCharacter::IncBloodPool", "", ""}, {nullptr, nullptr, nullptr}};
+    stack[2].entity = "Jack";
+    int depth = 3;
+    std::string cause, entity;
+    read_cause(stack, &depth, 2, cause, entity);
+    CHECK(cause == "CBaseCombatCharacter::IncBloodPool < CBaseCombatCharacter::Feed" && entity == "Jack");
+    read_cause(stack, &depth, 8, cause, entity);
+    CHECK(cause == "CBaseCombatCharacter::IncBloodPool < CBaseCombatCharacter::Feed < CGameRules::Think");
+    depth = 4;                                                  // a null name is skipped, not a crash
+    read_cause(stack, &depth, 2, cause, entity);
+    CHECK(cause == "CBaseCombatCharacter::IncBloodPool" && entity.empty());
+    depth = 0;
+    read_cause(stack, &depth, 4, cause, entity);
+    CHECK(cause.empty() && entity.empty());
+    depth = -5;
+    read_cause(stack, &depth, 4, cause, entity);
+    CHECK(cause.empty());
+    read_cause(nullptr, &depth, 4, cause, entity);
+    CHECK(cause.empty());
+    depth = 2;
+    read_cause(reinterpret_cast<const ScopeEntry*>(0x10), &depth, 4, cause, entity);  // unreadable: empty
+    CHECK(cause.empty());
+
+    // CVStatList_t view: +0 owner (entity index at +0x1c), +4 count, +8 -> pointer to the values.
+    int values[3] = {5, 10, 7};
+    int* values_ptr = values;
+    alignas(4) unsigned char owner[0x40] = {};
+    int index = 1;
+    std::memcpy(owner + 0x1c, &index, 4);
+    struct { void* owner; int count; int** values; } list = {owner, 3, &values_ptr};
+    int v = 0;
+    CHECK(read_stat(&list, 1, v) && v == 10 && read_stat(&list, 2, v) && v == 7);
+    CHECK(!read_stat(&list, 3, v) && !read_stat(&list, -1, v) && !read_stat(nullptr, 0, v));
+    CHECK(stat_owner_index(&list) == 1 && stat_owner_index(nullptr) == -1);
+    struct { void* owner; int count; int** values; } broken = {reinterpret_cast<void*>(0x10), 3, reinterpret_cast<int**>(0x20)};
+    CHECK(!read_stat(&broken, 0, v) && stat_owner_index(&broken) == -1);
+
+    // Stat names: +0xc -> info list {?, count, entries}, entries 0x13c bytes with the name pointer at +0x18.
+    static unsigned char entries[3 * 0x13c] = {};
+    const char* names[3] = {"Attrib_Order", "Strength", nullptr};
+    for (int i = 0; i < 3; ++i) std::memcpy(entries + i * 0x13c + 0x18, &names[i], 4);
+    struct { void* vtable; int count; unsigned char* entries; } info = {nullptr, 3, entries};
+    struct { void* owner; int count; int** values; void* info; } named = {owner, 3, &values_ptr, &info};
+    char name[64];
+    CHECK(read_stat_name(&named, 1, name) && std::strcmp(name, "Strength") == 0);
+    CHECK(!read_stat_name(&named, 2, name) && name[0] == 0);       // null name
+    CHECK(!read_stat_name(&named, 3, name) && !read_stat_name(&named, -1, name) && !read_stat_name(nullptr, 0, name));
+    struct { void* owner; int count; int** values; void* info; } no_info = {owner, 3, &values_ptr, reinterpret_cast<void*>(0x10)};
+    CHECK(!read_stat_name(&no_info, 0, name));
+    static char long_name[100];
+    std::memset(long_name, 'a', 99);
+    const char* long_ptr = long_name;
+    std::memcpy(entries + 2 * 0x13c + 0x18, &long_ptr, 4);
+    CHECK(read_stat_name(&named, 2, name) && std::strlen(name) == 63);
+
+    // Discipline events from the ActiveDisciplines stats.
+    {
+        const char* topic = nullptr; std::string d; int level = 0;
+        CHECK(discipline_event("active_potence", 0, 2, topic, d, level) && !std::strcmp(topic, BLSE_MSG_DISCIPLINE_ACTIVATED) && d == "potence" && level == 2);
+        CHECK(discipline_event("active_blood_healing", 3, 0, topic, d, level) && !std::strcmp(topic, BLSE_MSG_DISCIPLINE_ENDED) && d == "blood_healing" && level == 3);
+        CHECK(!discipline_event("active_potence", 2, 3, topic, d, level));   // level change while active
+        CHECK(!discipline_event("active_potence", 0, 0, topic, d, level) && !discipline_event("potence", 0, 2, topic, d, level));
+        CHECK(!discipline_event("active_", 0, 1, topic, d, level) && !discipline_event(nullptr, 0, 1, topic, d, level));
+    }
+    // Initialization filter: only the innermost entry counts, and only an exact match.
+    ScopeEntry init_stack[2] = {{"CVStatList_t::Bind", "", ""}, {"CVStatList_t::Init", "", ""}};
+    depth = 2;
+    CHECK(innermost_is(init_stack, &depth, "CVStatList_t::Init"));
+    depth = 1;
+    CHECK(!innermost_is(init_stack, &depth, "CVStatList_t::Init"));
+    CHECK(!innermost_is(init_stack, &depth, "CVStatList_t::Bin") && innermost_is(init_stack, &depth, "CVStatList_t::Bind"));
+    depth = 0;
+    CHECK(!innermost_is(init_stack, &depth, "CVStatList_t::Bind") && !innermost_is(nullptr, &depth, "x"));
+    depth = 1;
+    CHECK(!innermost_is(reinterpret_cast<const ScopeEntry*>(0x10), &depth, "x"));
+}
+
+// ---------------------------------------------------------------- inline hook + entity outputs
+typedef int (__cdecl* IntFn)();
+static InlineHook test_hook;
+static int __cdecl detour_plus_one() { return reinterpret_cast<IntFn>(test_hook.original())() + 1; }
+
+struct FakeMap { const unsigned char* desc; int count; const char* class_name; const FakeMap* base; };
+static FakeMap fake_base_map, fake_map;
+static const void* __fastcall fake_get_map(const void*, void*) { return &fake_map; }
+
+static void test_entity_outputs() {
+    SECTION("inline hook + entity outputs");
+    // A function with the same prologue as FireOutput: sub esp,1Ch; push ebx; push ebp; push esi; ...; return 42
+    const unsigned char body[] = {0x83, 0xEC, 0x1C, 0x53, 0x55, 0x56, 0x5E, 0x5D, 0x5B, 0x83, 0xC4, 0x1C, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
+    auto* code = static_cast<unsigned char*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    std::memcpy(code, body, sizeof(body));
+    CHECK(reinterpret_cast<IntFn>(code)() == 42);
+    const unsigned char wrong[] = {0x83, 0xEC, 0x20, 0x53, 0x55, 0x56};
+    InlineHook other;
+    CHECK(other.install(code, wrong, 6, reinterpret_cast<void*>(detour_plus_one)) == HookResult::bytes_differ && code[2] == 0x1C);
+    CHECK(other.install(code, body, 4, reinterpret_cast<void*>(detour_plus_one)) == HookResult::bad_arguments); // shorter than a jmp
+    CHECK(test_hook.install(code, body, 6, reinterpret_cast<void*>(detour_plus_one)) == HookResult::installed);
+    CHECK(code[0] == 0xE9 && reinterpret_cast<IntFn>(code)() == 43);   // detour runs and calls the original
+    CHECK(test_hook.install(code, body, 6, reinterpret_cast<void*>(detour_plus_one)) == HookResult::already_installed);
+    CHECK(reinterpret_cast<IntFn>(code)() == 43);
+    // hooks reinstalled after an engine restart look at the code, not at the address.
+    CHECK(jumps_to(code, reinterpret_cast<void*>(detour_plus_one)) && !jumps_to(code, reinterpret_cast<void*>(fake_get_map)));
+    CHECK(!jumps_to(body, reinterpret_cast<void*>(detour_plus_one)) && !jumps_to(nullptr, code));
+    CHECK(!jumps_to(reinterpret_cast<const void*>(0x10), code)); // unreadable: no crash
+
+    // a hook whose code was replaced (its DLL loaded again) is not written back on
+    // uninstall; only its patch record goes. A record knows the module it was made in.
+    {
+        auto* again = static_cast<unsigned char*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        std::memcpy(again, body, sizeof(body));
+        InlineHook h;
+        CHECK(h.install(again, body, 6, reinterpret_cast<void*>(detour_plus_one)) == HookResult::installed && h.in_place());
+        std::memcpy(again, body, sizeof(body));               // "loaded again": the original bytes are back
+        again[6] = 0xCC;                                       // and something else after them
+        CHECK(!h.in_place() && !h.uninstall() && again[6] == 0xCC && !patch_registry().overlapping(reinterpret_cast<std::uintptr_t>(again), 6));
+        CHECK(h.install(again, body, 6, reinterpret_cast<void*>(detour_plus_one)) == HookResult::installed && h.in_place());
+        CHECK(h.uninstall() && !h.in_place() && std::memcmp(again, body, 6) == 0);
+        static int marker = 0;
+        Patch p;
+        p.address = reinterpret_cast<std::uintptr_t>(&marker);
+        p.size = sizeof(marker);
+        p.owner = 0x5151;
+        p.label = "test";
+        CHECK(patch_registry().claim(p));
+        const Patch* rec = patch_registry().overlapping(p.address, 1);
+        CHECK(rec && rec->module == reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) && patch_module_unchanged(*rec));
+        if (rec) {
+            Patch other = *rec;
+            other.module_stamp ^= 1;                           // another DLL at the same base
+            CHECK(!patch_module_unchanged(other));
+            other = *rec;
+            other.module += 0x10000;                           // the address is now inside another module's image
+            CHECK(!patch_module_unchanged(other));
+        }
+        p.address = reinterpret_cast<std::uintptr_t>(again);   // not in any module
+        CHECK(!patch_module_unchanged(p));
+        CHECK(patch_registry().release(reinterpret_cast<std::uintptr_t>(&marker), 0x5151));
+    }
+
+    // Output name lookup through GetDataDescMap (vtable slot) and the base-class chain.
+    const EntityLayout* layout = entity_layout_for("vtmb-x86-80d73e74-9d00b2c1-c546f4de-2ce854dd");
+    CHECK(layout && layout->datadesc_slot == 82 && !entity_layout_for("unknown") && !entity_layout_for(nullptr));
+    if (!layout) return;
+    unsigned char base_desc[2 * 0x2c] = {}, own_desc[0x2c] = {};
+    auto set_desc = [](unsigned char* d, int offset, unsigned short flags, const char* external) {
+        std::memcpy(d + 0x08, &offset, 4); std::memcpy(d + 0x12, &flags, 2); std::memcpy(d + 0x14, &external, 4);
+    };
+    set_desc(base_desc, 0x100, 0x02, "NotAnOutput");                    // same offset, but not an output field
+    set_desc(base_desc + 0x2c, 0x100, 0x16, "OnDeath");
+    set_desc(own_desc, 0x180, 0x16, "OnOpen");
+    fake_base_map = {base_desc, 2, "CBase", nullptr};
+    fake_map = {own_desc, 1, "CDerived", &fake_base_map};
+    void* vtable[83] = {};
+    vtable[82] = reinterpret_cast<void*>(fake_get_map);
+    alignas(4) unsigned char entity[0x300] = {};
+    void** vt_ptr = vtable;
+    std::memcpy(entity, &vt_ptr, 4);
+    const char* cls = "npc_vhuman"; const char* name = "guard_1";
+    std::memcpy(entity + layout->classname_offset, &cls, 4);
+    std::memcpy(entity + layout->name_offset, &name, 4);
+    const void* any_begin = nullptr; const void* any_end = reinterpret_cast<const void*>(~static_cast<std::uintptr_t>(0));
+    CHECK(!std::strcmp(find_output_name(entity, entity + 0x100, *layout, any_begin, any_end), "OnDeath"));   // from the base map
+    CHECK(!std::strcmp(find_output_name(entity, entity + 0x180, *layout, any_begin, any_end), "OnOpen"));
+    CHECK(!find_output_name(entity, entity + 0x104, *layout, any_begin, any_end));   // no such field
+    CHECK(!find_output_name(entity, entity + 0x100, *layout, any_begin, any_begin)); // method outside game code: never called
+    CHECK(!find_output_name(nullptr, entity, *layout, any_begin, any_end));
+    alignas(4) unsigned char broken[0x300] = {};
+    void* bad_vtable = reinterpret_cast<void*>(0x10);
+    std::memcpy(broken, &bad_vtable, 4);
+    CHECK(!find_output_name(broken, broken + 0x100, *layout, any_begin, any_end));  // a fault is contained
+
+    const std::string p = output_payload("OnDeath", entity, nullptr, *layout);
+    CHECK(p == std::string("OnDeath\0npc_vhuman\0guard_1\0\0", 28));
+    const std::string q = output_payload("", broken, entity, *layout);              // unreadable names become empty
+    CHECK(q == std::string("\0\0\0npc_vhuman\0guard_1", 21));
+}
+
+// ---------------------------------------------------------------- plugin manager
+static int plugin_logs = 0;
+static std::vector<std::string> plugin_lines;
+static void __cdecl count_log(const char* m) { if (m) { ++plugin_logs; plugin_lines.push_back(m); } }
+static std::wstring dir_of_exe() {
+    wchar_t p[MAX_PATH]; GetModuleFileNameW(nullptr, p, MAX_PATH);
+    std::wstring s(p); return s.substr(0, s.find_last_of(L"\\/") + 1);
+}
+static int raise_and_see(DWORD code) { // 1 = the guard caught it, 2 = it passed through, 0 = neither
+    Fault f;
+    static DWORD raised;
+    raised = code;
+    auto raise = [] { RaiseException(raised, 0, 0, nullptr); };
+    __try {
+        return guarded(raise, f) ? 0 : 1;
+    } __except (GetExceptionCode() == code ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return 2;
+    }
+}
+// A crash inside nested BLSE scopes, as if game or Python code called from a plugin crashed.
+static void crash_inside_scopes(const char*, const void*, std::size_t, void*) {
+    InternalsScope internals;
+    *static_cast<volatile int*>(nullptr) = 1;
+}
+static bool reserved_code_passes() {
+    Fault f;
+    auto raise = [] { RaiseException(uncaught_test_exception, 0, 0, nullptr); };
+    __try {
+        guarded(raise, f);
+    } __except (GetExceptionCode() == uncaught_test_exception ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return true;
+    }
+    return false;
+}
+static bool has_line(const char* a, const char* b) {
+    for (auto& l : plugin_lines) if (l.find(a) != std::string::npos && l.find(b) != std::string::npos) return true;
+    return false;
+}
+static void test_plugin_manager() {
+    SECTION("plugin manager");
+    const std::wstring d = dir_of_exe();
+    MessageBus bus;
+    PluginManager m(bus, count_log, {"0.2.0", nullptr});
+    CHECK(m.load(L"relative.dll") == LoadResult::invalid_path);
+    CHECK(m.load(L"C:\\this-file-should-not-exist-blse.dll") == LoadResult::open_failed);
+    const std::size_t clan_entries = chargen_clan_entries();
+    CHECK(m.load(d + L"reject_plugin.dll") == LoadResult::rejected);
+    CHECK(bus.subscriber_count("test.message") == 0); // a rejected plugin's subscription is removed
+    CHECK(chargen_clan_entries() == clan_entries);    // and its clan rule and filter (the filter record is freed)
+    CHECK(m.load(d + L"no_entry_plugin.dll") == LoadResult::entry_missing);
+    CHECK(m.load(d + L"hello_plugin.dll") == LoadResult::loaded && plugin_logs == 1);
+    CHECK(plugin_lines.back() == "[hello_plugin] Example plugin initialized");                 // attributed while loading
+    CHECK(PluginManager::plugin_name(current_owner()) == nullptr && current_owner() == 0);      // scope ended
+    CHECK(m.load(d + L"HELLO_PLUGIN.DLL") == LoadResult::already_loaded && plugin_logs == 1);
+    CHECK(m.load(d + L"receiver_plugin.dll") == LoadResult::loaded);
+    CHECK(m.load(d + L"sender_plugin.dll") == LoadResult::loaded && plugin_logs == 2); // receiver logged receipt
+    CHECK(plugin_lines.back().rfind("[receiver_plugin] ", 0) == 0);                            // attributed in a callback
+    CHECK(m.load(d + L"legacy_plugin.dll") == LoadResult::loaded && plugin_logs == 3);
+    CHECK(m.load(d + L"c_plugin.dll") == LoadResult::loaded && plugin_logs == 4);
+    CHECK(m.load(d + L"info_plugin.dll") == LoadResult::loaded && plugin_logs == 5);
+    CHECK(m.loaded_count() == 6);
+    // save data through the host API
+    typedef int (__cdecl* ResultFn)();
+    CHECK(m.load(d + L"save_plugin.dll") == LoadResult::loaded); // no store: calls fail cleanly
+    auto result = reinterpret_cast<ResultFn>(GetProcAddress(GetModuleHandleW(L"save_plugin.dll"), "save_plugin_result"));
+    CHECK(result && result() == 2);
+    struct MemoryStore : SaveStore {
+        std::map<std::string, std::string> values;
+        bool set(const char* key, const void* data, std::size_t size) override {
+            if (!valid_save_key(key) || (!data && size)) return false;
+            if (!data) values.erase(key); else values[key].assign(static_cast<const char*>(data), size);
+            return true;
+        }
+        bool get(const char* key, std::string& out) override {
+            auto it = values.find(key ? key : ""); if (it == values.end()) return false; out = it->second; return true;
+        }
+    } memory;
+    {
+        MessageBus bus2;
+        PluginManager with_store(bus2, count_log, {"0.3.0", nullptr}, &memory);
+        CHECK(with_store.load(d + L"save_plugin.dll") == LoadResult::loaded);
+        CHECK(result && result() == 1 && memory.values.count("fixture.kept") && !memory.values.count("fixture.a"));
+    }
+    // console commands through the host API
+    CHECK(m.load(d + L"command_plugin.dll") == LoadResult::rejected); // no console: add_command fails, plugin declines
+    {
+        MessageBus bus3;
+        ConsoleRegistry reg(GetCurrentThreadId(), count_log);
+        FakeConsole engine;
+        reg.attach(&engine);
+        PluginManager with_console(bus3, count_log, {"0.4.0", nullptr}, nullptr, &reg);
+        CHECK(with_console.load(d + L"command_plugin.dll") == LoadResult::loaded && engine.list.size() == 1);
+        typedef const char* (__cdecl* LastFn)();
+        auto last = reinterpret_cast<LastFn>(GetProcAddress(GetModuleHandleW(L"command_plugin.dll"), "command_plugin_last"));
+        engine.argv_store = {"fixture_echo", "hi"};
+        engine.args = "hi there";
+        engine_dispatch(engine.list[0]);
+        CHECK(last && std::string(last()) == "2|fixture_echo|hi|hi there|user");
+        CHECK(engine.printed == "fixture_echo ran\n");
+        reg.attach(nullptr);
+    }
+    // python_exec / python_eval through the host API
+    CHECK(m.load(d + L"python_plugin.dll") == LoadResult::loaded);              // no Python host: fails cleanly
+    typedef int (__cdecl* PyResultFn)();
+    auto py_result = reinterpret_cast<PyResultFn>(GetProcAddress(GetModuleHandleW(L"python_plugin.dll"), "python_plugin_result"));
+    CHECK(py_result && py_result() == 2);
+    {
+        fake::reset();
+        py::Api api = fake::api();
+        MessageBus bus5;
+        PythonModule mod(api, bus5, {"b0.5.2", nullptr}, count_log);
+        CHECK(mod.install());
+        PluginManager with_python(bus5, count_log, {"b0.5.2", nullptr}, nullptr, nullptr, &mod);
+        CHECK(with_python.load(d + L"python_plugin.dll") == LoadResult::loaded && py_result() == 1);
+    }
+    fake::reset();
+    // Python functions through the host API
+    {
+        MessageBus b;
+        PluginManager no_python(b, count_log, {"b0.5.7", nullptr});
+        CHECK(no_python.load(d + L"pyfunc_plugin.dll") == LoadResult::rejected);  // no Python: declines
+    }
+    for (int round = 0; round < 2; ++round) {
+        fake::reset();
+        py::Api api = fake::api();
+        MessageBus b;
+        PythonModule mod(api, b, {"b0.5.7", nullptr}, count_log);
+        CHECK(mod.install());
+        PluginManager pm(b, count_log, {"b0.5.7", nullptr}, nullptr, nullptr, &mod);
+        CHECK(pm.load(d + L"pyfunc_plugin.dll") == LoadResult::loaded && mod.function_count() == 5);
+        if (round == 0) {
+            Object* r = call_native(native_function("fixture_add"), {fake::integer(40), fake::integer(2)});
+            CHECK(as_int(r) == 42 && plugin_lines.back() == "[pyfunc_plugin] add called"); py::decref(r);
+            r = call_native(native_function("fixture_upper"), {fake::str("jack")});
+            CHECK(r && fake::as(r)->s == "JACK"); py::decref(r);
+            r = call_native(native_function("fixture_add"), {fake::str("x")});
+            CHECK(!r && fake::error_message == "fixture_add: expects two ints"); fake::ErrClear();
+            r = call_native(native_function("fixture_fail"), {});
+            CHECK(!r && fake::error_message == "fixture_fail: deliberate failure"); fake::ErrClear();
+            Object* add = native_function("fixture_add");
+            py::incref(add);
+            r = call_native(native_function("fixture_crash"), {});    // crash: RuntimeError, plugin disabled
+            CHECK(!r && fake::error == fake::p_runtime_error && fake::error_message.find("crashed") != std::string::npos); fake::ErrClear();
+            CHECK(pm.crashed_count() == 1 && mod.function_count() == 0);
+            CHECK(has_line("crashed in its Python function 'fixture_crash': access violation", "writing 0x00000000"));
+            r = call_native(add, {fake::integer(1), fake::integer(2)});     // kept references raise, never call in
+            CHECK(!r && fake::error_message.find("not available") != std::string::npos); fake::ErrClear();
+            py::decref(add);
+        } else {
+            Object* r = call_native(native_function("fixture_bad"), {});  // invalid result string: contained too
+            CHECK(!r && fake::error == fake::p_runtime_error && pm.crashed_count() == 1); fake::ErrClear();
+            CHECK(has_line("crashed in its Python function 'fixture_bad': access violation", "reading 0x00000010"));
+        }
+    }
+    fake::reset();
+    // damage filters through the host API
+    {
+        MessageBus bus6;
+        DamageFilters filters;
+        PluginManager with_damage(bus6, count_log, {"b0.5.3", nullptr});
+        CHECK(with_damage.load(d + L"damage_plugin.dll") == LoadResult::rejected);  // no filters available: declines
+        with_damage.set_damage_filters(&filters);
+        CHECK(with_damage.load(d + L"damage_plugin.dll") == LoadResult::loaded && filters.size() == 1);
+        BLSE_Damage dmg = {sizeof(BLSE_Damage), 5.0f, 5.0f, 0, "player", "", "npc_VCop", "", "", ""};
+        filters.run(dmg);
+        CHECK(dmg.damage == 10.0f && plugin_lines.back() == "[damage_plugin] filter ran");
+        BLSE_Damage other = {sizeof(BLSE_Damage), 5.0f, 5.0f, 0, "npc_VCop", "", "player", "", "", ""};
+        filters.run(other);
+        CHECK(other.damage == 5.0f);
+    }
+    // The savenotes example mod, end to end (commands + save data + game_loaded).
+    {
+        MessageBus bus4;
+        ConsoleRegistry reg(GetCurrentThreadId(), count_log);
+        FakeConsole engine;
+        reg.attach(&engine);
+        memory.values.clear();
+        PluginManager mods(bus4, count_log, {"0.4.0", nullptr}, &memory, &reg);
+        CHECK(mods.load(d + L"savenotes_plugin.dll") == LoadResult::loaded && engine.list.size() == 4);
+        CHECK(plugin_lines.back().rfind("[savenotes_plugin] ready", 0) == 0);
+        auto run = [&](const char* name, std::vector<std::string> argv, const char* args) {
+            engine.printed.clear();
+            engine.argv_store = std::move(argv);
+            engine.args = args;
+            for (auto* c : engine.list) if (!std::strcmp(c->name, name)) engine_dispatch(c);
+            return engine.printed;
+        };
+        CHECK(run("savenotes_list", {"savenotes_list"}, "") == "savenotes: no notes in this save\n");
+        CHECK(run("savenotes_add", {"savenotes_add"}, "") == "usage: savenotes_add <text>\n");
+        CHECK(run("savenotes_add", {"savenotes_add", "\"find", "Jack\""}, "\"find Jack\"").find("note 1 added") != std::string::npos);
+        CHECK(run("savenotes_add", {"savenotes_add", "buy", "blood"}, "buy blood  ").find("note 2 added") != std::string::npos);
+        CHECK(memory.values["savenotes.notes"] == "find Jack\nbuy blood");
+        CHECK(run("savenotes_list", {"savenotes_list"}, "") == "  1. find Jack\n  2. buy blood\n");
+        bus4.publish(BLSE_MSG_GAME_LOADED, "sp_tutorial_1", 13);
+        CHECK(engine.printed.find("has 2 note(s)") != std::string::npos);
+        CHECK(run("savenotes_remove", {"savenotes_remove", "3"}, "3").rfind("usage:", 0) == 0);
+        CHECK(run("savenotes_remove", {"savenotes_remove", "1x"}, "1x").rfind("usage:", 0) == 0);
+        CHECK(run("savenotes_remove", {"savenotes_remove", "1"}, "1") == "savenotes: note removed\n" && memory.values["savenotes.notes"] == "buy blood");
+        CHECK(run("savenotes_clear", {"savenotes_clear"}, "") == "savenotes: all notes removed\n" && !memory.values.count("savenotes.notes"));
+        engine.printed.clear();
+        bus4.publish(BLSE_MSG_GAME_LOADED, "x", 1);
+        CHECK(engine.printed.empty()); // nothing to report
+        reg.attach(nullptr);
+    }
+    // Crash isolation: a crashing plugin is disabled, BLSE and the other subscribers carry on.
+    {
+
+        typedef int (__cdecl* CountFn)();
+        MessageBus b;
+        ConsoleRegistry reg(GetCurrentThreadId(), count_log);
+        FakeConsole engine;
+        reg.attach(&engine);
+        DamageFilters filters;
+        PluginManager pm(b, count_log, {"b0.5.6", nullptr}, nullptr, &reg);
+        pm.set_damage_filters(&filters);
+        CHECK(pm.load(d + L"crash_load_plugin.dll") == LoadResult::crashed && pm.crashed_count() == 1 && pm.loaded_count() == 0);
+        CHECK(b.subscriber_count("test.count") == 0);                                      // its subscription is gone
+        CHECK(has_line("plugin crash_load_plugin crashed in BLSE_PluginLoad: access violation", "executing 0x00000000"));
+        CHECK(engine.printed.find("crash_load_plugin crashed") != std::string::npos);
+        CHECK(pm.load(d + L"crash_load_plugin.dll") == LoadResult::already_loaded);       // not retried
+        CHECK(pm.load(d + L"crash_plugin.dll") == LoadResult::loaded && pm.loaded_count() == 1);
+        auto count = reinterpret_cast<CountFn>(GetProcAddress(GetModuleHandleW(L"crash_plugin.dll"), "crash_plugin_count"));
+        CHECK(count && filters.size() == 1 && engine.list.size() == 1);
+        int others = 0;
+        b.subscribe(99, "test.crash", [](const char*, const void*, std::size_t, void* u) { ++*static_cast<int*>(u); }, &others);
+        const int start = count ? count() : 0;
+        b.publish("test.count", "x", 1);
+        CHECK(count && count() == start + 1);
+        CHECK(plugin_lines.back() == "[crash_plugin] count");                             // the kept host pointer still works
+        CHECK(b.publish("test.crash", "x", 1));                                             // survives the crash...
+        CHECK(others == 1 && pm.crashed_count() == 2);                                      // ...later subscribers still run
+        CHECK(has_line("plugin crash_plugin crashed in its handler for 'test.crash': access violation", "writing 0x00000000 at crash_plugin.dll+0x"));
+        b.publish("test.count", "x", 1);
+        CHECK(count && count() == start + 1 && b.subscriber_count("test.count") == 0);     // disabled
+        CHECK(filters.size() == 0);
+        engine.printed.clear();
+        engine.argv_store = {"fixture_crash"};
+        engine_dispatch(engine.list[0]);
+        CHECK(engine.printed.find("fixture_crash: not available") != std::string::npos);
+        b.publish("test.crash", "x", 1);
+        CHECK(others == 2 && pm.crashed_count() == 2);                                      // reported once
+        reg.attach(nullptr);
+    }
+    {
+        // A crash in a console command, then one in a damage filter (separate managers, same DLL).
+        MessageBus b;
+        ConsoleRegistry reg(GetCurrentThreadId(), count_log);
+        FakeConsole engine;
+        reg.attach(&engine);
+        PluginManager pm(b, count_log, {"b0.5.6", nullptr}, nullptr, &reg);
+        CHECK(pm.load(d + L"crash_plugin.dll") == LoadResult::loaded && engine.list.size() == 1);
+        engine.argv_store = {"fixture_crash"};
+        engine_dispatch(engine.list[0]);
+        CHECK(pm.crashed_count() == 1 && b.subscriber_count("test.count") == 0);
+        CHECK(has_line("crashed in its console command 'fixture_crash': access violation", "reading 0x00000000"));
+        reg.attach(nullptr);
+        MessageBus b2;
+        DamageFilters filters;
+        PluginManager pm2(b2, count_log, {"b0.5.6", nullptr});
+        pm2.set_damage_filters(&filters);
+        CHECK(pm2.load(d + L"crash_plugin.dll") == LoadResult::loaded && filters.size() == 1);
+        BLSE_Damage dmg = {sizeof(BLSE_Damage), 5.0f, 5.0f, 0, "player", "", "", "", "", ""};
+        filters.run(dmg);
+        CHECK(pm2.crashed_count() == 1 && filters.size() == 0 && dmg.damage == 5.0f);
+        CHECK(has_line("crashed in its damage filter: integer division by zero", "crash_plugin.dll+0x"));
+        filters.run(dmg);                                                                   // nothing left to run
+        CHECK(pm2.crashed_count() == 1);
+    }
+    // A crash that unwinds through BLSE's own scopes: their state is restored, not left open.
+    {
+        MessageBus b;
+        PluginManager pm(b, count_log, {"b0.5.10", nullptr});
+        CHECK(pm.load(d + L"crash_plugin.dll") == LoadResult::loaded);
+        b.subscribe(99, "test.inner", crash_inside_scopes, nullptr);
+        CHECK(b.publish("test.relay", "", 0) && pm.crashed_count() == 1);
+        CHECK(has_line("crashed in its handler for 'test.relay'", "writing 0x00000000"));
+        const char* topics[16];
+        CHECK(!in_game_internals() && current_owner() == 0 && delivering_topics(topics, 16) == 0 && b.depth() == 0);
+        int nested_ok = 0;
+        b.subscribe(98, "test.after", [](const char*, const void*, std::size_t, void* u) { ++*static_cast<int*>(u); }, &nested_ok);
+        CHECK(b.publish("test.after", "", 0) && nested_ok == 1);                           // the bus still works
+    }
+    // Guard details: a C++ exception leaving the plugin's code is its crash; describe_fault formats unknown addresses.
+    {
+        Fault f;
+        bool caught = false, returned = true;
+        try {
+            static volatile bool do_throw = true;
+            auto thrower = [] { if (do_throw) throw 5; };
+            returned = guarded(thrower, f);
+        } catch (int) { caught = true; }
+        CHECK(!caught && !returned && f.code == cpp_exception_code);
+        CHECK(reserved_code_passes()); // the reserved test code reaches outer handlers, like an unguarded crash
+        CHECK(raise_and_see(0x40010006) == 2 && raise_and_see(0x406D1388) == 2);   // informational: not faults
+        CHECK(raise_and_see(EXCEPTION_BREAKPOINT) == 1 && raise_and_see(0xC0000409) == 1);
+        f.code = EXCEPTION_ACCESS_VIOLATION; f.address = reinterpret_cast<const void*>(0x10); f.access = 0; f.target = 0x20;
+        char text[200];
+        describe_fault(f, text, sizeof(text));
+        CHECK(std::strstr(text, "access violation (0xc0000005) reading 0x00000020 at 0x") != nullptr);
+        char tiny[8];
+        describe_fault(f, tiny, sizeof(tiny));
+        CHECK(std::strlen(tiny) == 7);
+    }
+    // load_directory: logs one line per DLL, skips ones already loaded
+    const int before = plugin_logs;
+    m.load_directory(d + L"plugin-dir");
+    CHECK(plugin_logs > before);
+}
+
+// ---------------------------------------------------------------- game function recognition
+static const char save_name[] = "CServerGameDLL::Save";
+static void test_function_recognition() {
+    SECTION("game function recognition");
+    HMODULE self = GetModuleHandleW(nullptr);
+    // A body that loads the scope-trace name, like the game's methods do (mov [x], offset name).
+    static unsigned char body[32] = {0x83, 0xEC, 0x28, 0xC7, 0x05};
+    const char* name = save_name;
+    std::memcpy(body + 9, &name, 4);
+    CHECK(mentions_string(body, sizeof(body), "CServerGameDLL::Save", self));
+    CHECK(!mentions_string(body, sizeof(body), "CServerGameDLL::Restore", self));
+    CHECK(!mentions_string(body, sizeof(body), "CServerGameDLL::Sav", self));       // exact match only
+    CHECK(!mentions_string(body, 12, "CServerGameDLL::Save", self));                // outside the scanned length
+    CHECK(!mentions_string(body, sizeof(body), "CServerGameDLL::Save", nullptr) && !mentions_string(nullptr, 8, "x", self));
+    CHECK(!mentions_string(body, sizeof(body), "CServerGameDLL::Save", GetModuleHandleW(L"kernel32.dll"))); // must be in the module
+    // Thunks: jmp rel32 chains are followed; unreadable code gives null.
+    static unsigned char thunks[16] = {};
+    thunks[0] = 0xE9;
+    std::int32_t rel = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(thunks + 8) - reinterpret_cast<std::intptr_t>(thunks + 5));
+    std::memcpy(thunks + 1, &rel, 4);
+    thunks[8] = 0xE9;
+    rel = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(body) - reinterpret_cast<std::intptr_t>(thunks + 13));
+    std::memcpy(thunks + 9, &rel, 4);
+    CHECK(follow_jumps(thunks) == body && follow_jumps(body) == body);
+    CHECK(follow_jumps(reinterpret_cast<const void*>(0x10)) == nullptr);
+}
+
+// ---------------------------------------------------------------- dialog
+static void test_dialog() {
+    SECTION("dialog");
+    static unsigned char dialog[0x2848 + 0x228 * 4] = {};
+    // File data: name, then the line table (count +0x104, entries +0x10c; 0x34 bytes per line).
+    static unsigned char data[0x110] = {};
+    strcpy_s(reinterpret_cast<char*>(data), sizeof(data), "dlg/main characters/jack_tutorial.dlg");
+    static std::uint32_t entries[3][13] = {};
+    static const char* const texts[] = {"What a scene, man!", "Who are you?", "Who are you, honey?"};
+    entries[0][0] = 11; entries[0][1] = reinterpret_cast<std::uint32_t>(texts[0]);
+    entries[1][0] = 12; entries[1][1] = reinterpret_cast<std::uint32_t>(texts[1]); entries[1][2] = reinterpret_cast<std::uint32_t>(texts[2]);
+    entries[2][0] = 13; entries[2][1] = 0x10;                          // unreadable text pointer
+    const int count = 3;
+    std::memcpy(data + 0x104, &count, 4);
+    const void* table = entries;
+    std::memcpy(data + 0x10c, &table, 4);
+    const void* data_ptr = data;
+    std::memcpy(dialog + 8, &data_ptr, 4);
+    const int line = 11, replies = 2, lines[2] = {12, 13};
+    std::memcpy(dialog + 0x2830, &line, 4);
+    std::memcpy(dialog + 0x2834, &replies, 4);
+    std::memcpy(dialog + 0x2838, lines, 8);
+    DialogView v;
+    CHECK(read_dialog(dialog, v) && v.file == "dlg/main characters/jack_tutorial.dlg" && v.line == 11 && v.replies == 2);
+    int l = 0;
+    CHECK(read_reply(dialog, 0, l) && l == 12 && read_reply(dialog, 1, l) && l == 13);
+    CHECK(!read_reply(dialog, -1, l) && !read_reply(dialog, 8, l) && !read_dialog(nullptr, v));
+    std::string male, female;
+    CHECK(read_line_text(dialog, 11, male, female) && male == "What a scene, man!" && female.empty());
+    CHECK(read_line_text(dialog, 12, male, female) && male == "Who are you?" && female == "Who are you, honey?");
+    CHECK(!read_line_text(dialog, 13, male, female) && male.empty());   // fault contained
+    CHECK(!read_line_text(dialog, 99, male, female) && !read_line_text(dialog, 0, male, female));
+    const int bogus = -5;
+    std::memcpy(data + 0x104, &bogus, 4);
+    CHECK(!read_line_text(dialog, 11, male, female));                   // implausible count
+    std::memcpy(dialog + 0x2834, &bogus, 4);
+    CHECK(read_dialog(dialog, v) && v.replies == 0);                    // implausible reply count
+    std::memset(dialog + 8, 0, 4);
+    CHECK(read_dialog(dialog, v) && v.file.empty() && !read_line_text(dialog, 11, male, female));
+    CHECK(!read_dialog(reinterpret_cast<const void*>(0x10), v) && !read_reply(reinterpret_cast<const void*>(0x10), 0, l));
+}
+// ---------------------------------------------------------------- game entities and inventory
+// A fake entity list: entries {entity, serial, ?} 4 bytes into the structure the global points to.
+struct FakeEntity { unsigned char bytes[inventory_offset + inventory_slots * 4] = {}; };
+static unsigned char fake_list[4 + 12 * max_entities];
+static std::uintptr_t fake_list_global = reinterpret_cast<std::uintptr_t>(fake_list);
+static void put_entity(int index, std::uint32_t serial, FakeEntity* e, const char* cls, const char* name) {
+    std::memcpy(fake_list + 4 + 12 * index, &e, 4);
+    std::memcpy(fake_list + 8 + 12 * index, &serial, 4);
+    std::memcpy(e->bytes + 0x11c, &cls, 4);
+    std::memcpy(e->bytes + 0x26c, &name, 4);
+}
+struct FakeHandleEntity { void** vtable; std::uint32_t handle; };
+static const std::uint32_t* __fastcall fake_get_handle(const FakeHandleEntity* self, void*) { return &self->handle; }
+static void* fake_entity_vtable[2] = {nullptr, reinterpret_cast<void*>(fake_get_handle)};
+// Gives a fake entity a vtable with GetRefEHandle (at +0, handle at +4); characters get a stat
+// list manager at +0x13a8 (count 4 at +0x14, list array at +0x18, owner index at +0x1c) and four
+// lists whose first field points back to it.
+static void give_handle(FakeEntity* e, std::uint32_t handle) {
+    void** vt = fake_entity_vtable;
+    std::memcpy(e->bytes, &vt, 4);
+    std::memcpy(e->bytes + 4, &handle, 4);
+}
+struct FakeLists { const void* lists[4]; unsigned char storage[4][16]; };
+static FakeLists fake_lists[2];
+static void make_character(FakeEntity* e, int index, FakeLists& l) {
+    unsigned char* manager = e->bytes + stat_manager_offset;
+    const int four = 4;
+    std::memcpy(manager + 0x14, &four, 4);
+    const void* array = l.lists;
+    std::memcpy(manager + 0x18, &array, 4);
+    std::memcpy(manager + 0x1c, &index, 4);
+    for (int i = 0; i < 4; ++i) { l.lists[i] = l.storage[i]; std::memcpy(l.storage[i], &manager, 4); }
+}
+static std::uint32_t handle_of(int index, std::uint32_t serial) { return (serial << 13) | static_cast<std::uint32_t>(index); }
+static bool fake_inventory(const char* name, std::vector<std::string>& items) {
+    items.clear();
+    if (name && !std::strcmp(name, "nobody")) return false;
+    items = {"item_w_tire_iron", "item_g_bluebloodpack"};
+    return true;
+}
+static void test_inventory() {
+    SECTION("game entities and inventory");
+    static FakeEntity player, sword, pack, npc;
+    std::memset(fake_list, 0, sizeof(fake_list));
+    for (auto* e : {&player, &npc}) std::memset(e->bytes + inventory_offset, 0xFF, inventory_slots * 4); // empty slots are -1
+    give_handle(&player, (7u << 13) | 1); make_character(&player, 1, fake_lists[0]);
+    give_handle(&npc, (2u << 13) | 50); make_character(&npc, 50, fake_lists[1]);
+    give_handle(&sword, (3u << 13) | 40);
+    put_entity(1, 7, &player, "player", "");
+    put_entity(40, 3, &sword, "item_w_katana", "katana_1");
+    put_entity(41, 9, &pack, "item_g_bluebloodpack", "");
+    put_entity(50, 2, &npc, "npc_VHuman", "Bertram");
+    const std::uint32_t h_sword = handle_of(40, 3), h_pack = handle_of(41, 9), stale = handle_of(41, 8);
+    std::memcpy(player.bytes + inventory_offset + 4 * 0, &h_sword, 4);
+    std::memcpy(player.bytes + inventory_offset + 4 * 5, &stale, 4);      // a stale handle is skipped
+    std::memcpy(player.bytes + inventory_offset + 4 * 9, &h_pack, 4);
+    CHECK(entity_from_handle(h_sword) == nullptr);                       // no list yet
+    set_entity_list(&fake_list_global);
+    CHECK(entity_from_handle(h_sword) == &sword && entity_from_handle(stale) == nullptr && entity_from_handle(0xFFFFFFFFu) == nullptr);
+    CHECK(entity_by_index(1) == &player && entity_by_index(-1) == nullptr && entity_by_index(max_entities) == nullptr);
+    CHECK(find_entity_by_name("bertram") == &npc && find_entity_by_name("nobody") == nullptr && find_entity_by_name("") == nullptr);
+    static FakeEntity car;                                               // a prop with the same name, earlier in the list
+    put_entity(30, 1, &car, "prop_vehicle", "Bertram");
+    CHECK(entity_classname(&sword) == "item_w_katana" && entity_name(&sword) == "katana_1" && entity_classname(nullptr).empty());
+    std::vector<InventoryItem> items;
+    CHECK(read_inventory(&player, items) && items.size() == 2);
+    CHECK(items.size() == 2 && items[0].slot == 0 && items[0].classname == "item_w_katana" && items[1].slot == 9 && items[1].name.empty());
+    CHECK(read_inventory(&npc, items) && items.empty() && !read_inventory(nullptr, items));
+    CHECK(inventory_slot(&player, &pack) == 9 && inventory_slot(&npc, &pack) == -1 && inventory_slot(&player, nullptr) == -1);
+    CHECK(!read_inventory(reinterpret_cast<const void*>(0x10), items));
+    // Only characters have inventories (a named prop must not be read as one).
+    CHECK(is_character(&player) && is_character(&npc) && !is_character(&sword) && !is_character(nullptr));
+    CHECK(!read_inventory(&sword, items) && inventory_slot(&sword, &pack) == -1);
+    CHECK(find_entity_by_name("Bertram") == &car && find_entity_by_name("Bertram", true) == &npc); // the character, not the car
+    // Stat list owners: the index must name the character that embeds the list.
+    CHECK(stat_list_owner(fake_lists[0].lists[3], 1) == &player && stat_list_owner(fake_lists[0].lists[0], 1) == &player);
+    CHECK(stat_list_owner(fake_lists[0].lists[3], 50) == nullptr);       // another character's list
+    CHECK(stat_list_owner(fake_lists[1].lists[2], 40) == nullptr);       // index 40 is an item, not a character
+    CHECK(stat_list_owner(fake_lists[1].lists[1], 50) == &npc && stat_list_owner(nullptr, 50) == nullptr);
+    make_character(&npc, 51, fake_lists[1]);                             // the manager names another index
+    CHECK(!is_character(&npc) && stat_list_owner(fake_lists[1].lists[3], 50) == nullptr);
+    make_character(&npc, 50, fake_lists[1]);
+    std::memset(fake_lists[1].storage[2], 0, 4);                         // a list that does not point back
+    CHECK(!is_character(&npc));
+    make_character(&npc, 50, fake_lists[1]);
+    set_entity_list(nullptr);
+    CHECK(entity_by_index(1) == nullptr && !init_game_entities(nullptr, "x"));
+
+    // An entity's own handle comes from its vtable slot 1 (GetRefEHandle).
+    {
+        FakeHandleEntity e = {fake_entity_vtable, handle_of(40, 3)};
+        CHECK(entity_handle(&e) == handle_of(40, 3) && entity_handle(nullptr) == 0xFFFFFFFFu);
+        static void* bad_vt[2] = {nullptr, reinterpret_cast<void*>(0x10)};
+        FakeHandleEntity broken = {bad_vt, 0};
+        CHECK(entity_handle(&broken) == 0xFFFFFFFFu);                    // a bad vtable is contained
+    }
+    // blse.inventory()
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"b0.5.12", nullptr}, capture);
+        CHECK(mod.install());
+        CHECK(!fake::call("inventory", {}) && fake::error == fake::p_runtime_error); fake::ErrClear(); // unrecognized build
+        mod.set_inventory_source(fake_inventory);
+        Object* list = fake::call("inventory", {});
+        CHECK(list && fake::as(list)->items.size() == 2 && fake::as(fake::as(list)->items[1])->s == "item_g_bluebloodpack"); py::decref(list);
+        CHECK(!fake::call("inventory", {fake::str("nobody")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("inventory", {fake::integer(3)}) && fake::error == fake::p_type_error); fake::ErrClear();
+    }
+    fake::reset();
+    // host->list_inventory
+    {
+        MessageBus b;
+        PluginManager pm(b, count_log, {"b0.5.12", nullptr});
+        CHECK(pm.load(dir_of_exe() + L"inventory_plugin.dll") == LoadResult::loaded);
+        typedef const char* (__cdecl* ListFn)(const char*);
+        auto list = reinterpret_cast<ListFn>(GetProcAddress(GetModuleHandleW(L"inventory_plugin.dll"), "inventory_plugin_list"));
+        CHECK(list && std::string(list(nullptr)) == "(failed)");          // no source
+        pm.set_inventory_source(fake_inventory);
+        CHECK(list && std::string(list(nullptr)) == "item_w_tire_iron|item_g_bluebloodpack|");
+        CHECK(list && std::string(list("nobody")) == "(failed)");
+    }
+}
+
+// ---------------------------------------------------------------- on-screen text
+static std::vector<std::pair<int, std::string>> shown;
+static bool fake_text(TextKind kind, const char* text) {
+    if (!std::strcmp(text, "fail")) return false;
+    shown.push_back({static_cast<int>(kind), text});
+    return true;
+}
+static void test_hud_text() {
+    SECTION("on-screen text");
+    const TextKind c = TextKind::center, t = TextKind::top, con = TextKind::console;
+    CHECK(escape_text("Hello", c) == "Hello" && escape_text(nullptr, c).empty() && escape_text("", t).empty());
+    CHECK(escape_text("100% done %s", t) == "100%% done %%s");            // top: one printf pass
+    CHECK(escape_text("100% done %s", c) == "100%%%%%%%% done %%%%%%%%s"); // center: three passes (measured in game)
+    CHECK(escape_text("100% %s", con) == "100%%%% %%%%s\n");            // two printf passes, and a newline
+    CHECK(escape_text("#token", c) == "#token");
+    const std::string long_text(500, 'x');
+    CHECK(escape_text(long_text.c_str(), c).size() == max_text_bytes && escape_text(long_text.c_str(), con).size() == max_text_bytes);
+    std::string percents(150, '%');
+    const std::string pc = escape_text(percents.c_str(), c), pcon = escape_text(percents.c_str(), con);
+    CHECK(pc.size() <= max_text_bytes && pc.size() % 8 == 0 && pcon.size() <= max_text_bytes && (pcon.size() - 1) % 4 == 0); // escapes stay whole
+    std::string utf8(94, 'a');
+    for (int i = 0; i < 40; ++i) utf8 += "\xC3\xA9";                      // e-acute, 2 bytes each
+    const std::string cut = escape_text(utf8.c_str(), c);
+    CHECK(cut.size() <= max_text_bytes && (static_cast<unsigned char>(cut.back()) == 0xA9 || cut.back() == 'a'));
+    CHECK(escape_text("ab\xE2\x82", c) == "ab");                          // a truncated sequence is dropped
+    TextKind kind;
+    CHECK(text_kind_from_name("center", kind) && kind == TextKind::center && text_kind_from_name("TOP", kind) && kind == TextKind::top);
+    CHECK(text_kind_from_name("console", kind) && kind == TextKind::console && !text_kind_from_name("chat", kind) && !text_kind_from_name(nullptr, kind));    CHECK(!show_text(TextKind::center, "x"));                            // not initialized: nothing sent
+    // blse.show_text()
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"b0.5.16", nullptr}, capture);
+        CHECK(mod.install());
+        CHECK(!fake::call("show_text", {fake::str("hi")}) && fake::error == fake::p_runtime_error); fake::ErrClear(); // no sink
+        mod.set_text_sink(fake_text);
+        shown.clear();
+        Object* r = fake::call("show_text", {fake::str("hi")});
+        CHECK(as_int(r) == 1 && shown.size() == 1 && shown[0].first == 4 && shown[0].second == "hi"); py::decref(r);
+        r = fake::call("show_text", {fake::str("note"), fake::str("top")});
+        CHECK(as_int(r) == 1 && shown.size() == 2 && shown[1].first == 3); py::decref(r);
+        CHECK(!fake::call("show_text", {fake::str("x"), fake::str("banner")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("show_text", {fake::str("fail")}) && fake::error == fake::p_runtime_error); fake::ErrClear();
+        CHECK(!fake::call("show_text", {}) && fake::error == fake::p_type_error); fake::ErrClear();
+    }
+    fake::reset();
+}
+
+// ---------------------------------------------------------------- menus
+class CharEditPanel { public: virtual ~CharEditPanel() = default; int x = 0; };   // named like a game screen
+namespace vgui_test { class Frame { public: virtual ~Frame() = default; }; struct Plain { virtual ~Plain() = default; }; }
+static void test_menus() {
+    SECTION("menus");
+    CHECK(class_from_type_name(".?AVCharEditPanel@@") == "CharEditPanel" && class_from_type_name(".?AVVPanel@vgui2@@") == "VPanel");
+    CHECK(class_from_type_name(".?AUStruct@@") == "" && class_from_type_name("CharEditPanel") == "" && class_from_type_name(nullptr) == "");
+    CHECK(class_from_type_name(".?AV@@") == "");
+    CharEditPanel screen;
+    vgui_test::Frame frame;
+    vgui_test::Plain plain;
+    CHECK(rtti_class_name(&screen) == "CharEditPanel" && rtti_class_name(&frame) == "Frame"); // namespace dropped
+    CHECK(rtti_class_name(&plain) == "" && rtti_class_name(nullptr) == "");                   // structs use ".?AU"
+    CHECK(rtti_class_name(reinterpret_cast<const void*>(0x10)) == "");  // unreadable: empty
+    CHECK(screen_name("CharEditPanel") && !std::strcmp(screen_name("CharEditPanel"), "character") && !std::strcmp(screen_name("VBarterUI"), "inventory"));
+    CHECK(!screen_name("CBasePanel") && !screen_name("VItemInfoUI") && !screen_name("Panel") && !screen_name(""));   // backdrop, sub-panel, controls
+}
+
+// ---------------------------------------------------------------- HUD overlay
+static void test_hud_overlay() {
+    SECTION("HUD overlay");
+    std::uint32_t c = 0;
+    CHECK(parse_color("#FF4020", c) && c == 0xFF4020FFu && parse_color("#ff402080", c) && c == 0xFF402080u);
+    CHECK(!parse_color("FF4020", c) && !parse_color("#FF40", c) && !parse_color("#GG4020", c) && !parse_color(nullptr, c));
+    HudOverlay hud;
+    CHECK(hud.set(1, "status", "Blood: 10", 0.02f, 0.9f, 0xFFFFFFFFu, 24) == HudSet::ok && hud.elements().size() == 1);
+    CHECK(hud.elements()[0].text == L"Blood: 10" && hud.elements()[0].x == 0.02f);
+    CHECK(hud.set(1, "status", "Blood: 9", 0.5f, 0.5f, 0xFF0000FFu, 30) == HudSet::ok && hud.elements().size() == 1); // update in place
+    CHECK(hud.elements()[0].text == L"Blood: 9" && hud.elements()[0].size == 30 && hud.elements()[0].color == 0xFF0000FFu);
+    CHECK(hud.set(2, "status", "other mod", 0, 0, 0xFFFFFFFFu, 24) == HudSet::ok && hud.elements().size() == 2); // ids are per owner
+    CHECK(hud.set(1, "u", "\xC3\xA9t\xC3\xA9", 0, 0, 0xFFFFFFFFu, 24) == HudSet::ok && hud.elements()[2].text == L"\u00e9t\u00e9"); // UTF-8
+    for (const char* bad : {"", "\x01"}) CHECK(hud.set(1, bad, "x", 0, 0, 0, 24) == HudSet::invalid);
+    CHECK(hud.set(1, std::string(64, 'a').c_str(), "x", 0, 0, 0, 24) == HudSet::invalid);
+    CHECK(hud.set(1, "a", std::string(256, 'x').c_str(), 0, 0, 0, 24) == HudSet::invalid && hud.set(1, "a", nullptr, 0, 0, 0, 24) == HudSet::invalid);
+    CHECK(hud.set(1, "a", "x", -0.1f, 0, 0, 24) == HudSet::invalid && hud.set(1, "a", "x", 0, 1.5f, 0, 24) == HudSet::invalid);
+    CHECK(hud.set(1, "a", "x", 0, 0, 0, 7) == HudSet::invalid && hud.set(1, "a", "x", 0, 0, 0, 97) == HudSet::invalid);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(hud.set(1, "a", "x", nan, 0, 0, 24) == HudSet::invalid);
+    CHECK(hud.remove(1, "u") && !hud.remove(1, "u") && !hud.remove(3, "status") && hud.elements().size() == 2);
+    for (int i = 0; i < 70; ++i) hud.set(5, std::to_string(i).c_str(), "x", 0, 0, 0, 24);
+    CHECK(hud.elements().size() == max_hud_elements && hud.set(5, "more", "x", 0, 0, 0, 24) == HudSet::full);
+    hud.remove_owner(5);
+    CHECK(hud.elements().size() == 2);
+    hud.remove_owner(1);
+    CHECK(hud.elements().size() == 1 && hud.elements()[0].owner == 2);
+    // blse.hud_set / hud_remove / hud_clear
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"b0.5.18", nullptr}, capture);
+        CHECK(mod.install());
+        CHECK(!fake::call("hud_set", {fake::str("a"), fake::str("x"), fake::integer(0), fake::integer(0)}) && fake::error == fake::p_runtime_error); fake::ErrClear();
+        HudOverlay ph;
+        mod.set_hud(&ph);
+        Object* r = fake::call("hud_set", {fake::str("a"), fake::str("hello"), fake::integer(0), fake::integer(1)});
+        CHECK(as_int(r) == 1 && ph.elements().size() == 1 && ph.elements()[0].owner == python_owner && ph.elements()[0].color == 0xFFFFFFFFu); py::decref(r);
+        r = fake::call("hud_set", {fake::str("a"), fake::str("hi"), fake::integer(0), fake::integer(0), fake::str("#00FF00"), fake::integer(40)});
+        CHECK(as_int(r) == 1 && ph.elements()[0].color == 0x00FF00FFu && ph.elements()[0].size == 40); py::decref(r);
+        CHECK(!fake::call("hud_set", {fake::str("a"), fake::str("x"), fake::integer(0), fake::integer(0), fake::str("red")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("hud_set", {fake::str("a"), fake::str("x"), fake::integer(2), fake::integer(0)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        r = fake::call("hud_remove", {fake::str("a")}); CHECK(as_int(r) == 1); py::decref(r);
+        r = fake::call("hud_remove", {fake::str("a")}); CHECK(as_int(r) == 0); py::decref(r);
+        r = fake::call("hud_set", {fake::str("b"), fake::str("x"), fake::integer(0), fake::integer(0)}); py::decref(r);
+        ph.set(9, "native", "y", 0, 0, 0, 24);
+        r = fake::call("hud_clear", {}); py::decref(r);
+        CHECK(ph.elements().size() == 1 && ph.elements()[0].owner == 9);                   // only Python's are cleared
+        mod.set_hud(nullptr);
+    }
+    fake::reset();
+}
+
+// b0.5.49: lines, polygons, strips, rotation, fonts; the geometry they use.
+static void test_hud_shapes() {
+    SECTION("HUD shapes, rotation and fonts");
+    auto close_to = [](float a, float b) { return std::fabs(a - b) < 1e-3f; };
+    // Corners of a 4 x 2 rectangle centred on (10, 20): upright, then a quarter turn clockwise
+    // (y down: the top-left corner goes to the top-right).
+    float c[8];
+    rotated_corners(10, 20, 4, 2, 0, c);
+    CHECK(close_to(c[0], 8) && close_to(c[1], 19) && close_to(c[2], 12) && close_to(c[3], 19) && close_to(c[4], 12) && close_to(c[5], 21) && close_to(c[6], 8) && close_to(c[7], 21));
+    rotated_corners(10, 20, 4, 2, 90, c);
+    CHECK(close_to(c[0], 11) && close_to(c[1], 18) && close_to(c[2], 11) && close_to(c[3], 22) && close_to(c[4], 9) && close_to(c[5], 22) && close_to(c[6], 9) && close_to(c[7], 18));
+    rotated_corners(0, 0, 2, 2, 45, c); // a diamond: the top-left corner on the -y axis... at (0, -1.414)
+    CHECK(close_to(c[0], 0) && close_to(c[1], -1.41421f));
+    // Point in polygon: a square, a triangle, a concave L (even-odd).
+    const float square[8] = {0, 0, 10, 0, 10, 10, 0, 10};
+    CHECK(point_in_polygon(square, 4, 5, 5) && !point_in_polygon(square, 4, 11, 5) && !point_in_polygon(square, 4, 5, -1));
+    const float triangle[6] = {0, 0, 10, 0, 0, 10};
+    CHECK(point_in_polygon(triangle, 3, 2, 2) && !point_in_polygon(triangle, 3, 8, 8));
+    const float ell[12] = {0, 0, 10, 0, 10, 4, 4, 4, 4, 10, 0, 10};
+    CHECK(point_in_polygon(ell, 6, 2, 8) && point_in_polygon(ell, 6, 8, 2) && !point_in_polygon(ell, 6, 8, 8));
+    rotated_corners(5, 5, 4, 4, 45, c);
+    CHECK(point_in_polygon(c, 4, 5, 2.5f) && !point_in_polygon(c, 4, 3.4f, 3.4f));
+    // A thick line: its quad is `width` across, along the line.
+    CHECK(line_quad(0, 0, 10, 0, 4, c) && close_to(c[0], 0) && close_to(c[1], 2) && close_to(c[2], 10) && close_to(c[3], 2) && close_to(c[4], 10) && close_to(c[5], -2) && close_to(c[6], 0) && close_to(c[7], -2));
+    CHECK(!line_quad(3, 3, 3, 3, 4, c));
+    CHECK(close_to(segment_distance(0, 0, 10, 0, 5, 3), 3) && close_to(segment_distance(0, 0, 10, 0, -4, 3), 5) && close_to(segment_distance(2, 2, 2, 2, 5, 6), 5));
+    // A strip's outline: even points forward, odd points back.
+    const float ring[12] = {0, 0, 1, 1, 2, 0, 3, 1, 4, 0, 5, 1};
+    std::vector<float> o;
+    strip_outline(ring, 6, o);
+    CHECK(o == std::vector<float>({0, 0, 2, 0, 4, 0, 5, 1, 3, 1, 1, 1}));
+    int flags = -1;
+    CHECK(parse_font_options("", flags) && flags == 0 && parse_font_options(nullptr, flags) && flags == 0);
+    CHECK(parse_font_options("Italic, underline strikeout", flags) && flags == 7 && parse_font_options(" italic ", flags) && flags == 1);
+    CHECK(!parse_font_options("bold", flags));
+
+    HudOverlay hud;
+    hud.set_screen_size(1000, 500);
+    // Lines.
+    CHECK(hud.set_line(1, "l", 0.1f, 0.1f, 0.5f, 0.3f, 0xFF0000FFu, 3) == HudSet::ok && hud.elements().back().kind == HudKind::line);
+    CHECK(hud.elements().back().thickness == 3 && hud.elements().back().points.size() == 4);
+    float w = 0, h = 0;
+    CHECK(hud.size_of(1, "l", w, h) && close_to(w, 0.4f) && close_to(h, 0.2f));
+    CHECK(hud.set_line(1, "l", 0, 0, 1, 1, 0xFFu, 0) == HudSet::invalid && hud.set_line(1, "l", 0, 0, 1, 1, 0xFFu, 33) == HudSet::invalid);
+    CHECK(hud.set_line(1, "l", -1.5f, 0, 1, 1, 0xFFu, 1) == HudSet::invalid && hud.set_line(1, "l", -0.5f, 0, 1.5f, 1, 0xFFu, 1) == HudSet::ok);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(hud.set_line(1, "l", nan, 0, 1, 1, 0xFFu, 1) == HudSet::invalid);
+    // Polygons: 3..128 points; strips an even count 4..128.
+    const float wedge[8] = {0.5f, 0.5f, 0.6f, 0.2f, 0.7f, 0.25f, 0.75f, 0.35f};
+    CHECK(hud.set_polygon(1, "p", wedge, 4, 0x80808080u, 0xFFFFFFFFu, false) == HudSet::ok && hud.elements().back().kind == HudKind::polygon);
+    CHECK(hud.size_of(1, "p", w, h) && close_to(w, 0.25f) && close_to(h, 0.3f) && close_to(hud.find(1, "p")->x, 0.5f) && close_to(hud.find(1, "p")->y, 0.2f));
+    CHECK(hud.set_polygon(1, "p", wedge, 2, 0, 0, false) == HudSet::invalid && hud.set_polygon(1, "p", nullptr, 3, 0, 0, false) == HudSet::invalid);
+    CHECK(hud.set_polygon(1, "s", wedge, 3, 0, 0, true) == HudSet::invalid && hud.set_polygon(1, "s", wedge, 4, 0xFFu, 0, true) == HudSet::ok);
+    std::vector<float> many(2 * 129, 0.5f);
+    CHECK(hud.set_polygon(1, "big", many.data(), 129, 0xFFu, 0, false) == HudSet::invalid && hud.set_polygon(1, "big", many.data(), 128, 0xFFu, 0, false) == HudSet::ok);
+    CHECK(hud.remove(1, "big"));
+    // Clicks hit the shape, not its bounding box.
+    std::string id;
+    Owner owner = 0;
+    CHECK(hud.set_clickable(1, "p", true) && hud.set_clickable(1, "l", true));
+    CHECK(hud.set_line(1, "l", 0.1f, 0.1f, 0.5f, 0.1f, 0xFFu, 1) == HudSet::ok);
+    CHECK(hud.hit_test(0.3f, 0.104f, id, owner) && id == "l" && !hud.hit_test(0.3f, 0.12f, id, owner)); // 2 pixels away; 10 away
+    CHECK(hud.hit_test(0.6f, 0.3f, id, owner) && id == "p" && owner == 1);    // inside the wedge
+    CHECK(!hud.hit_test(0.52f, 0.22f, id, owner));                           // inside its box, outside the wedge
+    // Rotation: boxes and images only; clicks follow the turned shape.
+    CHECK(hud.set_box(1, "b", 0.4f, 0.4f, 0.2f, 0.02f, 0xFFFFFFFFu, 0) == HudSet::ok && hud.set_clickable(1, "b", true));
+    CHECK(hud.hit_test(0.42f, 0.41f, id, owner) && id == "b");                // upright: 200 x 10 pixels
+    CHECK(hud.set_rotation(1, "b", 90) && close_to(hud.find(1, "b")->angle, 90));
+    CHECK(!hud.hit_test(0.42f, 0.41f, id, owner) && hud.hit_test(0.5f, 0.6f, id, owner) && id == "b"); // now 10 wide, 200 tall
+    CHECK(hud.set_box(1, "b", 0.4f, 0.4f, 0.2f, 0.02f, 0xFFFFFFFFu, 0) == HudSet::ok && close_to(hud.find(1, "b")->angle, 90)); // kept
+    CHECK(hud.set_rotation(1, "b", 450) && close_to(hud.find(1, "b")->angle, 90) && !hud.set_rotation(1, "b", nan));
+    CHECK(!hud.set_rotation(1, "p", 10) && !hud.set_rotation(1, "nothing", 10) && !hud.set_rotation(2, "b", 10));
+    CHECK(hud.set_image(1, "i", "vgui/white", 0, 0, 0.1f, 0.1f, 0xFFFFFFFFu) == HudSet::ok && hud.set_rotation(1, "i", -30));
+    // A kind change drops the points and the angle (shapes are never turned).
+    CHECK(hud.set_polygon(1, "b", wedge, 3, 0xFFu, 0, false) == HudSet::ok && hud.find(1, "b")->angle == 0);
+    CHECK(hud.set_box(1, "b", 0, 0, 0.1f, 0.1f, 0xFFu, 0) == HudSet::ok && hud.find(1, "b")->points.empty());
+    // Fonts: text and inputs only; "" or null gives the default back.
+    CHECK(hud.set(1, "t", "x", 0, 0, 0xFFFFFFFFu, 20) == HudSet::ok && hud.set_font(1, "t", "Georgia", 400, hud_font_italic));
+    CHECK(hud.find(1, "t")->font_face == "Georgia" && hud.find(1, "t")->font_weight == 400 && hud.find(1, "t")->font_flags == 1);
+    CHECK(hud.set(1, "t", "y", 0, 0, 0xFFFFFFFFu, 30) == HudSet::ok && hud.find(1, "t")->font_face == "Georgia"); // kept
+    CHECK(!hud.set_font(1, "t", "Georgia", 99, 0) && !hud.set_font(1, "t", "Georgia", 400, 8) && !hud.set_font(1, "t", "a/b", 400, 0));
+    CHECK(!hud.set_font(1, "p", "Georgia", 400, 0) && !hud.set_font(1, "none", "Georgia", 400, 0));
+    CHECK(hud.set_font(1, "t", "", 400, 0) && hud.find(1, "t")->font_face.empty() && hud.find(1, "t")->font_weight == 700);
+    CHECK(hud.set_input(1, "in", 0, 0, 0.2f, 0.05f, "", 20, 64, 0, 0, 0xFFFFFFFFu) == HudSet::ok && hud.set_font(1, "in", "Courier New", 700, 0));
+    CHECK(hud.set_font(1, "in", nullptr, 400, 0) && hud.find(1, "in")->font_face.empty());
+    // Without a drawing surface no font is made.
+    CHECK(hud_font("Georgia", 20, 400, 1) == 0 && hud_font("Georgia", 20, 400, 8) == 0);
+    hud.remove_owner(1);
+    CHECK(hud.elements().empty());
+    // From Python: blse.hud_line / hud_polygon / hud_strip / hud_rotate / hud_font.
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"b0.5.49", nullptr}, capture);
+        CHECK(mod.install());
+        HudOverlay ph;
+        mod.set_hud(&ph);
+        using fake::real;
+        Object* r = fake::call("hud_line", {fake::str("l"), real(0.1), real(0.1), real(0.9), fake::integer(1), fake::str("#FF0000"), fake::integer(4)});
+        CHECK(as_int(r) == 1 && ph.elements().size() == 1 && ph.elements()[0].kind == HudKind::line && ph.elements()[0].thickness == 4 &&
+              ph.elements()[0].color == 0xFF0000FFu); py::decref(r);
+        CHECK(!fake::call("hud_line", {fake::str("l"), real(0), real(0), real(1), real(1), fake::str("#FFF"), fake::integer(1)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("hud_line", {fake::str("l"), real(0), real(0), real(1), real(1), fake::str("#FFFFFF"), fake::integer(40)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        auto pt = [](double x, double y) { return fake::tuple({real(x), real(y)}); };
+        r = fake::call("hud_polygon", {fake::str("p"), fake::list({pt(0.5, 0.5), pt(0.6, 0.2), fake::list({real(0.7), fake::integer(0)})}), fake::str("#20202080"), fake::str("#FFFFFF")});
+        CHECK(as_int(r) == 1 && ph.elements().size() == 2 && ph.elements()[1].points.size() == 6 && !ph.elements()[1].strip &&
+              ph.elements()[1].color == 0x20202080u && ph.elements()[1].border == 0xFFFFFFFFu); py::decref(r);
+        r = fake::call("hud_strip", {fake::str("s"), fake::tuple({pt(0, 0), pt(0, 0.1), pt(0.1, 0), pt(0.1, 0.1)})});
+        CHECK(as_int(r) == 1 && ph.elements().size() == 3 && ph.elements()[2].strip && ph.elements()[2].color == 0xFFFFFFFFu && ph.elements()[2].border == 0); py::decref(r);
+        CHECK(!fake::call("hud_strip", {fake::str("s"), fake::list({pt(0, 0), pt(0, 0.1), pt(0.1, 0)})}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("hud_polygon", {fake::str("p"), fake::list({pt(0, 0), fake::str("x"), pt(0.1, 0)})}) && fake::error == fake::p_type_error); fake::ErrClear();
+        CHECK(!fake::call("hud_polygon", {fake::str("p"), fake::integer(3)}) && fake::error == fake::p_type_error); fake::ErrClear();
+        r = fake::call("hud_box", {fake::str("b"), real(0.1), real(0.1), real(0.2), real(0.2)}); py::decref(r);
+        r = fake::call("hud_rotate", {fake::str("b"), fake::integer(30)});
+        CHECK(as_int(r) == 1 && ph.find(python_owner, "b")->angle == 30.0f); py::decref(r);
+        r = fake::call("hud_rotate", {fake::str("p"), fake::integer(30)});
+        CHECK(as_int(r) == 0); py::decref(r);
+        r = fake::call("hud_set", {fake::str("t"), fake::str("x"), real(0), real(0)}); py::decref(r);
+        r = fake::call("hud_font", {fake::str("t"), fake::str("Georgia"), fake::integer(700), fake::str("italic underline")});
+        CHECK(as_int(r) == 1 && ph.find(python_owner, "t")->font_face == "Georgia" && ph.find(python_owner, "t")->font_flags == 3); py::decref(r);
+        CHECK(!fake::call("hud_font", {fake::str("t"), fake::str("Georgia"), fake::integer(400), fake::str("bold")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("hud_font", {fake::str("t"), fake::str("Georgia"), fake::integer(1000)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        py::incref(&fake::none_obj);
+        r = fake::call("hud_font", {fake::str("t"), &fake::none_obj});
+        CHECK(as_int(r) == 1 && ph.find(python_owner, "t")->font_face.empty()); py::decref(r);
+        r = fake::call("hud_font", {fake::str("b"), fake::str("Georgia")});
+        CHECK(as_int(r) == 0); py::decref(r);
+        mod.set_hud(nullptr);
+    }
+    fake::reset();
+    CHECK(offsetof(BLSE_HostAPI, hud_polygon) == offsetof(BLSE_HostAPI, hud_line) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_rotate) == offsetof(BLSE_HostAPI, hud_polygon) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_font) == offsetof(BLSE_HostAPI, hud_rotate) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, list_sequences) == offsetof(BLSE_HostAPI, hud_font) + sizeof(void*));
+}
+
+// ---------------------------------------------------------------- HUD boxes, images, clicks (b0.5.24)
+
+
+// ---------------------------------------------------------------- Plugin information (b0.5.26)
+static std::vector<std::string> meta_events;
+static void BLSE_CALL meta_listener(const char* topic, const void* payload, size_t size, void*) {
+    meta_events.push_back(std::string(topic) + "=" + std::string(static_cast<const char*>(payload), size));
+}
+static std::vector<std::string> meta_log;
+static void BLSE_CALL meta_log_sink(const char* line) { meta_log.push_back(line); }
+static bool meta_logged(const char* text) {
+    for (const auto& l : meta_log) if (l.find(text) != std::string::npos) return true;
+    return false;
+}
+static PluginMeta meta(const char* file, const char* name, const char* version, const char* deps, const char* needs_blse = "") {
+    PluginMeta m;
+    m.file = file; m.name = name; m.version = version; m.requires_blse = needs_blse; m.declared = true;
+    std::string error;
+    parse_dependencies(deps, m.dependencies, error);
+    return m;
+}
+static void test_plugin_info() {
+    SECTION("plugin information and dependencies");
+    CHECK(compare_versions("1.2.0", "1.2") == 0 && compare_versions("1.10", "1.9") > 0 && compare_versions("1.2", "1.2.1") < 0);
+    CHECK(compare_versions("b0.5.26", "b0.5.25") > 0 && compare_versions("b0.5.26", "0.5.26") == 0 && compare_versions("", "0") == 0);
+    // 0.6 (the first release) is newer than every b0.5.x: mods and plugins that require one keep loading.
+    CHECK(compare_versions("0.6", "b0.5.49") > 0 && compare_versions("0.6", "b0.5.37") > 0 && compare_versions("0.6", "0.6.0") == 0 &&
+          compare_versions("0.6.1", "0.6") > 0);
+    CHECK(valid_version("1") && valid_version("1.2.0") && valid_version("b0.5.26") && !valid_version("") && !valid_version("1..2") && !valid_version("1.") && !valid_version("x"));
+    CHECK(valid_plugin_name("my_mod-2.x") && !valid_plugin_name("bad name") && !valid_plugin_name("") && !valid_plugin_name(std::string(64, 'a').c_str()));
+    std::vector<PluginDependency> deps;
+    std::string error;
+    CHECK(parse_dependencies(" a, b>=1.2 ; c >= 2 ,", deps, error) && deps.size() == 3 && deps[0].name == "a" && deps[1].name == "b" &&
+          deps[1].min_version == "1.2" && deps[2].min_version == "2");
+    CHECK(!parse_dependencies("a b", deps, error) && !parse_dependencies("a>=x", deps, error) && parse_dependencies(nullptr, deps, error) && deps.empty());
+    // read_plugin_info
+    BLSE_PluginInfo info = {sizeof(BLSE_PluginInfo), "mymod", "1.0", "Me", "Does things", "b0.5.26", "base>=1"};
+    PluginMeta m;
+    CHECK(read_plugin_info(&info, "file_name", m, error) && m.declared && m.name == "mymod" && m.file == "file_name" && m.author == "Me" &&
+          m.dependencies.size() == 1 && m.dependencies[0].min_version == "1");
+    CHECK(read_plugin_info(nullptr, "plain", m, error) && !m.declared && m.name == "plain" && m.version.empty());
+    BLSE_PluginInfo unnamed = {sizeof(BLSE_PluginInfo), nullptr, "2", nullptr, nullptr, nullptr, nullptr};
+    CHECK(read_plugin_info(&unnamed, "stem", m, error) && m.name == "stem" && m.version == "2");
+    BLSE_PluginInfo bad = info; bad.name = "no spaces";
+    CHECK(!read_plugin_info(&bad, "x", m, error) && error.find("invalid plugin name") != std::string::npos);
+    bad = info; bad.version = "one";
+    CHECK(!read_plugin_info(&bad, "x", m, error));
+    bad = info; bad.struct_size = 2;
+    CHECK(!read_plugin_info(&bad, "x", m, error));
+    bad = info; bad.description = reinterpret_cast<const char*>(16); // unreadable
+    CHECK(!read_plugin_info(&bad, "x", m, error));
+    // plan_load_order
+    std::vector<PluginMeta> ps = {meta("zz_base", "base", "1.5", ""), meta("aa_user", "user", "1", "base>=1.0"),
+                                  meta("mid", "mid", "", "user"), meta("old", "old", "1", "base>=2"), meta("ghost", "ghost", "1", "nothere"),
+                                  meta("chain", "chain", "1", "ghost"), meta("new", "new", "1", "", "b99"), meta("zzz_dup", "base", "9", ""),
+                                  meta("c1", "c1", "1", "c2"), meta("c2", "c2", "1", "c1"), meta("c3", "c3", "1", "c1"), meta("byfile", "byfile", "1", "zz_base")};
+    std::vector<std::size_t> order;
+    std::vector<std::string> refused;
+    plan_load_order(ps, "b0.5.26", order, refused);
+    auto position = [&](std::size_t i) { for (std::size_t k = 0; k < order.size(); ++k) if (order[k] == i) return static_cast<int>(k); return -1; };
+    CHECK(position(0) >= 0 && position(1) > position(0) && position(2) > position(1)); // dependencies first, then the file order
+    CHECK(refused[3].find("needs 'base' 2 or newer (installed: 1.5)") != std::string::npos);
+    CHECK(refused[4].find("'nothere', which is not installed") != std::string::npos && refused[5].find("'ghost', which is not loaded") != std::string::npos);
+    CHECK(refused[6].find("needs BLSE b99 or newer") != std::string::npos && refused[7].find("same name 'base'") != std::string::npos);
+    CHECK(refused[8].find("cycle") != std::string::npos && refused[9].find("cycle") != std::string::npos && refused[10].find("cycle") != std::string::npos);
+    CHECK(position(11) > position(0) && refused[11].empty()); // a dependency by file name
+    CHECK(order.size() == 4);
+    // A directory of real plugins.
+    MessageBus bus;
+    meta_events.clear();
+    meta_log.clear();
+    bus.subscribe(internal_owner, "meta.loaded", meta_listener, nullptr);
+    bus.subscribe(internal_owner, "meta.sees", meta_listener, nullptr);
+    {
+        PluginManager pm(bus, meta_log_sink, {"b0.5.26", nullptr});
+        pm.load_directory(dir_of_exe() + L"meta");
+        CHECK(meta_events.size() == 3 && meta_events[0] == "meta.loaded=metabase" && meta_events[1] == "meta.loaded=dependent" && meta_events[2] == "meta.sees=1.2.0");
+        CHECK(meta_logged("meta_base.dll: loaded (metabase 1.2.0 by BLSE tests)") && meta_logged("aaa_dependent.dll: loaded (dependent 0.1 by BLSE tests)"));
+        CHECK(meta_logged("meta_newer.dll: not loaded: needs BLSE b99.0 or newer (this is b0.5.26)"));
+        CHECK(meta_logged("meta_missing.dll: not loaded: needs the plugin 'nothere', which is not installed"));
+        CHECK(meta_logged("meta_tooold.dll: not loaded: needs 'metabase' 2.0 or newer (installed: 1.2.0)"));
+        CHECK(meta_logged("meta_chain.dll: not loaded: needs the plugin 'meta_missing', which is not loaded"));
+        CHECK(meta_logged("meta_bad.dll: not loaded: its BLSE_Plugin information is invalid"));
+        CHECK(pm.loaded_count() == 2 && pm.own_plugin("METABASE") && pm.own_plugin("aaa_dependent") && !pm.own_plugin("newer"));
+        CHECK(PluginManager::find_plugin("metabase") && PluginManager::find_plugin("metabase")->version == "1.2.0");
+        // A single load checks the same requirements against what is loaded.
+        CHECK(pm.load(dir_of_exe() + L"meta\\meta_tooold.dll") == LoadResult::refused && pm.last_reason().find("2.0 or newer") != std::string::npos);
+    }
+    CHECK(!PluginManager::find_plugin("metabase")); // gone with its manager
+}
+
+// ---------------------------------------------------------------- Cvars, items, input control (b0.5.29)
+// Layout-compatible with the engine's ConVar: vtable slots 1 IsCommand and 6 SetValue(const char*).
+class FakeConVar {
+public:
+    virtual void v0() {}
+    virtual bool is_command() { return command; }
+    virtual void v2() {}
+    virtual void v3() {}
+    virtual void v4(int) {}
+    virtual void v5(float) {}
+    virtual void set_value(const char* v) { stored = v; str = stored.c_str(); fl = static_cast<float>(std::atof(v)); }
+    void* parent = nullptr;        // +4
+    char pad[8] = {};              // +8
+    const char* name = "";         // +0x10
+    const char* help = "help text"; // +0x14
+    int flags = 0x40;              // +0x18
+    const char* def = "1";         // +0x1c
+    const char* str = "1";         // +0x20
+    int len = 2;                   // +0x24
+    float fl = 1.0f;               // +0x28
+    int in = 1;                    // +0x2c
+    bool command = false;
+    std::string stored;
+};
+static FakeConVar fake_cvar, fake_command;
+static void* find_fake_cvar(const char* name) {
+    if (!std::strcmp(name, "sv_test")) return &fake_cvar;
+    if (!std::strcmp(name, "a_command")) return &fake_command;
+    return nullptr;
+}
+static int filter_calls = 0;
+static void BLSE_CALL rename_filter(BLSE_Input* in, void*) {
+    ++filter_calls;
+    if (!std::strcmp(in->input, "AwardExperience")) strcpy_s(in->new_value, "Bonus");
+    if (!std::strcmp(in->input, "Kill")) in->block = 1;
+}
+static void test_cvars_items_inputs() {
+    SECTION("console variables, item information, input rules and filters");
+    // Cvars through a fake finder.
+    fake_cvar.parent = &fake_cvar;
+    fake_command.parent = &fake_command;
+    fake_command.command = true;
+    set_cvar_finder(find_fake_cvar, GetCurrentThreadId());
+    CvarInfo ci;
+    CHECK(cvar_get("sv_test", ci) && ci.value == "1" && ci.default_value == "1" && ci.help == "help text" && ci.flags == 0x40);
+    CHECK(!cvar_get("a_command", ci) && !cvar_get("missing", ci) && !cvar_get("", ci));
+    CHECK(cvar_set("sv_test", "2.5") && cvar_get("sv_test", ci) && ci.value == "2.5" && std::fabs(ci.number - 2.5f) < 1e-6);
+    CHECK(!cvar_set("missing", "1") && !cvar_set("sv_test", nullptr));
+    // Items: a fake tree of two nodes (the second free).
+    std::vector<unsigned char> nodes(item_node_size * 3, 0);
+    unsigned char* r = nodes.data() + item_record;
+    nodes[0] = 1; // left child of node 0 is 1: not free
+    r[0] = 1;
+    strcpy_s(reinterpret_cast<char*>(r + item_classname), 128, "item_w_test");
+    strcpy_s(reinterpret_cast<char*>(r + item_printname), 128, "Test Gun");
+    strcpy_s(reinterpret_cast<char*>(r + item_description), 64, "Shoots things.");
+    strcpy_s(reinterpret_cast<char*>(r + item_type), 64, "ranged");
+    const int worth = 250, sell = 50, weight = 3;
+    std::memcpy(r + item_worth, &worth, 4); std::memcpy(r + item_sell, &sell, 4); std::memcpy(r + item_weight, &weight, 4);
+    unsigned char* free_node = nodes.data() + item_node_size;
+    free_node[0] = 1; free_node[1] = 0; // left child of node 1 is itself: free
+    unsigned char* stale = nodes.data() + item_node_size * 2; // allocated but never handed out
+    stale[item_record] = 1;
+    strcpy_s(reinterpret_cast<char*>(stale + item_record + item_classname), 128, "item_w_stale");
+    struct { void* less; unsigned char* memory; int allocated, grow; unsigned short root, count, first_free, total; } tree =
+        {nullptr, nodes.data(), 3, 0, 0, 1, 1, 2};
+    set_item_tree(&tree);
+    ItemInfo ii;
+    CHECK(item_info("ITEM_W_TEST", ii) && ii.name == "Test Gun" && ii.description == "Shoots things." && ii.type == "ranged" &&
+          ii.price == 250 && ii.sell_price == 50 && ii.weight == 3);
+    CHECK(!item_info("item_w_none", ii) && !item_info("item_w_stale", ii) && item_classes().size() == 1);
+    // Variant replacement.
+    GameVariant v = {};
+    int type = 4, i = 7;
+    std::memcpy(v.bytes, &i, 4); std::memcpy(v.bytes + 16, &type, 4);
+    CHECK(replace_variant(v, "42") && variant_text(v) == "42");
+    type = 2; const char* s0 = "a"; std::memcpy(v.bytes, &s0, 4); std::memcpy(v.bytes + 16, &type, 4);
+    CHECK(replace_variant(v, "Bonus") && variant_text(v) == "Bonus");
+    type = 3; std::memcpy(v.bytes + 16, &type, 4);
+    CHECK(replace_variant(v, "1 2 3") && variant_text(v) == "1 2 3" && !replace_variant(v, "1 2"));
+    type = 12; std::memcpy(v.bytes + 16, &type, 4);
+    CHECK(!replace_variant(v, "x"));
+    // Rules and filters.
+    InputControl& ic = input_control();
+    BLSE_Input in = {};
+    in.input = "Use"; in.target_class = "func_door"; in.target_name = "front_door"; in.value = "";
+    CHECK(ic.block(77, "use", "FRONT_DOOR", true) && ic.active());
+    ic.apply(in);
+    CHECK(in.block == 1);
+    in.block = 0; in.target_name = "back_door";
+    ic.apply(in);
+    CHECK(in.block == 0);
+    CHECK(ic.block(77, "use", "front_door", false) && ic.rule_count() == 0 && !ic.block(77, "", "", true));
+    CHECK(ic.add_filter(78, rename_filter, nullptr));
+    in.input = "AwardExperience";
+    ic.apply(in);
+    CHECK(!in.block && std::string(in.new_value) == "Bonus" && filter_calls == 1);
+    BLSE_Input kill = {}; kill.input = "Kill"; kill.target_class = "npc"; kill.target_name = "x";
+    ic.apply(kill);
+    CHECK(kill.block == 1);
+    ic.remove_owner(78);
+    CHECK(!ic.active());
+    // Python.
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"b0.5.30", nullptr}, capture);
+        CHECK(mod.install());
+        Object* x = fake::call("get_cvar", {fake::str("sv_test")}); CHECK(x && fake::as(x)->s == "2.5"); py::decref(x);
+        x = fake::call("get_cvar", {fake::str("missing")}); CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("set_cvar", {fake::str("sv_test"), fake::str("3")}); CHECK(as_int(x) == 1 && fake_cvar.stored == "3"); py::decref(x);
+        x = fake::call("item_info", {fake::str("item_w_test")});
+        CHECK(x && fake::as(x)->items.size() == 8 && fake::as(fake::as(x)->items[0])->s == "Test Gun" && fake::as(fake::as(x)->items[3])->i == 250);
+        py::decref(x);
+        x = fake::call("item_classes", {}); CHECK(x && fake::as(x)->items.size() == 1); py::decref(x);
+        x = fake::call("block_input", {fake::str("Kill")}); CHECK(as_int(x) == 1 && ic.rule_count() == 1); py::decref(x);
+        CHECK(!fake::call("block_input", {fake::str("")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("clear_input_blocks", {}); CHECK(ic.rule_count() == 0); py::decref(x);
+        x = fake::call("combat_state", {}); CHECK(x && fake::as(x)->s.empty()); py::decref(x);
+        x = fake::call("stealth_state", {}); CHECK(x == &fake::none_obj); py::decref(x);
+        // Python's input blocks go with a Python restart; a plugin's stay.
+        x = fake::call("block_input", {fake::str("Use")}); py::decref(x);
+        CHECK(ic.block(79, "Kill", "", true) && ic.rule_count() == 2);
+        fake::modules.erase("blse");
+        CHECK(mod.reinstall_after_restart() && ic.rule_count() == 1);
+        ic.remove_owner(79);
+    }
+    set_cvar_finder(nullptr, 0);
+    set_item_tree(nullptr);
+}
+// ---------------------------------------------------------------- Input changes, NPC fights, item changes (b0.5.33)
+static void test_changes_b0533() {
+    SECTION("input changes, NPC fights, item changes");
+    // Input change rules: after blocks, before filters; `when` limits them to one value.
+    InputControl& ic = input_control();
+    BLSE_Input in = {};
+    in.input = "AwardExperience"; in.target_class = "player"; in.target_name = "!player"; in.value = "Tutor01";
+    CHECK(ic.change(80, "awardexperience", "", "Bonus", "") && ic.active());
+    ic.apply(in);
+    CHECK(!in.block && std::string(in.new_value) == "Bonus");
+    CHECK(ic.change(80, "AwardExperience", "", "Other", "")); // the same rule, a new value
+    CHECK(ic.rule_count() == 1);
+    in.new_value[0] = 0; ic.apply(in);
+    CHECK(std::string(in.new_value) == "Other");
+    CHECK(ic.change(80, "AwardExperience", "", nullptr, "") && ic.rule_count() == 0); // removed
+    CHECK(ic.change(80, "SetHealth", "npc_thug", "1", "50"));
+    BLSE_Input hp = {}; hp.input = "SetHealth"; hp.target_class = "npc_thug"; hp.target_name = "t1"; hp.value = "40";
+    ic.apply(hp);
+    CHECK(hp.new_value[0] == 0); // its own value is not 50
+    hp.value = "50"; ic.apply(hp);
+    CHECK(std::string(hp.new_value) == "1");
+    hp.new_value[0] = 0; hp.target_class = "npc_cop"; ic.apply(hp);
+    CHECK(hp.new_value[0] == 0); // another target
+    CHECK(ic.block(80, "SetHealth", "", true));
+    hp.target_class = "npc_thug"; ic.apply(hp);
+    CHECK(hp.block == 1 && hp.new_value[0] == 0); // a block wins
+    CHECK(!ic.change(80, "", "", "x", "") && !ic.change(80, "Use", "", "", "") && !ic.change(80, "Use", "", std::string(256, 'x').c_str(), "") &&
+          ic.change(80, "Use", "", std::string(255, 'x').c_str(), ""));
+    ic.remove_owner(80);
+    CHECK(!ic.active());
+
+    // Item changes in both trees (the client's is the barter screen's).
+    std::vector<unsigned char> server_nodes(item_node_size * 2, 0), client_nodes(item_node_size * 2, 0);
+    auto make = [](unsigned char* node, const char* cls, int worth) {
+        node[0] = 0xff; node[1] = 0xff; // left child: none (not itself, so not free)
+        unsigned char* r = node + item_record;
+        r[0] = 1;
+        strcpy_s(reinterpret_cast<char*>(r + item_classname), 128, cls);
+        strcpy_s(reinterpret_cast<char*>(r + item_printname), 128, "Test Gun");
+        std::memcpy(r + item_worth, &worth, 4);
+    };
+    make(server_nodes.data(), "item_w_test", 250);
+    make(client_nodes.data(), "item_w_test", 250);
+    struct Tree { void* less; unsigned char* memory; int allocated, grow; unsigned short root, count, first_free, total; };
+    Tree server = {nullptr, server_nodes.data(), 2, 0, 0, 1, 0xffff, 1};
+    Tree client = {nullptr, client_nodes.data(), 2, 0, 0, 1, 0xffff, 1};
+    CHECK(set_item(1, "item_w_test", "price", "10") == -1); // no items
+    set_item_tree(&server);
+    set_client_item_tree(&client);
+    auto price_in = [](std::vector<unsigned char>& nodes, std::size_t node) {
+        int v = 0;
+        std::memcpy(&v, nodes.data() + item_node_size * node + item_record + item_worth, 4);
+        return v;
+    };
+    auto name_in = [](std::vector<unsigned char>& nodes, std::size_t node) {
+        return std::string(reinterpret_cast<const char*>(nodes.data() + item_node_size * node + item_record + item_printname));
+    };
+    CHECK(set_item(1, "ITEM_W_TEST", "price", "10") == 1 && price_in(server_nodes, 0) == 10 && price_in(client_nodes, 0) == 10);
+    CHECK(set_item(1, "item_w_test", "name", "Lucky Gun") == 1 && name_in(server_nodes, 0) == "Lucky Gun" && name_in(client_nodes, 0) == "Lucky Gun");
+    CHECK(set_item(1, "item_w_test", "ammo_price", "4") == 1 && set_item(1, "item_w_test", "ammo_name", "Lucky rounds") == 1);
+    {
+        int ammo = 0;
+        std::memcpy(&ammo, client_nodes.data() + item_record + item_ammo_worth, 4);
+        CHECK(ammo == 4 && std::string(reinterpret_cast<const char*>(client_nodes.data() + item_record + item_ammo_name)) == "Lucky rounds");
+    }
+    CHECK(set_item(1, "item_w_test", "price", "-5") == -1 && set_item(1, "item_w_test", "price", "5x") == -1 &&
+          set_item(1, "item_w_test", "colour", "red") == -1 && set_item(1, "item_w_test", "name", std::string(128, 'a').c_str()) == -1);
+    ItemInfo ii;
+    CHECK(item_info("item_w_test", ii) && ii.price == 10 && ii.name == "Lucky Gun");
+    item_tick(nullptr); // the first look learns what is loaded (no events)
+    // Not loaded yet: remembered, applied when the game parses it.
+    CHECK(set_item(2, "item_w_later", "price", "77") == 0 && item_change_count() == 5);
+    make(server_nodes.data() + item_node_size, "item_w_later", 5);
+    make(client_nodes.data() + item_node_size, "item_w_later", 5);
+    server.count = 2; server.total = 2; client.count = 2; client.total = 2;
+    MessageBus item_bus;
+    std::string loaded_item;
+    item_bus.subscribe(5, BLSE_MSG_ITEM_LOADED, [](const char*, const void* p, std::size_t n, void* u) {
+        static_cast<std::string*>(u)->assign(static_cast<const char*>(p), n);
+    }, &loaded_item);
+    item_tick(&item_bus);
+    CHECK(price_in(server_nodes, 1) == 77 && price_in(client_nodes, 1) == 77);
+    CHECK(loaded_item == "item_w_later"); // item_w_test was known from the first look
+    // Resetting gives the game's own values back; only the owner's changes.
+    CHECK(!reset_item(2, "item_w_test") && reset_item(1, "item_w_test"));
+    CHECK(price_in(server_nodes, 0) == 250 && price_in(client_nodes, 0) == 250 && name_in(client_nodes, 0) == "Test Gun");
+    reset_items_of(2);
+    CHECK(price_in(server_nodes, 1) == 5 && item_change_count() == 0);
+    // Before the items are found (a script's first lines, an engine restart) a change
+    // is remembered, not refused, and nothing is written into the old records.
+    items_engine_restart();
+    CHECK(set_item(3, "item_w_test", "price", "42") == 0 && price_in(server_nodes, 0) == 250 && price_in(client_nodes, 0) == 250);
+    set_item_tree(&server);
+    set_client_item_tree(&client);
+    item_tick(nullptr);
+    CHECK(price_in(server_nodes, 0) == 42 && price_in(client_nodes, 0) == 42);
+    reset_items_of(3);
+    CHECK(price_in(server_nodes, 0) == 250 && item_change_count() == 0);
+
+    // Python.
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"b0.5.33", nullptr}, capture);
+        CHECK(mod.install());
+        Object* x = fake::call("change_input", {fake::str("AwardExperience"), fake::str(""), fake::str("Bonus")});
+        CHECK(as_int(x) == 1 && ic.rule_count() == 1); py::decref(x);
+        CHECK(!fake::call("change_input", {fake::str("Use"), fake::str(""), fake::str("")}) && fake::error == fake::p_value_error);
+        fake::ErrClear();
+        x = fake::call("set_item", {fake::str("item_w_test"), fake::str("price"), fake::integer(99)});
+        CHECK(as_int(x) == 1 && price_in(client_nodes, 0) == 99); py::decref(x);
+        x = fake::call("set_item", {fake::str("item_w_test"), fake::str("name"), fake::str("Py Gun")});
+        CHECK(as_int(x) == 1 && name_in(server_nodes, 0) == "Py Gun"); py::decref(x);
+        CHECK(!fake::call("set_item", {fake::str("item_w_test"), fake::str("price"), fake::real(1.5)}) && fake::error == fake::p_value_error);
+        fake::ErrClear();
+        CHECK(!fake::call("set_item", {fake::str("item_w_test"), fake::str("price"), fake::str("lots")}) && fake::error == fake::p_value_error);
+        fake::ErrClear();
+        x = fake::call("combat_npcs", {}); CHECK(x && fake::as(x)->items.empty()); py::decref(x);
+        // A Python restart drops Python's input changes and item changes.
+        fake::modules.erase("blse");
+        CHECK(mod.reinstall_after_restart() && ic.rule_count() == 0 && price_in(client_nodes, 0) == 250 && name_in(server_nodes, 0) == "Test Gun");
+        x = fake::call("reset_item", {fake::str("item_w_test")}); CHECK(as_int(x) == 0); py::decref(x);
+    }
+    CHECK(combat_npcs().empty());
+    set_item_tree(nullptr);
+    set_client_item_tree(nullptr);
+}
+// ---------------------------------------------------------------- Settings, files, items not loaded yet (b0.5.35)
+namespace fakefs {
+const char* const item_text =
+    "// Big Revolver\n"
+    "WeaponData\n"
+    "{\n"
+    "\t\"printname\"\t\t\"Colt Police Positive Special\"\t// changed by wesp\n"
+    "\t\"description\"\t\"A purse gun.\"\n"
+    "\t\"infomodel\"\t\"models/weapons/ThirtyEight/info/i_ThirtyEight.mdl\"\n"
+    "\tweight 3 [$WIN32]\n"
+    "\t\"item_type\" \"weapon_firearm\"\n"
+    "\t\"item_worth\" \"70\"\n"
+    "\tMagazine { \"ammo_worth\" \"5\" }\n"
+    "\tMagazine { \"ammo_worth\" \"9\" }\n"
+    "}\n";
+struct File { const char* name; const char* text; std::size_t at; };
+File files[] = {{"vdata/items/item_w_thirtyeight.txt", item_text, 0}, {"cfg/config.cfg", "bind \"w\" \"+forward\"\n", 0}};
+const char* names[] = {"item_w_thirtyeight.txt", "ITEM_W_THIRTYEIGHT.TXT", "item_g_ring_gold.txt", "item_g_ring_gold - copy.txt"};
+int found = 0, opened = 0, closed = 0, find_closed = 0;
+void* open(const char* path) {
+    for (auto& f : files) if (!_stricmp(f.name, path)) { f.at = 0; ++opened; return &f; }
+    return nullptr;
+}
+void close(void*) { ++closed; }
+int read(void* buffer, int size, void* h) {
+    auto* f = static_cast<File*>(h);
+    const int n = static_cast<int>(std::strlen(f->text) - f->at) < size ? static_cast<int>(std::strlen(f->text) - f->at) : size;
+    std::memcpy(buffer, f->text + f->at, static_cast<std::size_t>(n));
+    f->at += static_cast<std::size_t>(n);
+    return n;
+}
+unsigned size(void* h) { return static_cast<unsigned>(std::strlen(static_cast<File*>(h)->text)); }
+const char* find_first(const char* wildcard, int* handle) {
+    *handle = 7;
+    found = 0;
+    return std::strstr(wildcard, "vdata/items") ? names[found++] : nullptr;
+}
+const char* find_next(int) { return found < 4 ? names[found++] : nullptr; }
+void find_close(int) { ++find_closed; }
+}
+// ---------------------------------------------------------------- Restyling, settings files, robustness (b0.5.37)
+namespace b0537 {
+std::vector<std::string> order;
+MessageBus* bus = nullptr;
+}
+static void write_test_file(const std::wstring& path, const std::string& bytes) {
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f) return;
+    fwrite(bytes.data(), 1, bytes.size(), f);
+    fclose(f);
+}
+
+static void test_b0538() {
+    SECTION("models, translated strings, frame rate");
+    // Translation files: UTF-8 with a BOM, comments, '$', tabs or '=', escapes; later lines win.
+    std::vector<TranslationEntry> e = parse_translations("\xEF\xBB\xBF; comment\r\n$HELLO\tHallo Welt\r\n# another\r\n// and one\r\n"
+                                                         "bye = Tsch\xC3\xBCss  \r\ntwo\tline\\none\\ttab\\\\x\r\nbad key\tx\r\nnosep\r\n$Hello\tHallo!\r\n");
+    CHECK(e.size() == 4 && e[0].key == "hello" && e[0].text == "Hallo Welt" && e[1].key == "bye" && e[1].text == "Tsch\xC3\xBCss" &&
+          e[2].text == "line\none\ttab\\x" && e[3].key == "hello");
+    const unsigned char utf16[] = {0xFF, 0xFE, '$', 0, 'K', 0, '\t', 0, 0x16, 0x04}; // "$K<tab>Zhe" in UTF-16 LE
+    e = parse_translations(std::string(reinterpret_cast<const char*>(utf16), sizeof(utf16)));
+    CHECK(e.size() == 1 && e[0].key == "k" && e[0].text == "\xD0\x96");
+    CHECK(std::string(language_name(LANG_GERMAN)) == "german" && std::string(language_name(LANG_RUSSIAN)) == "russian" &&
+          std::string(language_name(0x7e)) == "english");
+    // Files: the language's, then English, then the key.
+    wchar_t temp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring folder = std::wstring(temp) + L"blse_tr_test_" + std::to_wstring(GetCurrentProcessId()) + L"\\";
+    CreateDirectoryW(folder.c_str(), nullptr);
+    write_test_file(folder + L"mymod_german.txt", "$HELLO\tHallo\n");
+    write_test_file(folder + L"mymod_english.txt", "$HELLO\tHello\n$BYE\tGoodbye\n");
+    set_translations_folder(folder);
+    set_translation_language_for_tests("german");
+    std::string t;
+    CHECK(translation_language() == "german");
+    CHECK(translate("mymod", "$HELLO", t) && t == "Hallo" && translate("MyMod", "hello", t) && t == "Hallo");
+    CHECK(translate("mymod", "$BYE", t) && t == "Goodbye");              // only in English
+    CHECK(translate("mymod", "$MISSING", t) && t == "MISSING");          // the key without '$'
+    CHECK(translate("other", "$X", t) && t == "X" && !translate("../x", "$X", t) && !translate("mymod", "", t) && !translate("mymod", "a b", t));
+    std::vector<std::string> keys;
+    CHECK(translation_keys("mymod", keys) && keys.size() == 1 && keys[0] == "hello");
+    set_translation_language_for_tests("french"); // no French file: English keys
+    CHECK(translation_keys("mymod", keys) && keys.size() == 2 && translate("mymod", "$HELLO", t) && t == "Hello");
+
+    // Frame rate: 100 frames 10 ms apart, then one of 300 ms.
+    reset_frame_stats();
+    FrameStats fs;
+    CHECK(!frame_stats_at(0, fs));
+    for (int i = 0; i <= 100; ++i) frame_mark(10.0 + i * 0.01);
+    CHECK(frame_stats_at(11.0, fs) && fs.frames == 100 && fs.fps > 99.0 && fs.fps < 101.0 && fs.last_ms > 9.9 && fs.last_ms < 10.1 &&
+          fs.worst_ms < 10.1 && fs.average_ms > 9.9 && fs.average_ms < 10.1);
+    frame_mark(11.3);
+    CHECK(frame_stats_at(11.3, fs) && fs.last_ms > 299.0 && fs.last_ms < 301.0 && fs.worst_ms > 299.0 && fs.frames < 100);
+    CHECK(frame_stats_at(20.0, fs) && fs.frames == 1 && fs.last_ms > 299.0); // after a stall: the last frame still counts
+    reset_frame_stats();
+
+    // Bone names from a studiohdr_t laid out like the game's (+0xf0 count, +0xf4 table, 0xa0 a bone).
+    std::vector<unsigned char> hdr(0x400, 0);
+    auto put = [&](std::size_t at, int v) { std::memcpy(&hdr[at], &v, 4); };
+    put(0xf0, 2);
+    put(0xf4, 0x100);
+    put(0x100, 0x300 - 0x100);
+    put(0x1a0, 0x320 - 0x1a0);
+    std::memcpy(&hdr[0x300], "Bip01 Pelvis", 13);
+    std::memcpy(&hdr[0x320], "Bip01 Head", 11);
+    std::vector<std::string> bones;
+    CHECK(read_bone_names(hdr.data(), bones) && bones.size() == 2 && bones[0] == "Bip01 Pelvis" && bones[1] == "Bip01 Head");
+    put(0xf0, 0);
+    CHECK(!read_bone_names(hdr.data(), bones) && bones.empty() && !read_bone_names(nullptr, bones));
+    // Scale parts.
+    bool parts_ok = false;
+    CHECK(parse_scale_parts("view, Hitboxes collision", parts_ok) == (scale_view | scale_hitboxes | scale_collision) && parts_ok);
+    CHECK(parse_scale_parts("all", parts_ok) == 7u && parse_scale_parts("", parts_ok) == 0u && parts_ok && parse_scale_parts("model", parts_ok) == 0u && parts_ok);
+    CHECK(parse_scale_parts("view legs", parts_ok) == scale_view && !parts_ok);
+    CHECK(scale_parts_text(scale_view | scale_collision) == "view collision" && scale_parts_text(0).empty());
+    // b0.5.39: how long.
+    CHECK(parse_scale_parts("all keep", parts_ok) == (scale_body_parts | scale_keep) && parts_ok && parse_scale_parts("saved", parts_ok) == 0u && !parts_ok);
+    CHECK(scale_parts_text(scale_view | scale_keep) == "view keep" && scale_parts_text(scale_keep) == "keep");
+    std::vector<KeptScale> kept(2);
+    kept[0].map = "*"; kept[0].index = 1; kept[0].classname = "player"; kept[0].scale = 1.5f; kept[0].parts = scale_view | scale_keep;
+    kept[1].map = "sm_pier_1"; kept[1].index = 87; kept[1].classname = "npc_VDialogPedestrian"; kept[1].name = "Knox"; kept[1].scale = 2.0f; kept[1].parts = 15;
+    kept[1].position[0] = 10.5f; kept[1].position[1] = -3; kept[1].position[2] = 64;
+    const std::string kept_text = format_kept(kept);
+    CHECK(kept_text == "*\t1\tplayer\t\t0.00 0.00 0.00\t1.5\t9\t-\t-\nsm_pier_1\t87\tnpc_VDialogPedestrian\tKnox\t10.50 -3.00 64.00\t2\t15\t-\t-\n");
+    kept[1].has_box = true; kept[1].box[0] = -13; kept[1].box[3] = 13; kept[1].box[5] = 72;
+    kept[1].has_view = true; kept[1].view[2] = 64;
+    const std::vector<KeptScale> with_base = parse_kept(format_kept(kept));
+    CHECK(with_base.size() == 2 && !with_base[0].has_box && with_base[1].has_box && with_base[1].box[0] == -13.0f && with_base[1].box[5] == 72.0f &&
+          with_base[1].has_view && with_base[1].view[2] == 64.0f);
+    std::vector<KeptScale> back = parse_kept(kept_text + "bad line\n*\t0\tx\t\t0 0 0\t1\t8\n*\t5\tx\t\t0 0 0\t99\t8\n");
+    CHECK(back.size() == 2 && back[0].map == "*" && back[0].index == 1 && back[0].name.empty() && back[0].scale == 1.5f && back[0].parts == 9u &&
+          back[1].name == "Knox" && back[1].index == 87 && back[1].parts == 15u && back[1].position[0] == 10.5f && back[1].position[2] == 64.0f);
+    // Without the game: nothing (and no crash).
+    float o[3], a[3], scale = 0;
+    CHECK(!models_available() && !bone_names(1, bones) && !bone_position(1, "Bip01 Head", o, a) && !model_scale(1, scale) && !set_model_scale(1, 2.0f));
+
+    // Python.
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus pybus;
+    {
+        PythonModule mod(api, pybus, {"b0.5.38", nullptr}, capture);
+        CHECK(mod.install());
+        set_translation_language_for_tests("german");
+        Object* x = fake::call("translate", {fake::str("mymod"), fake::str("$HELLO")});
+        CHECK(x && fake::as(x)->s == "Hallo"); py::decref(x);
+        x = fake::call("language", {});
+        CHECK(x && fake::as(x)->s == "german"); py::decref(x);
+        x = fake::call("translation_keys", {fake::str("mymod")});
+        CHECK(x && fake::as(x)->items.size() == 1); py::decref(x);
+        CHECK(!fake::call("translate", {fake::str("../x"), fake::str("$A")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("bones", {fake::integer(1)});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("bone_position", {fake::integer(1), fake::str("Bip01 Head")});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("model_scale", {fake::integer(1)});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        CHECK(!fake::call("set_model_scale", {fake::integer(1), fake::real(100)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("set_model_scale", {fake::integer(1), fake::real(2)});
+        CHECK(as_int(x) == 0); py::decref(x);
+        CHECK(!fake::call("set_model_scale", {fake::integer(1), fake::real(2), fake::str("view feet")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("model_scale_parts", {fake::integer(1)});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("frame_stats", {});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        frame_mark(1.0);
+        frame_mark(1.02);
+        x = fake::call("frame_stats", {});
+        CHECK(x && fake::as(x)->items.size() == 5); py::decref(x);
+        reset_frame_stats();
+    }
+    set_translation_language_for_tests("");
+    set_translations_folder(L"");
+    DeleteFileW((folder + L"mymod_german.txt").c_str());
+    DeleteFileW((folder + L"mymod_english.txt").c_str());
+    RemoveDirectoryW(folder.c_str());
+}
+
+static void test_b0540() {
+    SECTION("JSON files, values on entities, finding entities");
+    // Parsing and writing.
+    Json j;
+    std::string err;
+    CHECK(json_parse("\xEF\xBB\xBF{\"a\": 1, \"b\": [true, false, null, -2.5e1, \"x\\u00e9\\n\\ud83d\\ude00\"], \"a\": 7, \"big\": 12345678901234}", j, err));
+    CHECK(j.type == Json::object && j.members.size() == 3 && j.member("a")->i == 7);          // a repeated key: the last counts
+    const Json* b = j.member("b");
+    CHECK(b && b->items.size() == 5 && b->items[0].b && !b->items[1].b && b->items[2].type == Json::null && b->items[3].d == -25.0 &&
+          b->items[4].s == "x\xC3\xA9\n\xF0\x9F\x98\x80" && j.member("big")->i == 12345678901234LL);
+    CHECK(!json_parse("{\"a\": 1,}", j, err) && err.find("line 1") == 0);
+    CHECK(!json_parse("{\n\"a\" 1}", j, err) && err == "line 2: expected ':'");
+    CHECK(!json_parse("[1] 2", j, err) && !json_parse("\"a\nb\"", j, err) && !json_parse("01", j, err));
+    std::string deep(170, '['); // reading allows 160 levels
+    CHECK(!json_parse(deep + std::string(170, ']'), j, err) && err.find("160") != std::string::npos);
+    Json doc;
+    CHECK(json_parse("{\"name\":\"Kindred \\\"X\\\"\",\"n\":[1,2.0,0.1],\"empty\":{},\"none\":[]}", doc, err));
+    CHECK(json_dump(doc, false) == "{\"name\":\"Kindred \\\"X\\\"\",\"n\":[1,2.0,0.1],\"empty\":{},\"none\":[]}");
+    CHECK(json_dump(doc, true) == "{\n  \"name\": \"Kindred \\\"X\\\"\",\n  \"n\": [\n    1,\n    2.0,\n    0.1\n  ],\n  \"empty\": {},\n  \"none\": []\n}\n");
+    // Paths.
+    CHECK(json_path_valid("") && json_path_valid("a.b[2].c") && json_path_valid("[0]") && !json_path_valid("a..b") && !json_path_valid("a[") &&
+          !json_path_valid("a[x]") && !json_path_valid(".a") && !json_path_valid("a."));
+    CHECK(json_path_get(doc, "n[1]") && json_path_get(doc, "n[1]")->d == 2.0 && !json_path_get(doc, "n[3]") && !json_path_get(doc, "name.x"));
+    Json v = Json::make(Json::integer);
+    v.i = 5;
+    CHECK(json_path_set(doc, "stats.kills[0]", v) && json_path_get(doc, "stats.kills[0]")->i == 5);
+    CHECK(json_path_set(doc, "stats.kills[1]", v) && !json_path_set(doc, "stats.kills[5]", v) && !json_path_set(doc, "name.x", v));
+    CHECK(json_path_remove(doc, "stats.kills[0]") && json_path_get(doc, "stats.kills")->items.size() == 1 && !json_path_remove(doc, "nothing"));
+    // Files.
+    wchar_t temp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring folder = std::wstring(temp) + L"blse_json_test_" + std::to_wstring(GetCurrentProcessId()) + L"\\";
+    set_json_folder(folder);
+    CHECK(valid_json_name("mymod") && valid_json_name("mymod/stats") && !valid_json_name("../x") && !valid_json_name("a/.b") &&
+          !valid_json_name("a\\b") && !valid_json_name("") && !valid_json_name("a//b"));
+    Json back;
+    CHECK(json_read_file("mymod/stats", back, err) == JsonRead::missing && json_write_file("mymod/stats", doc, true));
+    CHECK(json_read_file("mymod/stats", back, err) == JsonRead::ok && json_dump(back, false) == json_dump(doc, false));
+    std::vector<std::string> names;
+    CHECK(json_write_file("top", doc, false) && json_list_files("", names) && names.size() == 1 && names[0] == "top" &&
+          json_list_files("mymod", names) && names.size() == 1 && names[0] == "stats");
+
+    // Entity records and helpers.
+    std::vector<EntityRecord> recs(1);
+    recs[0].index = 87;
+    recs[0].classname = "npc_VDialogPedestrian";
+    recs[0].name = "Knox";
+    recs[0].position[0] = -1201.13f; recs[0].position[1] = -2366.66f; recs[0].position[2] = -111.8f;
+    recs[0].values = {{"mymod.fed", "i:1"}, {"mymod.note", "s:tab\there\\x\nline"}};
+    const std::string rtext = format_entity_records(recs);
+    CHECK(rtext == "87\tnpc_VDialogPedestrian\tKnox\t-1201.13 -2366.66 -111.80\tmymod.fed\ti:1\tmymod.note\ts:tab\\there\\\\x\\nline\n");
+    const std::vector<EntityRecord> rback = parse_entity_records(rtext + "bad\n0\tx\t\t0 0 0\tk\ti:1\n5\tx\t\t0 0 0\tk\tq:1\n5\tx\t\tnowhere\tk\ti:1\n");
+    CHECK(rback.size() == 1 && rback[0].values.size() == 2 && rback[0].values[1].second == "s:tab\there\\x\nline" &&
+          std::fabs(rback[0].position[0] - -1201.13f) < 0.01f && std::fabs(rback[0].position[2] - -111.8f) < 0.01f);
+    CHECK(valid_entity_data_key("mymod.fed") && !valid_entity_data_key("a b") && !valid_entity_data_key(""));
+    CHECK(classname_matches("npc_VPedestrian", "npc_*") && classname_matches("npc_VPedestrian", "NPC_VPEDESTRIAN") &&
+          !classname_matches("prop_physics", "npc_*") && classname_matches("x", ""));
+    bool flags_ok = false;
+    CHECK(parse_find_flags("alive, noplayer", flags_ok) == (find_alive | find_characters | find_no_player) && flags_ok &&
+          parse_find_flags("monsters", flags_ok) == 0u && !flags_ok);
+    float c[3] = {0, 0, 0};
+    std::vector<FoundEntity> found;
+    CHECK(!find_entities(c, 100, "", 0, 10, found)); // no game
+
+    // Python.
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus pybus;
+    {
+        PythonModule mod(api, pybus, {"b0.5.40", nullptr}, capture);
+        CHECK(mod.install());
+        Object* d = fake::new_dict();
+        fake::DictSetItemString(d, "name", fake::str("Knox"));
+        py::decref(fake::as(d)->dict["name"]);
+        Object* l = fake::list({fake::integer(1), fake::real(2.5), &fake::none_obj, fake::tuple({fake::str("a")})});
+        py::incref(&fake::none_obj);
+        fake::DictSetItemString(d, "list", l);
+        py::decref(l);
+        Object* x = fake::call("json_write", {fake::str("py/test"), d, fake::integer(0)});
+        CHECK(as_int(x) == 1); py::decref(x);
+        Json written;
+        CHECK(json_read_file("py/test", written, err) == JsonRead::ok && json_dump(written, false) == "{\"list\":[1,2.5,null,[\"a\"]],\"name\":\"Knox\"}");
+        x = fake::call("json_read", {fake::str("py/test"), fake::str("list[1]")});
+        CHECK(x && fake::as(x)->kind == fake::k_float && fake::as(x)->f == 2.5); py::decref(x);
+        x = fake::call("json_read", {fake::str("py/test")});
+        CHECK(x && fake::as(x)->kind == fake::k_dict && fake::as(x)->dict.size() == 2); py::decref(x);
+        x = fake::call("json_set", {fake::str("py/test"), fake::str("stats.kills"), fake::integer(3)});
+        CHECK(as_int(x) == 1); py::decref(x);
+        x = fake::call("json_read", {fake::str("py/test"), fake::str("stats.kills")});
+        CHECK(as_int(x) == 3); py::decref(x);
+        x = fake::call("json_set", {fake::str("py/test"), fake::str("name"), (py::incref(&fake::none_obj), &fake::none_obj)});
+        CHECK(as_int(x) == 1); py::decref(x);
+        x = fake::call("json_read", {fake::str("py/test"), fake::str("name")});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("json_read", {fake::str("missing")});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        write_test_file(folder + L"broken.json", "{\"a\": }");
+        CHECK(!fake::call("json_read", {fake::str("broken")}) && fake::error == fake::p_value_error && fake::error_message.find("broken.json: line 1") == 0); fake::ErrClear();
+        CHECK(!fake::call("json_read", {fake::str("../x")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("json_write", {fake::str("x"), fake::func([](Object*) -> Object* { return nullptr; })}) && fake::error == fake::p_type_error); fake::ErrClear();
+        x = fake::call("json_files", {fake::str("py")});
+        CHECK(x && fake::as(x)->items.size() == 1); py::decref(x);
+        // Entities, without the game: nothing found, nothing stored, bad keys refused.
+        x = fake::call("entity_get", {fake::integer(1), fake::str("mymod.fed"), fake::integer(0)});
+        CHECK(as_int(x) == 0); py::decref(x);
+        x = fake::call("entity_set", {fake::integer(1), fake::str("mymod.fed"), fake::integer(1)});
+        CHECK(as_int(x) == 0); py::decref(x);
+        CHECK(!fake::call("entity_set", {fake::integer(1), fake::str("bad key"), fake::integer(1)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("entity_set", {fake::integer(1), fake::str("k"), fake::func([](Object*) -> Object* { return nullptr; })}) && fake::error == fake::p_type_error); fake::ErrClear();
+        x = fake::call("entity_set", {fake::integer(1), fake::str("k"), fake::new_dict()}); // dicts are values since b0.5.42 (no game here: 0)
+        CHECK(as_int(x) == 0 && !fake::error); py::decref(x);
+        x = fake::call("entity_find", {fake::str("mymod.fed")});
+        CHECK(x && fake::as(x)->items.empty()); py::decref(x);
+        x = fake::call("find_entities", {fake::real(0), fake::real(0), fake::real(0), fake::real(100)});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        CHECK(!fake::call("find_entities", {fake::real(0), fake::real(0), fake::real(0), fake::real(100), fake::str(""), fake::str("ghosts")}) && fake::error == fake::p_value_error); fake::ErrClear();
+    }
+    for (const wchar_t* f : {L"mymod\\stats.json", L"top.json", L"py\\test.json", L"broken.json"}) DeleteFileW((folder + f).c_str());
+    RemoveDirectoryW((folder + L"mymod").c_str());
+    RemoveDirectoryW((folder + L"py").c_str());
+    RemoveDirectoryW(folder.c_str());
+    set_json_folder(L"");
+}
+
+static void test_b0541() {
+    SECTION("damage, velocity");
+    // Without the game: nothing happens, nothing crashes.
+    float vel[3] = {0, 0, 300};
+    CHECK(!deal_damage(nullptr, nullptr, 10, 0) && !push_entity(1, vel, true) && !entity_velocity(1, vel));
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus pybus;
+    {
+        PythonModule mod(api, pybus, {"b0.5.41", nullptr}, capture);
+        CHECK(mod.install());
+        Object* x = fake::call("damage_entity", {fake::integer(1), fake::real(10)});
+        CHECK(as_int(x) == 0); py::decref(x);
+        CHECK(!fake::call("damage_entity", {fake::integer(1), fake::real(-1)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("push_entity", {fake::integer(1), fake::real(0), fake::real(0), fake::real(300)});
+        CHECK(as_int(x) == 0); py::decref(x);
+        CHECK(!fake::call("push_entity", {fake::integer(1), fake::real(0), fake::real(0), fake::real(99999)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("entity_velocity", {fake::integer(1)});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        CHECK(!fake::call("fixes", {})); // b0.5.49: no game fixes in BLSE (no such function)
+    }
+}
+
+static void test_b0542() {
+    SECTION("shared database, structured entity values, version check");
+    // Entity values may be JSON.
+    const std::vector<EntityRecord> recs = parse_entity_records("5\tnpc_x\t\t0 0 0\tmymod.list\tj:[1,2,{\"a\":\"b\"}]\tmymod.bad\tj:[1,\n");
+    CHECK(recs.size() == 1 && recs[0].values.size() == 1 && recs[0].values[0].second == "j:[1,2,{\"a\":\"b\"}]");
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus pybus;
+    {
+        GameSaveStore store(api);
+        set_shared_db_store(&store, GetCurrentThreadId());
+        Json v = Json::make(Json::integer);
+        v.i = 7;
+        CHECK(db_set("mymod.stats.kills", &v) && db_get("mymod.stats.kills", v) && v.i == 7);
+        std::vector<std::string> keys;
+        CHECK(db_keys("", keys) && keys.size() == 1 && keys[0] == "mymod" && db_keys("mymod.stats", keys) && keys.size() == 1);
+        CHECK(!db_set("", &v) && !db_set("mymod.stats.kills.x", &v)); // the root stays an object; kills is a number
+        CHECK(db_set("mymod.stats", nullptr) && !db_get("mymod.stats", v) && db_set("nothing.here", nullptr));
+        PythonModule mod(api, pybus, {"b0.5.42", nullptr}, capture);
+        CHECK(mod.install());
+        Object* d = fake::new_dict();
+        fake::DictSetItemString(d, "speed", fake::real(1.5));
+        py::decref(fake::as(d)->dict["speed"]);
+        Object* x = fake::call("db_set", {fake::str("othermod.settings"), d});
+        CHECK(as_int(x) == 1); py::decref(x);
+        x = fake::call("db_get", {fake::str("othermod.settings.speed")});
+        CHECK(x && fake::as(x)->kind == fake::k_float && fake::as(x)->f == 1.5); py::decref(x);
+        x = fake::call("db_get", {fake::str("othermod.missing"), fake::integer(3)});
+        CHECK(as_int(x) == 3); py::decref(x);
+        x = fake::call("db_keys", {});
+        CHECK(x && fake::as(x)->items.size() == 2); py::decref(x);
+        CHECK(!fake::call("db_set", {fake::str("a..b"), fake::integer(1)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("version_at_least", {fake::str("b0.5.40")});
+        CHECK(as_int(x) == 1); py::decref(x);
+        x = fake::call("version_at_least", {fake::str("b9.0")});
+        CHECK(as_int(x) == 0); py::decref(x);
+        set_shared_db_store(nullptr, 0);
+    }
+}
+
+static void test_json_limits() {
+    SECTION("JSON names and depth");
+    CHECK(!valid_json_name("con") && !valid_json_name("NUL") && !valid_json_name("mymod/aux.data") && !valid_json_name("com1") && !valid_json_name("lpt9.x"));
+    CHECK(valid_json_name("console") && valid_json_name("com10") && valid_json_name("mymod/conf") && !valid_json_name("trailing.") && !valid_json_name("a/b."));
+    std::string deep, error;
+    for (int k = 0; k < 129; ++k) deep += '[';
+    for (int k = 0; k < 129; ++k) deep += ']';
+    Json j;
+    CHECK(json_parse(deep, j, error)); // a value 64 deep at a path 64 deep is read back
+    std::string deeper;
+    for (int k = 0; k < 200; ++k) deeper += '[';
+    for (int k = 0; k < 200; ++k) deeper += ']';
+    CHECK(!json_parse(deeper, j, error));
+}
+
+// Three bones in a row along x: 0 at the origin, 1 at x 10, 2 at x 20 (each 10 from its parent).
+static void chain(float (&bones)[3][12]) {
+    for (int b = 0; b < 3; ++b) {
+        float m[12] = {1, 0, 0, 10.0f * b, 0, 1, 0, 0, 0, 0, 1, 0};
+        std::memcpy(bones[b], m, sizeof(m));
+    }
+}
+static bool close_to(float a, float b) { return std::fabs(a - b) < 0.001f; }
+static bool placed(const float* m, float x, float y, float z) { return close_to(m[3], x) && close_to(m[7], y) && close_to(m[11], z); }
+
+static void test_companions() {
+    SECTION("companions: stored entries, options, re-keyed kept entries, blocked maps");
+    std::vector<CompanionEntry> entries(2);
+    entries[0].map = "sm_hub_1"; entries[0].index = 345; entries[0].classname = "npc_VHuman"; entries[0].name = "bodyguard";
+    entries[0].position[0] = 1.5f; entries[0].position[1] = -2; entries[0].position[2] = 64; entries[0].options = "follow range=900";
+    entries[1].map = "la_hub_1"; entries[1].index = 99; entries[1].classname = "npc_VCop"; entries[1].name = "";
+    const std::string text = format_companions(entries);
+    CHECK(text == "sm_hub_1\t345\tnpc_VHuman\tbodyguard\t1.50 -2.00 64.00\tfollow range=900\nla_hub_1\t99\tnpc_VCop\t\t0.00 0.00 0.00\t\n");
+    const std::vector<CompanionEntry> back = parse_companions(text);
+    CHECK(back.size() == 2 && back[0].map == "sm_hub_1" && back[0].index == 345 && back[0].name == "bodyguard" && back[0].position[2] == 64 &&
+          back[0].options == "follow range=900" && back[1].name.empty() && back[1].options.empty());
+    CHECK(parse_companions("x\t1\tc\tn\t0 0 0\t\n").empty());              // index 1 is the player
+    CHECK(parse_companions("x\t5\tc\tn\tnot a place\t\n").empty());
+    CHECK(parse_companions("x\t5\tc\tn\t0 0 0\n").empty());                 // a field missing
+    CHECK(parse_companions("x\t5\tc\tn\t0 0 0\t\r\n").size() == 1);
+    entries[0].name = "bad\tname";
+    CHECK(format_companions(entries).find("bad") == std::string::npos);    // never written broken
+
+    std::string normalized;
+    bool follow = false, stay = false;
+    float range = 0;
+    CHECK(parse_companion_options("Stay  follow", normalized, follow, stay, range) && follow && stay && range == 0 && normalized == "follow stay");
+    CHECK(parse_companion_options("range=512,follow", normalized, follow, stay, range) && follow && !stay && range == 512 && normalized == "follow range=512");
+    CHECK(parse_companion_options("", normalized, follow, stay, range) && normalized.empty() && !follow);
+    CHECK(parse_companion_options(nullptr, normalized, follow, stay, range) && normalized.empty());
+    CHECK(!parse_companion_options("fly", normalized, follow, stay, range));
+    CHECK(!parse_companion_options("range=-1", normalized, follow, stay, range) && !parse_companion_options("range=abc", normalized, follow, stay, range));
+
+    const float where[3] = {10, 20, 30};
+    int changed = 0;
+    const std::string kept = "sm_hub_1\t345\tnpc_VHuman\tbodyguard\t1.00 2.00 3.00\tskin\tskin\t2\n"
+                             "sm_hub_1\t346\tnpc_VHuman\tbodyguard\t1.00 2.00 3.00\tskin\tskin\t1\n"
+                             "*\t1\tplayer\t\t0.00 0.00 0.00\tcolor\tcolor\t255 0 0 255";
+    const std::string moved = rekey_entity_lines(kept, "sm_hub_1", 345, "npc_VHuman", "bodyguard", "la_hub_1", 77, where, changed);
+    CHECK(changed == 1);
+    CHECK(moved == "la_hub_1\t77\tnpc_VHuman\tbodyguard\t10.00 20.00 30.00\tskin\tskin\t2\n"
+                   "sm_hub_1\t346\tnpc_VHuman\tbodyguard\t1.00 2.00 3.00\tskin\tskin\t1\n"
+                   "*\t1\tplayer\t\t0.00 0.00 0.00\tcolor\tcolor\t255 0 0 255");
+    CHECK(rekey_entity_lines(kept, "sm_hub_1", 345, "npc_VHuman", "other", "x", 1, where, changed) == kept && changed == 0);
+
+    CHECK(!companion_map_blocked("sm_pawnshop_1"));
+    CHECK(block_companion_map("SM_Pawnshop_1.bsp", true) && companion_map_blocked("sm_pawnshop_1") && companion_map_blocked("SM_PAWNSHOP_1"));
+    CHECK(block_companion_map("sm_pawnshop_1", false) && !companion_map_blocked("sm_pawnshop_1"));
+    CHECK(!block_companion_map("", true) && !block_companion_map(nullptr, true));
+    CHECK(offsetof(BLSE_HostAPI, set_companion) == offsetof(BLSE_HostAPI, set_keyvalue) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, block_companion_map) == offsetof(BLSE_HostAPI, set_companion) + 2 * sizeof(void*) &&
+          offsetof(BLSE_HostAPI, npc_conditions) == offsetof(BLSE_HostAPI, block_companion_map) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, npc_weapon) == offsetof(BLSE_HostAPI, npc_conditions) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, mod_info) == offsetof(BLSE_HostAPI, npc_weapon) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_line) == offsetof(BLSE_HostAPI, mod_info) + sizeof(void*));
+    { // b0.5.48: no level in tests
+        std::vector<int> ids;
+        std::string cls;
+        int clip = 1;
+        CHECK(!npc_conditions(5, ids) && ids.empty() && !npc_weapon(5, cls, clip) && clip == 0);
+    }
+    // Without a running level (as in these tests) nothing can be made a companion.
+    std::vector<CompanionInfo> list;
+    CHECK(!set_companion(5, true, "follow") && !list_companions(false, list));
+}
+
+static void test_b0547() {
+    SECTION("appearance: bone math, kept entries, options, refusals without the game");
+    // Matrices.
+    BoneMod none;
+    CHECK(none.identity() && none.valid());
+    float m[12];
+    bone_mod_matrix(none, m);
+    CHECK(close_to(m[0], 1) && close_to(m[5], 1) && close_to(m[10], 1) && close_to(m[1], 0) && placed(m, 0, 0, 0));
+    BoneMod turn;
+    turn.angles[1] = 90; // yaw: x turns to y
+    bone_mod_matrix(turn, m);
+    CHECK(close_to(m[4], 1) && close_to(m[0], 0));
+    BoneMod mixed;
+    mixed.scale[0] = 2; mixed.scale[1] = 0.5f; mixed.offset[2] = 3; mixed.angles[0] = 30; mixed.angles[2] = -45;
+    float inv[12], id[12];
+    bone_mod_matrix(mixed, m);
+    CHECK(invert_matrix(m, inv));
+    concat_matrix(m, inv, id);
+    CHECK(close_to(id[0], 1) && close_to(id[5], 1) && close_to(id[10], 1) && close_to(id[1], 0) && close_to(id[6], 0) && placed(id, 0, 0, 0));
+    const float flat[12] = {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(!invert_matrix(flat, inv));
+    BoneMod bad;
+    bad.scale[1] = 0;
+    CHECK(!bad.valid());
+    bad = BoneMod(); bad.offset[0] = 300;
+    CHECK(!bad.valid());
+    bad = BoneMod(); bad.angles[2] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!bad.valid());
+
+    // The post-pass on a skeleton.
+    const int parent[3] = {-1, 0, 1};
+    const bool all[3] = {true, true, true};
+    float bones[3][12];
+    BoneMod twice;
+    for (float& s : twice.scale) s = 2;
+    const BoneMod* mods[3] = {&twice, nullptr, nullptr};
+    chain(bones);
+    apply_bone_mods(3, parent, all, mods, &bones[0][0]);
+    CHECK(placed(bones[0], 0, 0, 0) && close_to(bones[0][0], 2) && placed(bones[1], 20, 0, 0) && close_to(bones[1][0], 2) && placed(bones[2], 40, 0, 0)); // children follow
+    twice.options = bone_alone;
+    chain(bones);
+    apply_bone_mods(3, parent, all, mods, &bones[0][0]);
+    CHECK(close_to(bones[0][0], 2) && placed(bones[1], 10, 0, 0) && close_to(bones[1][0], 1) && placed(bones[2], 20, 0, 0)); // alone: children as they were
+    BoneMod raise;
+    raise.offset[2] = 5;
+    const BoneMod* middle[3] = {nullptr, &raise, nullptr};
+    chain(bones);
+    apply_bone_mods(3, parent, all, middle, &bones[0][0]);
+    CHECK(placed(bones[0], 0, 0, 0) && placed(bones[1], 10, 0, 5) && placed(bones[2], 20, 0, 5));
+    const BoneMod* turned[3] = {&turn, nullptr, nullptr};
+    chain(bones);
+    apply_bone_mods(3, parent, all, turned, &bones[0][0]);
+    CHECK(placed(bones[1], 0, 10, 0) && placed(bones[2], 0, 20, 0));
+    // A later pass of the same frame: bone 0 was built (and changed) before, the game built 1 and 2
+    // on the changed one: nothing more to do.
+    twice.options = 0;
+    const BoneMod* first[3] = {&twice, nullptr, nullptr};
+    chain(bones);
+    apply_bone_mods(3, parent, all, first, &bones[0][0]);
+    float after[3][12];
+    std::memcpy(after, bones, sizeof(after));
+    const bool later[3] = {false, true, true};
+    apply_bone_mods(3, parent, later, first, &bones[0][0]);
+    CHECK(std::memcmp(after, bones, sizeof(after)) == 0 || (placed(bones[1], 20, 0, 0) && placed(bones[2], 40, 0, 0)));
+    const bool none_built[3] = {false, false, false};
+    chain(bones);
+    apply_bone_mods(3, parent, none_built, first, &bones[0][0]);
+    CHECK(placed(bones[0], 0, 0, 0) && close_to(bones[0][0], 1) && placed(bones[2], 20, 0, 0)); // not built now: left alone
+    const int odd[3] = {-1, 2, 0}; // a parent after its child counts as none
+    chain(bones);
+    apply_bone_mods(3, odd, all, mods, &bones[0][0]);
+    CHECK(placed(bones[1], 10, 0, 0));
+
+    // Kept entries and option words.
+    BoneMod kept;
+    kept.scale[0] = 1.5f; kept.offset[1] = -2; kept.angles[2] = 10; kept.options = bone_keep | bone_hitboxes;
+    BoneMod back;
+    CHECK(parse_bone_mod(format_bone_mod(kept), back) && back.scale[0] == 1.5f && back.offset[1] == -2.0f && back.angles[2] == 10.0f &&
+          back.options == (bone_keep | bone_hitboxes));
+    CHECK(!parse_bone_mod("1 1 1", back) && !parse_bone_mod("", back));
+    std::vector<KeptLook> looks(2);
+    looks[0].map = "*"; looks[0].index = 1; looks[0].kind = "bone"; looks[0].key = "Bip01 Head"; looks[0].value = format_bone_mod(kept);
+    looks[1].map = "sm_hub_1"; looks[1].index = 87; looks[1].classname = "npc_VHuman"; looks[1].name = "Knox"; looks[1].position[0] = 10.5f;
+    looks[1].kind = "color"; looks[1].key = "color"; looks[1].value = "255 0 0 128";
+    const std::string text = format_looks(looks);
+    std::vector<KeptLook> read = parse_looks(text + "bad line\n*\t0\tx\t\t0 0 0\tbone\tb\t1\nsm\t5\tx\t\tnope\tbone\tb\t1\n*\t2\tx\t\t0 0 0\t\tb\t1\n");
+    CHECK(read.size() == 2 && read[0].map == "*" && read[0].key == "Bip01 Head" && read[1].name == "Knox" && read[1].index == 87 &&
+          read[1].position[0] == 10.5f && read[1].value == "255 0 0 128" && read[1].kind == "color");
+    bool ok = false;
+    CHECK(parse_bone_options("hitboxes keep", ok) == (bone_hitboxes | bone_keep) && ok);
+    CHECK(parse_bone_options("Alone", ok) == bone_alone && ok && parse_bone_options("", ok) == 0 && ok);
+    parse_bone_options("hitboxes big", ok);
+    CHECK(!ok);
+    CHECK(bone_options_text(bone_hitboxes | bone_alone | bone_keep) == "hitboxes alone keep" && bone_options_text(0).empty());
+    CHECK(parse_flex_options("keep", ok) == flex_keep && ok && parse_look_options("fade, keep", ok) == (look_fade | look_keep) && ok);
+    parse_look_options("hitboxes", ok);
+    CHECK(!ok);
+
+    // Without the game: nothing (and no crash).
+    BoneMod got;
+    std::vector<std::string> names;
+    float v = 0;
+    int skin = 0, rgba[4];
+    std::vector<BodyGroup> groups;
+    CHECK(!bone_transform(1, "Bip01 Head", got) && !set_bone_transform(1, "Bip01 Head", twice) && !reset_bones(1, nullptr) && !modified_bones(1, names));
+    CHECK(!flex_names(1, names) && !flex_value(1, "smile", v) && !set_flex(1, "smile", 1) && !release_flex(1, nullptr));
+    CHECK(!entity_skin(1, skin) && !set_entity_skin(1, 1) && !body_groups(1, groups) && !set_body_group(1, "head", 1) && !render_color(1, rgba) &&
+          !set_render_color(1, 255, 0, 0, -1) && !set_render_mode(1, 2, -1));
+    CHECK(bone_options_available() == 0 && flex_options_available() == 0 && look_options_available() == 0);
+    CHECK(!install_appearance_drawing(nullptr, nullptr));
+    float big[12] = {};
+    appearance_client_bones(nullptr, nullptr);
+    appearance_server_bones(nullptr, big, 0);
+    CHECK(!appearance_has_server_bones());
+
+    // Python.
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus pybus;
+    {
+        PythonModule mod(api, pybus, {"b0.5.49", nullptr}, capture);
+        CHECK(mod.install());
+        Object* x = fake::call("bone_transform", {fake::integer(1), fake::str("Bip01 Head")});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        CHECK(!fake::call("set_bone_scale", {fake::integer(1), fake::str("Bip01 Head"), fake::real(20)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("set_bone_offset", {fake::integer(1), fake::str("b"), fake::real(0), fake::real(300), fake::real(0)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("set_bone_scale", {fake::integer(1), fake::str("b"), fake::real(2), fake::str("huge")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("set_bone_scale", {fake::integer(1), fake::str("Bip01 Head"), fake::real(2), fake::str("keep alone")});
+        CHECK(as_int(x) == 0); py::decref(x);
+        x = fake::call("set_bone_transform", {fake::integer(1), fake::str("b"), fake::real(1), fake::real(1), fake::real(1), fake::real(0), fake::real(0),
+                                              fake::real(0), fake::real(0), fake::real(0), fake::real(0)});
+        CHECK(as_int(x) == 0); py::decref(x);
+        x = fake::call("set_bone_angles", {fake::integer(1), fake::str("b"), fake::real(0), fake::real(90), fake::real(0)});
+        CHECK(as_int(x) == 0); py::decref(x);
+        x = fake::call("reset_bones", {fake::integer(1)});
+        CHECK(as_int(x) == 0); py::decref(x);
+        x = fake::call("modified_bones", {fake::integer(1)});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("flex_names", {fake::integer(1)});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("flex", {fake::integer(1), fake::str("smile")});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("flex_range", {fake::integer(1), fake::str("smile")});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        CHECK(!fake::call("set_flex", {fake::integer(1), fake::str("smile"), fake::real(1), fake::str("forever")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("set_flex", {fake::integer(1), fake::str("smile"), fake::real(1)});
+        CHECK(as_int(x) == 0); py::decref(x);
+        x = fake::call("release_flex", {fake::integer(1), fake::str("smile")});
+        CHECK(as_int(x) == 0); py::decref(x);
+        x = fake::call("entity_skin", {fake::integer(1)});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("skin_count", {fake::integer(1)});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        CHECK(!fake::call("set_entity_skin", {fake::integer(1), fake::integer(-2)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("set_entity_skin", {fake::integer(1), fake::integer(1), fake::str("fade keep")});
+        CHECK(as_int(x) == 0); py::decref(x);
+        x = fake::call("body_groups", {fake::integer(1)});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        CHECK(!fake::call("set_body_group", {fake::integer(1), fake::str("head"), fake::integer(1), fake::str("fade")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("render_color", {fake::integer(1)});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        CHECK(!fake::call("set_render_color", {fake::integer(1), fake::integer(256), fake::integer(0), fake::integer(0)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("set_render_color", {fake::integer(1), fake::integer(255), fake::integer(0), fake::integer(0), fake::integer(-1), fake::str("keep")});
+        CHECK(as_int(x) == 0); py::decref(x);
+        x = fake::call("render_mode", {fake::integer(1)});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        CHECK(!fake::call("set_render_mode", {fake::integer(1), fake::integer(300)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("set_render_mode", {fake::integer(1), fake::integer(2)});
+        CHECK(as_int(x) == 0); py::decref(x);
+    }
+    // Character creation: refused without the game, the finished payload.
+    MessageBus cbus;
+    CHECK(!install_chargen_server(nullptr, "x", cbus, 0).installed && !install_chargen_client(nullptr, nullptr).installed && !chargen_active());
+    chargen_tick();
+    chargen_level_shutdown();
+    ChargenSession cs;
+    cs.clan = 3; cs.clan_name = "Malkavian"; cs.gender = "female"; cs.name = "Lily"; cs.history = "2"; cs.path = "questionnaire"; cs.mode = 1;
+    CHECK(chargen_finished_payload(cs) == std::string("3\0Malkavian\0female\0Lily\0" "2\0questionnaire\0" "1", 41));
+    CHECK(chargen_finished_payload(ChargenSession()) == std::string("-1\0\0\0\0\0manual\0" "0", 15));
+    CHECK(std::string(BLSE_MSG_CHARGEN_FINISHED) == "blse.chargen_finished" && std::string(BLSE_MSG_CHARGEN_STEP) == "blse.chargen_step");
+    // The plugin table: the appearance block follows hud_in_menus.
+    CHECK(offsetof(BLSE_HostAPI, bone_transform) == offsetof(BLSE_HostAPI, hud_in_menus) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, set_render_mode) == offsetof(BLSE_HostAPI, bone_transform) + 14 * sizeof(void*) &&
+          offsetof(BLSE_HostAPI, provide_file) == offsetof(BLSE_HostAPI, entity_materials) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, entity_materials) == offsetof(BLSE_HostAPI, set_render_mode) + 3 * sizeof(void*));
+    // Mod folders (b0.5.48): appended after the appearance functions.
+    CHECK(offsetof(BLSE_HostAPI, mod_file_owner) == offsetof(BLSE_HostAPI, provide_file) + 4 * sizeof(void*) &&
+          offsetof(BLSE_HostAPI, add_dialog) == offsetof(BLSE_HostAPI, mod_file_owner) + sizeof(void*));
+    std::vector<std::pair<std::string, std::string>> swaps;
+    CHECK(!materials_available() && !set_entity_material(1, "body", "x/y") && !remove_entity_material(1, nullptr) && !entity_materials(1, swaps) &&
+          !model_materials(1, names) && !install_material_drawing(nullptr, nullptr, nullptr));
+}
+
+static void test_b0546() {
+    SECTION("spawning, inventories, controls, blocked screens, HUD in menus");
+    CHECK(valid_entity_class("npc_VHuman") && valid_entity_class("item_w_knife") && !valid_entity_class("") && !valid_entity_class("a b") &&
+          !valid_entity_class("../x") && !valid_entity_class(std::string(64, 'a').c_str()));
+    std::string error;
+    const float at[3] = {0, 0, 0};
+    CHECK(spawn_entity("npc_VHuman", at, 0, {}, error) == no_entity && !error.empty());
+    CHECK(!teleport_entity(1, at, nullptr) && !give_item(1, "item_w_knife") && remove_item(1, "item_w_knife", 1) == 0 &&
+          item_count(1, "item_w_knife") == -1 && !equip_item(1, "item_w_knife") && !drop_item(1, "item_w_knife") && !move_item(1, 2, "item_w_knife"));
+    CHECK(blockable_screen("inventory") && blockable_screen("game_menu") && blockable_screen("map") && blockable_screen("journal") &&
+          !blockable_screen("loading") && !blockable_screen("console") && !blockable_screen("options") && !blockable_screen("nonsense") &&
+          !blockable_screen(nullptr));
+    CHECK(!menu_key_blocked("I", "slot6"));
+    CHECK(menu_block(7, "inventory", true) && menu_block(8, "inventory", true) && menu_block(7, "map", true) && !menu_block(7, "loading", true));
+    CHECK(blocked_screens().size() == 2 && menu_key_blocked("I", "slot6") && menu_key_blocked("F4", "slot6") && menu_key_blocked("M", "showmapscreen") &&
+          !menu_key_blocked("C", "+chareditor") && !menu_key_blocked("ESCAPE", "cancelselect") && !menu_key_blocked("W", "+forward"));
+    menu_unblock_owner(7);
+    CHECK(blocked_screens().size() == 1 && blocked_screens()[0] == "inventory");
+    CHECK(menu_block(8, "inventory", false) && blocked_screens().empty());
+    HudOverlay hud;
+    CHECK(hud.set_box(5, "panel", 0.1f, 0.1f, 0.2f, 0.2f, 0x000000FFu, 0) == HudSet::ok && hud.set_clickable(5, "panel", true));
+    std::string id;
+    Owner who = 0;
+    CHECK(hud.hit_test(0.15f, 0.15f, id, who) && id == "panel");
+    hud.set_menus_only(true);
+    CHECK(!hud.hit_test(0.15f, 0.15f, id, who));
+    CHECK(hud.set_in_menus(5, "panel", true) && hud.hit_test(0.15f, 0.15f, id, who) && !hud.set_in_menus(5, "missing", true));
+    hud.set_menus_only(false);
+    std::string value;
+    CHECK(menu_value("inventory", "x", value) != MenuResult::ok && menu_set_value("inventory", "x", "1") != MenuResult::ok);
+    CHECK(menu_add_checkbox(5, "inventory", "", "c", "Check", true, 0, 0, 10, 10) != MenuResult::ok &&
+          menu_add_slider(5, "inventory", "", "s", 0, 10, 5, 0, 0, 10, 10) != MenuResult::ok &&
+          menu_add_dropdown(5, "inventory", "", "d", {"a", "b"}, "a", 0, 0, 10, 10) != MenuResult::ok &&
+          menu_list_add(5, "inventory", "l", "r", "Row", 24) != MenuResult::ok);
+    CHECK(offsetof(BLSE_HostAPI, hud_in_menus) == offsetof(BLSE_HostAPI, spawn_entity) + 19 * sizeof(void*) &&
+          offsetof(BLSE_HostAPI, spawn_entity) == offsetof(BLSE_HostAPI, npc_leader) + sizeof(void*));
+    CHECK(std::string(BLSE_MSG_MENU_CHANGED) == "blse.menu_changed" && std::string(BLSE_MSG_MENU_BLOCKED) == "blse.menu_blocked");
+}
+
+static void test_b0545() {
+    SECTION("NPC AI: names, refusals without a level, plugin API layout");
+    CHECK(parse_disposition("hate") == 1 && parse_disposition("D_FR") == 2 && parse_disposition("Like") == 3 && parse_disposition("d_nu") == 4);
+    CHECK(parse_disposition("love") == 0 && parse_disposition("") == 0 && parse_disposition(nullptr) == 0);
+    CHECK(std::string(disposition_name(1)) == "hate" && std::string(disposition_name(4)) == "neutral" && std::string(disposition_name(9)).empty());
+    CHECK(std::string(npc_state_name(2)) == "combat" && std::string(npc_state_name(3)) == "alert" && std::string(npc_state_name(8)) == "fleeing" &&
+          std::string(npc_state_name(14)) == "criminal_suspicion" && std::string(npc_state_name(15)) == "unknown" && std::string(npc_state_name(-1)) == "unknown");
+    CHECK(!npc_ai_available() && !set_relationship(2, 1, 1, 0) && !set_enemy(2, 1) && npc_enemy(2) == no_entity && npc_state(2) == -1);
+    std::string name;
+    NpcSenses senses;
+    const float point[3] = {0, 0, 0};
+    CHECK(!start_schedule(2, "SCHED_TROIKA_FLEE") && !npc_schedule(2, name) && !move_npc(2, 1, false) && !move_npc_to(2, point, true) &&
+          !follow_npc(2, 1) && !npc_senses(2, senses) && !set_npc_sense(2, "sight", 100));
+    CHECK(!fire_input(2, "Kill", nullptr, no_entity));
+    CHECK(offsetof(BLSE_HostAPI, fire_input) > offsetof(BLSE_HostAPI, translate_text) &&
+          offsetof(BLSE_HostAPI, npc_leader) == offsetof(BLSE_HostAPI, fire_input) + 12 * sizeof(void*));
+    CHECK(npc_leader(2) == no_entity);
+    CHECK(std::string(BLSE_MSG_NPC_SCHEDULE) == "blse.npc_schedule" && std::string(BLSE_MSG_NPC_STATE) == "blse.npc_state");
+}
+
+static void test_b0544() {
+    SECTION("failed game code shown on one log line");
+    CHECK(code_for_log("a = 1\nb = 2\n", 100) == "a = 1 | b = 2");
+    CHECK(code_for_log("x\r\n\ty", 100) == "x |  y");
+    CHECK(code_for_log("abcdef", 3) == "abc..." && code_for_log(nullptr, 10) == "(none)");
+    CHECK(is_ccmd_read("__main__.ccmd.wc_create") && is_ccmd_read("__main__.ccmd.createplayer") && !is_ccmd_read("__main__.ccmd.") &&
+          !is_ccmd_read("__main__.ccmd.x = 1") && !is_ccmd_read("__main__.ccmd.x()") && !is_ccmd_read("__main__.G.x") && !is_ccmd_read(nullptr));
+}
+
+static void test_b0543() {
+    SECTION("placeholders, every mod's translations, interface text");
+    CHECK(fill_placeholders("Found {} {}", {"5", "coins"}) == "Found 5 coins" && fill_placeholders("a {} b", {}) == "a {} b" &&
+          fill_placeholders("{}{}", {"x"}) == "x{}");
+    std::string key;
+    std::vector<std::string> params;
+    CHECK(split_placeholders("$FOUND{5}{$GOLD}", key, params) && key == "$FOUND" && params.size() == 2 && params[1] == "$GOLD");
+    CHECK(split_placeholders("$PLAIN", key, params) && key == "$PLAIN" && params.empty());
+    CHECK(!split_placeholders("$BAD{x", key, params) && !split_placeholders("$BAD{x}y", key, params) && !split_placeholders("$BAD}", key, params));
+    wchar_t temp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring folder = std::wstring(temp) + L"blse_tr43_" + std::to_wstring(GetCurrentProcessId()) + L"\\";
+    CreateDirectoryW(folder.c_str(), nullptr);
+    write_test_file(folder + L"amod_english.txt", "$FOUND\tFound {} {}\n$GOLD\tgold coins\n$HELLO\tHello, {}!\n");
+    write_test_file(folder + L"bmod_english.txt", "$HELLO\tHi from b\n$OTHER\tOther\n");
+    write_test_file(folder + L"amod_german.txt", "$GOLD\tGoldm\xC3\xBCnzen\n");
+    set_translations_folder(folder);
+    set_translation_language_for_tests("german");
+    std::string t;
+    CHECK(translate("amod", "$FOUND{5}{$GOLD}", t) && t == "Found 5 Goldm\xC3\xBCnzen");   // template from English, parameter in German
+    CHECK(translate_text("$HELLO{Knox}", t) && t == "Hello, Knox!");                         // amod's file comes first
+    CHECK(translate_text("$OTHER", t) && t == "Other" && !translate_text("$MISSING", t) && !translate_text("plain", t));
+    CHECK(ui_text("$GOLD") == "Goldm\xC3\xBCnzen" && ui_text("$5 a night") == "$5 a night" && ui_text("Knox") == "Knox");
+    CHECK(translate("amod", "$NOPE{1}", t) && t == "NOPE"); // a missing key: the key without '$'
+    set_translation_language_for_tests("");
+    set_translations_folder(L"");
+    for (const wchar_t* f : {L"amod_english.txt", L"bmod_english.txt", L"amod_german.txt"}) DeleteFileW((folder + f).c_str());
+    RemoveDirectoryW(folder.c_str());
+}
+
+static void test_b0537() {
+    SECTION("settings files, restyling helpers, crash reports, stat order");
+    // INI text.
+    const std::string text = "\xEF\xBB\xBF; Sprint settings\r\ntop = 1\r\n[Sprint]\r\nKey = ALT\r\nfactor= 1.6 \r\nname = \"  spaced  \"\r\n"
+                             "# a comment\r\ncolor = #FF0000\r\nkey = second\r\n\r\n[Other]\r\nkey = other\r\n";
+    std::string v;
+    CHECK(ini_lookup(text, "sprint", "key", v) && v == "ALT"); // case-insensitive; the first one counts
+    CHECK(ini_lookup(text, "Sprint", "factor", v) && v == "1.6");
+    CHECK(ini_lookup(text, "Sprint", "name", v) && v == "  spaced  ");
+    CHECK(ini_lookup(text, "Sprint", "color", v) && v == "#FF0000"); // not a comment
+    CHECK(ini_lookup(text, "", "top", v) && v == "1" && ini_lookup(text, "Other", "key", v) && v == "other");
+    CHECK(!ini_lookup(text, "Sprint", "missing", v) && !ini_lookup(text, "Nope", "key", v) && !ini_lookup(text, "Sprint", "# a comment", v));
+    const std::vector<std::string> sections = ini_section_names(text);
+    CHECK(sections.size() == 2 && sections[0] == "Sprint" && sections[1] == "Other");
+    const std::vector<std::string> keys = ini_key_names(text, "sprint");
+    CHECK(keys.size() == 4 && keys[0] == "Key" && keys[3] == "color");
+    // b0.5.49: an empty section goes (the old [Fixes]), one with keys stays.
+    CHECK(ini_drop_empty_section("[Translations]\nlanguage = auto\n\n[Fixes]\n; old\n", "fixes") == "[Translations]\nlanguage = auto\n" &&
+          ini_drop_empty_section("[X]\nk = 1\n\n[Fixes]\n\n[A]\nk = 1\n", "Fixes") == "[X]\nk = 1\n\n[A]\nk = 1\n" &&
+          ini_drop_empty_section("[Fixes]\nx = 1\n", "Fixes") == "[Fixes]\nx = 1\n" &&
+          ini_drop_empty_section("[A]\nk = 1\n", "Fixes") == "[A]\nk = 1\n");
+    // Updating keeps the rest (comments, line breaks); new keys go after the section's last key.
+    std::string t2 = ini_update(text, "Sprint", "factor", "2");
+    CHECK(ini_lookup(t2, "Sprint", "factor", v) && v == "2" && t2.find("# a comment\r\n") != std::string::npos && t2.find("; Sprint settings") != std::string::npos);
+    t2 = ini_update(t2, "Sprint", "stamina", "6");
+    CHECK(ini_lookup(t2, "Sprint", "stamina", v) && v == "6" && t2.find("stamina = 6\r\n\r\n[Other]") != std::string::npos);
+    t2 = ini_update(t2, "New", "a", " b ");
+    CHECK(ini_lookup(t2, "New", "a", v) && v == " b " && t2.find("[New]\r\na = \" b \"\r\n") != std::string::npos);
+    t2 = ini_update(t2, "Sprint", "Key", nullptr);
+    CHECK(!ini_lookup(t2, "Sprint", "key", v) && ini_lookup(t2, "Other", "key", v) && v == "other"); // every copy in the section went
+    CHECK(t2.compare(0, 3, "\xEF\xBB\xBF") == 0 && ini_update("a = 1\n", "", "a", "2").compare(0, 1, "a") == 0); // BOM kept, none added
+    CHECK(ini_update("", "S", "k", "v") == "[S]\nk = v\n" && ini_update("", "", "k", "v") == "k = v\n");
+    CHECK(valid_ini_name("sprint") && valid_ini_name("my-mod_2.x") && !valid_ini_name("../x") && !valid_ini_name(".hidden") &&
+          !valid_ini_name("a/b") && !valid_ini_name(""));
+    CHECK(!valid_ini_name("con") && !valid_ini_name("NUL") && !valid_ini_name("com1") && !valid_ini_name("lpt9.x") &&
+          valid_ini_name("console") && valid_ini_name("com10") && valid_ini_name("conx"));
+    CHECK(valid_ini_key("k") && !valid_ini_key("") && !valid_ini_key("a=b") && !valid_ini_key("[x") && !valid_ini_key(";c") &&
+          valid_ini_section("") && !valid_ini_section("a]") && !valid_ini_value("a\nb") && valid_ini_value(""));
+    // Files.
+    wchar_t temp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring folder = std::wstring(temp) + L"blse_ini_test_" + std::to_wstring(GetCurrentProcessId()) + L"\\";
+    CHECK(!ini_get("sprint", "Sprint", "key", v)); // no folder yet
+    set_ini_folder(folder);
+    CHECK(!ini_get("sprint", "Sprint", "key", v)); // no file
+    CHECK(ini_set("sprint", "Sprint", "key", "ALT") && ini_set("sprint", "Sprint", "factor", "1.6") && ini_get("sprint", "sprint", "KEY", v) && v == "ALT");
+    std::vector<std::string> names;
+    CHECK(ini_sections("sprint", names) && names.size() == 1 && ini_keys("sprint", "Sprint", names) && names.size() == 2);
+    CHECK(ini_set("sprint", "Sprint", "key", nullptr) && !ini_get("sprint", "Sprint", "key", v) && !ini_set("../evil", "S", "k", "v"));
+    CHECK(GetFileAttributesW((folder + L"sprint.ini.tmp").c_str()) == INVALID_FILE_ATTRIBUTES);
+
+    // Python.
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus pybus;
+    {
+        PythonModule mod(api, pybus, {"b0.5.37", nullptr}, capture);
+        CHECK(mod.install());
+        Object* x = fake::call("ini_set", {fake::str("sprint"), fake::str("Sprint"), fake::str("factor"), fake::real(1.5)});
+        CHECK(as_int(x) == 1); py::decref(x);
+        x = fake::call("ini_set", {fake::str("sprint"), fake::str("Sprint"), fake::str("seconds"), fake::integer(6)}); py::decref(x);
+        x = fake::call("ini_get", {fake::str("sprint"), fake::str("Sprint"), fake::str("factor"), fake::real(1.0)});
+        CHECK(x && fake::as(x)->kind == fake::k_float && fake::as(x)->f == 1.5); py::decref(x);
+        x = fake::call("ini_get", {fake::str("sprint"), fake::str("Sprint"), fake::str("seconds"), fake::integer(1)});
+        CHECK(as_int(x) == 6); py::decref(x);
+        x = fake::call("ini_get", {fake::str("sprint"), fake::str("Sprint"), fake::str("factor")});
+        CHECK(x && fake::as(x)->s == "1.5"); py::decref(x);
+        x = fake::call("ini_get", {fake::str("sprint"), fake::str("Sprint"), fake::str("factor"), fake::integer(3)});
+        CHECK(as_int(x) == 3); py::decref(x); // not a whole number: the default
+        x = fake::call("ini_get", {fake::str("sprint"), fake::str("Sprint"), fake::str("missing")});
+        CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("ini_set", {fake::str("sprint"), fake::str("Sprint"), fake::str("seconds"), &fake::none_obj});
+        CHECK(as_int(x) == 1 && !ini_get("sprint", "Sprint", "seconds", v)); py::decref(x);
+        CHECK(!fake::call("ini_get", {fake::str("a/b"), fake::str("S"), fake::str("k")}) && fake::error == fake::p_value_error);
+        fake::ErrClear();
+        x = fake::call("ini_sections", {fake::str("nofile")}); CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("ini_keys", {fake::str("sprint"), fake::str("Sprint")}); CHECK(x && fake::as(x)->items.size() == 1); py::decref(x);
+        // Restyling needs the game's menus; argument checks work without them.
+        CHECK(!fake::call("menu_set_colors", {fake::str("x"), fake::str(""), fake::str("red")}) && fake::error == fake::p_value_error);
+        fake::ErrClear();
+        CHECK(!fake::call("menu_set_font", {fake::str("x"), fake::str(""), fake::str("Tahoma"), fake::integer(200)}) && fake::error == fake::p_value_error);
+        fake::ErrClear();
+        x = fake::call("menu_set_colors", {fake::str("x"), fake::str(""), fake::str("#FF0000")}); CHECK(as_int(x) == 0); py::decref(x);
+    }
+    DeleteFileW((folder + L"sprint.ini").c_str());
+    RemoveDirectoryW(folder.c_str());
+    set_ini_folder(L"");
+
+    // vgui keeps colors as R, G, B, A bytes.
+    CHECK(rgba_to_panel(0x11223344u) == 0x44332211u && panel_to_rgba(0x44332211u) == 0x11223344u);
+
+    // A crash inside a BLSE function a plugin called names it; the plugin's own code does not.
+    {
+        Fault f;
+        HostCallScope scope("python_exec");
+        auto crash = [] { volatile int* p = nullptr; *p = 1; };
+        CHECK(!guarded_call(crash, f) && f.host_call && std::string(f.host_call) == "python_exec");
+        Fault g;
+        CHECK(!guarded(crash, g) && !g.host_call && current_host_call() && std::string(current_host_call()) == "python_exec");
+    }
+    CHECK(!current_host_call());
+
+    // Stat changes made by a subscriber while another is delivered come after it.
+    MessageBus bus;
+    b0537::bus = &bus;
+    b0537::order.clear();
+    bus.subscribe(5, "t.stat", [](const char*, const void* p, std::size_t n, void*) {
+        const std::string what(static_cast<const char*>(p), n);
+        if (what == "a") deliver_stat_event_for_tests(b0537::bus, "t.stat", "b"); // a nested change
+    }, nullptr);
+    bus.subscribe(6, "t.stat", [](const char*, const void* p, std::size_t n, void*) {
+        b0537::order.push_back(std::string(static_cast<const char*>(p), n));
+    }, nullptr);
+    deliver_stat_event_for_tests(&bus, "t.stat", "a");
+    CHECK(b0537::order.size() == 2 && b0537::order[0] == "a" && b0537::order[1] == "b");
+}
+
+static void test_files_b0535() {
+    SECTION("settings, files, items not loaded yet");
+    // Files through the game's file system (here: fakes).
+    std::string text;
+    std::vector<std::string> names;
+    CHECK(!read_game_file("cfg/config.cfg", text, 100) && !find_game_files("*.txt", names)); // not bound here
+    const GameFileFunctions fns = {fakefs::open, fakefs::close, fakefs::read, fakefs::size, fakefs::find_first, fakefs::find_next, fakefs::find_close};
+    set_game_file_functions(&fns, GetCurrentThreadId());
+    CHECK(read_game_file("cfg/config.cfg", text, 100) && text == "bind \"w\" \"+forward\"\n" && fakefs::closed == fakefs::opened);
+    CHECK(!read_game_file("cfg/config.cfg", text, 5) && !read_game_file("cfg/missing.cfg", text, 100));
+    CHECK(find_game_files("vdata/items/*.txt", names) && names.size() == 3 && fakefs::find_closed == 1); // the same name twice once
+    // Items: from their file when the game has not loaded them.
+    ItemInfo ii;
+    CHECK(item_info_from_text("item_w_thirtyeight", fakefs::item_text, ii) && ii.name == "Colt Police Positive Special" &&
+          ii.description == "A purse gun." && ii.type == "weapon_firearm" && ii.price == 70 && ii.sell_price == 70 && ii.weight == 3 &&
+          ii.model == "models/weapons/ThirtyEight/info/i_ThirtyEight.mdl");
+    CHECK(!item_info_from_text("x", "WeaponData { \"a\" ", ii) && !item_info_from_text("x", "WeaponData { } }", ii));
+    CHECK(item_file_info("item_w_thirtyeight", ii) && ii.price == 70 && !item_file_info("../cfg/config", ii) && !item_file_info("item_none", ii));
+    const std::vector<std::string> files = item_files();
+    CHECK(files.size() == 2 && files[0] == "item_w_thirtyeight" && files[1] == "item_g_ring_gold");
+
+    // Console variables: the engine's list (node +4 the object, +8 the next node) and change events.
+    FakeConVar a, b, c;
+    a.name = "sv_a"; b.name = "a_command"; c.name = "sv_c";
+    b.command = true;
+    const void* next_b = &b; const void* next_c = &c;
+    std::memcpy(a.pad, &next_b, 4); std::memcpy(b.pad, &next_c, 4);
+    a.parent = &a; b.parent = &b; c.parent = &c;
+    const void* head = &a;
+    set_cvar_finder(find_fake_cvar, GetCurrentThreadId());
+    set_cvar_list(&head);
+    std::vector<std::string> cv = cvar_names();
+    CHECK(cv.size() == 2 && cv[0] == "sv_a" && cv[1] == "sv_c" && cvar_names(true).size() == 3);
+    MessageBus bus;
+    std::string changed;
+    bus.subscribe(5, BLSE_MSG_CVAR_CHANGED, [](const char*, const void* p, std::size_t n, void* u) {
+        static_cast<std::string*>(u)->assign(static_cast<const char*>(p), n);
+    }, &changed);
+    cvar_tick(&bus); // the first look learns the values
+    CHECK(changed.empty());
+    c.set_value("5");
+    Sleep(600); // values are compared twice a second
+    cvar_tick(&bus);
+    CHECK(changed == std::string("sv_c\0" "1\0" "5", 8));
+
+    // Python.
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus pybus;
+    {
+        PythonModule mod(api, pybus, {"b0.5.35", nullptr}, capture);
+        CHECK(mod.install());
+        Object* x = fake::call("cvars", {}); CHECK(x && fake::as(x)->items.size() == 2); py::decref(x);
+        x = fake::call("read_file", {fake::str("cfg/config.cfg")}); CHECK(x && fake::as(x)->s == "bind \"w\" \"+forward\"\n"); py::decref(x);
+        x = fake::call("read_file", {fake::str("nope.cfg")}); CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("find_files", {fake::str("vdata/items/*.txt")}); CHECK(x && fake::as(x)->items.size() == 3); py::decref(x);
+        x = fake::call("item_files", {}); CHECK(x && fake::as(x)->items.size() == 2); py::decref(x);
+        x = fake::call("item_info", {fake::str("item_w_thirtyeight")}); // not loaded: from its file
+        CHECK(x && fake::as(x)->items.size() == 8 && fake::as(fake::as(x)->items[3])->i == 70); py::decref(x);
+    }
+    set_cvar_list(nullptr);
+    set_cvar_finder(nullptr, 0);
+    set_game_file_functions(nullptr, 0);
+}
+// ---------------------------------------------------------------- Menus' contents, camera, sounds (b0.5.30)
+// Classes with the game's RTTI names and field offsets: Panel name at +0x2c, Label TextImage at +0x5c.
+namespace vgui2 {
+class Panel {
+public:
+    virtual void v0() {}
+    unsigned char pad[0x28] = {};
+    const char* name = nullptr;  // +0x2c
+    unsigned char pad2[0x2c] = {};
+};
+class Label : public Panel {
+public:
+    void* text_image = nullptr;  // +0x5c
+};
+}
+struct FakeTextImage { unsigned char pad[0x1c] = {}; const wchar_t* text = nullptr; };
+struct FakeVPanel {
+    unsigned char b[0x48] = {};
+    unsigned children[4] = {};
+    void set(void* object, short x, short y, short w, short h, bool visible) {
+        std::memcpy(b + 0x1c, &object, 4);
+        std::memcpy(b + 0x20, &x, 2); std::memcpy(b + 0x22, &y, 2);
+        std::memcpy(b + 0x24, &w, 2); std::memcpy(b + 0x26, &h, 2);
+        b[0x42] = visible ? 1 : 0;
+    }
+    void add(FakeVPanel& child) {
+        int n = 0;
+        std::memcpy(&n, b + 4, 4);
+        children[n++] = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(&child));
+        std::memcpy(b + 4, &n, 4);
+        const unsigned* list = children;
+        std::memcpy(b + 0xc, &list, 4);
+    }
+    unsigned handle() { return static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(this)); }
+};
+static FakeVPanel fake_root, fake_title, fake_box, fake_unnamed;
+static unsigned fake_visible_panel = 0;
+static int fake_visible_state = -1;
+static void __fastcall fake_set_visible(void*, void*, unsigned vpanel, bool state) {
+    fake_visible_panel = vpanel;
+    fake_visible_state = state ? 1 : 0;
+}
+static void* fake_panel_vtable[16] = {};
+static struct { void** vtable; } fake_panels = {fake_panel_vtable};
+static unsigned fake_screen(const char* name) { return !std::strcmp(name, "inventory") ? fake_root.handle() : 0; }
+
+static void test_menus_camera_sound() {
+    SECTION("game menus' contents, camera, sounds");
+    vgui2::Panel root_obj, box_obj, unnamed_obj;
+    vgui2::Label title_obj;
+    root_obj.name = "VBarterUI";
+    box_obj.name = "ItemBox";
+    title_obj.name = "Title";
+    FakeTextImage image;
+    image.text = L"Inventory é";
+    title_obj.text_image = &image;
+    fake_root.set(&root_obj, 0, 0, 800, 600, true);
+    fake_title.set(&title_obj, 10, 20, 200, 30, true);
+    fake_box.set(&box_obj, 10, 60, 300, 400, false);
+    fake_unnamed.set(&unnamed_obj, 1, 2, 3, 4, true);
+    fake_root.add(fake_title);
+    fake_root.add(fake_box);
+    fake_box.add(fake_unnamed);
+    fake_panel_vtable[13] = reinterpret_cast<void*>(&fake_set_visible);
+    CHECK(rtti_derives_from(&title_obj, ".?AVLabel@vgui2@@") && rtti_derives_from(&title_obj, ".?AVPanel@vgui2@@"));
+    CHECK(!rtti_derives_from(&box_obj, ".?AVLabel@vgui2@@") && !rtti_derives_from(nullptr, ".?AVPanel@vgui2@@"));
+
+    std::vector<MenuPanel> panels;
+    CHECK(!menu_panels("inventory", panels)); // menus not installed: nothing
+    set_menu_test_panels(&fake_panels, fake_screen, GetCurrentThreadId());
+    CHECK(!menu_panels("character", panels));
+    CHECK(menu_panels("inventory", panels) && panels.size() == 4);
+    if (panels.size() == 4) {
+        CHECK(panels[0].path.empty() && panels[0].cls == "Panel" && panels[0].w == 800 && !panels[0].label && panels[0].kind == "panel");
+        CHECK(panels[1].kind == "label" && panels[1].image.empty());
+        CHECK(panels[1].path == "Title" && panels[1].cls == "Label" && panels[1].label && panels[1].text == "Inventory \xc3\xa9" &&
+              panels[1].x == 10 && panels[1].y == 20 && panels[1].visible);
+        CHECK(panels[2].path == "ItemBox" && !panels[2].visible && panels[2].h == 400);
+        CHECK(panels[3].path == "ItemBox/#0" && panels[3].w == 3); // unnamed: by index
+    }
+    CHECK(menu_set_visible("inventory", "itembox", true) == MenuResult::ok && fake_visible_panel == fake_box.handle() && fake_visible_state == 1);
+    CHECK(menu_set_visible("inventory", "#1/#0", false) == MenuResult::ok && fake_visible_panel == fake_unnamed.handle() && fake_visible_state == 0);
+    CHECK(menu_set_visible("inventory", "ItemBox/Nope", false) == MenuResult::not_found);
+    // "#" needs a number; a segment only matches a whole name.
+    CHECK(menu_set_visible("inventory", "#", false) == MenuResult::not_found);
+    CHECK(menu_set_visible("inventory", "#1x", false) == MenuResult::not_found);
+    CHECK(menu_set_visible("inventory", "Item", false) == MenuResult::not_found);
+    CHECK(menu_set_visible("inventory", "ItemBoxes", false) == MenuResult::not_found);
+    CHECK(menu_set_visible("inventory", std::string(300, 'a').c_str(), false) == MenuResult::not_found);
+    CHECK(menu_set_visible("inventory", "/ItemBox//#0/", true) == MenuResult::ok && fake_visible_panel == fake_unnamed.handle());
+    CHECK(menu_set_visible("character", "", false) == MenuResult::not_open);
+    CHECK(menu_set_text("inventory", "ItemBox", "x") == MenuResult::not_label);
+    CHECK(menu_set_text("inventory", "Title", "x") == MenuResult::failed); // not the game's Label code
+    CHECK(menu_move("inventory", "Title", 1, 2, -1, -1) == MenuResult::failed); // not the game's VGUI code
+    // b0.5.31: each needs its kind of panel; adding needs client.dll, removing a label the mod added.
+    CHECK(menu_set_image("inventory", "Title", "x") == MenuResult::wrong_kind);
+    CHECK(menu_press("inventory", "Title") == MenuResult::wrong_kind && menu_press("character", "") == MenuResult::not_open);
+    CHECK(menu_command("inventory", "Nope", "Close") == MenuResult::not_found);
+    CHECK(menu_add_label(5, "inventory", "", "Mine", "text", 0, 0, 10, 10) == MenuResult::failed);
+    CHECK(menu_add_label(5, "inventory", "", "a/b", "text", 0, 0, 10, 10) == MenuResult::failed);
+    CHECK(menu_add_button(5, "inventory", "", "Go", "Go", 0, 0, 10, 10) == MenuResult::failed); // no client.dll here
+    CHECK(menu_add_image(5, "inventory", "", "Pic", "", 0, 0, 10, 10) == MenuResult::failed);   // an image is needed
+    CHECK(menu_add_button(5, "inventory", "", "Title", "x", 0, 0, 10, 10) == MenuResult::wrong_kind); // the game's panel has that name
+    CHECK(menu_remove(5, "inventory", "Title") == MenuResult::wrong_kind);
+    remove_menu_labels(5);
+
+    // Python.
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"b0.5.30", nullptr}, capture);
+        CHECK(mod.install());
+        Object* x = fake::call("menu_panels", {fake::str("inventory")});
+        CHECK(x && fake::as(x)->items.size() == 4);
+        if (x && fake::as(x)->items.size() == 4) {
+            auto* title = fake::as(fake::as(x)->items[1]);
+            auto* box = fake::as(fake::as(x)->items[2]);
+            CHECK(title->items.size() == 11 && fake::as(title->items[0])->s == "Title" && fake::as(title->items[7])->s == "Inventory \xc3\xa9" &&
+                  fake::as(title->items[8])->s == "label" && title->items[9] == &fake::none_obj && title->items[10] == &fake::none_obj);
+            CHECK(box->items.size() == 11 && box->items[7] == &fake::none_obj && fake::as(box->items[2])->i == 0 && fake::as(box->items[8])->s == "panel");
+        }
+        py::decref(x);
+        x = fake::call("menu_panels", {fake::str("character")}); CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("menu_set_visible", {fake::str("inventory"), fake::str("ItemBox"), fake::integer(0)});
+        CHECK(as_int(x) == 1 && fake_visible_state == 0); py::decref(x);
+        x = fake::call("menu_set_text", {fake::str("inventory"), fake::str("ItemBox"), fake::str("y")}); CHECK(as_int(x) == 0); py::decref(x);
+        x = fake::call("open_menus", {}); CHECK(x && fake::as(x)->items.empty()); py::decref(x);
+        x = fake::call("camera_mode", {}); CHECK(x == &fake::none_obj); py::decref(x);
+        CHECK(!fake::call("set_camera_mode", {fake::str("sideways")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        x = fake::call("set_camera_mode", {fake::str("third")}); CHECK(as_int(x) == 0); py::decref(x);
+        x = fake::call("get_fov", {}); CHECK(x == &fake::none_obj); py::decref(x);
+        x = fake::call("set_fov", {fake::integer(90)}); CHECK(as_int(x) == 0); py::decref(x);
+        x = fake::call("play_sound", {fake::str("player/pl_wade2.wav"), fake::real(0.5), fake::integer(100)}); CHECK(as_int(x) == 0); py::decref(x);
+        x = fake::call("stop_sound", {fake::str("player/pl_wade2.wav")}); CHECK(as_int(x) == 0); py::decref(x);
+        // Some of the angles but not all: an error, not a silently ignored argument.
+        CHECK(!fake::call("set_camera_view", {fake::real(1), fake::real(2), fake::real(3), fake::real(10)}) &&
+              fake::error == fake::p_value_error);
+        fake::ErrClear();
+        x = fake::call("set_camera_view", {fake::real(1), fake::real(2), fake::real(3)}); CHECK(as_int(x) == 0); py::decref(x); // no client.dll
+    }
+    set_menu_test_panels(nullptr, nullptr, 0);
+    CHECK(!init_sound(nullptr) && !play_sound("a.wav", 1.0f, 100) && camera_third_person() < 0);
+    float view[3], angles[3];
+    const float spot[3] = {1, 2, 3};
+    CHECK(!camera_view(view, angles) && !play_sound_at("a.wav", spot, 1.0f, 100, 0.8f) && !play_sound_on("a.wav", 2, 1.0f, 100, 0.8f));
+    CHECK(!set_camera_view(5, spot, nullptr) && !camera_view_overridden()); // no client.dll here
+    clear_camera_view_of(5);
+    camera_level_changed();
+    camera_tick();
+    CHECK(!camera_view_overridden());
+    remove_menu_labels(5); // menus not installed and not their thread: nothing to do
+    // Sound lengths from file headers.
+    {
+        // WAV, PCM: 22050 Hz mono 16-bit (44100 bytes a second), 66150 bytes of data = 1.5 s.
+        unsigned char wav[44] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0,
+                                 0x22, 0x56, 0, 0, 0x44, 0xAC, 0, 0, 2, 0, 16, 0, 'd', 'a', 't', 'a', 0x66, 0x02, 0x01, 0};
+        CHECK(std::fabs(sound_file_length(wav, 44, 44 + 66150) - 1.5) < 1e-6);
+        // Compressed (format 2, ADPCM): the "fact" sample count wins over the byte rate.
+        unsigned char adpcm[56] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 2, 0, 1, 0,
+                                   0x44, 0xAC, 0, 0, 0x10, 0x27, 0, 0, 0, 2, 4, 0, 'f', 'a', 'c', 't', 4, 0, 0, 0,
+                                   0x88, 0x58, 0x01, 0, 'd', 'a', 't', 'a', 0x10, 0x27, 0, 0};
+        CHECK(std::fabs(sound_file_length(adpcm, 56, 56 + 10000) - 2.0) < 1e-6); // 88200 samples at 44100 Hz
+        // MP3, MPEG-1 layer III, 128 kbit/s, 44.1 kHz, no Xing header: 32000 bytes = 2 s.
+        unsigned char mp3[64] = {0xFF, 0xFB, 0x90, 0x00};
+        CHECK(std::fabs(sound_file_length(mp3, 64, 32000) - 2.0) < 1e-6);
+        // With an ID3v2 tag of 100 bytes before the first frame.
+        unsigned char tagged[200] = {'I', 'D', '3', 3, 0, 0, 0, 0, 0, 90};
+        tagged[100] = 0xFF; tagged[101] = 0xFB; tagged[102] = 0x90;
+        CHECK(std::fabs(sound_file_length(tagged, 200, 32100) - 2.0) < 1e-6);
+        // A Xing header with 100 frames (stereo: 32 bytes of side info): 100 * 1152 / 44100 s.
+        unsigned char xing[64] = {0xFF, 0xFB, 0x90, 0x00};
+        std::memcpy(xing + 36, "Xing", 4); xing[43] = 1; xing[47] = 100;
+        CHECK(std::fabs(sound_file_length(xing, 64, 999999) - 100.0 * 1152 / 44100) < 1e-6);
+        unsigned char junk[16] = {1, 2, 3};
+        CHECK(sound_file_length(junk, 16, 16) < 0 && sound_length("a.wav") < 0);
+        // A chunk claiming nearly 2 GB (a broken or hostile file): the search ends, nothing is read
+        // outside the bytes given (the offset used to overflow and go negative).
+        unsigned char huge[32] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'J', 'U', 'N', 'K', 0xF0, 0xFF, 0xFF, 0x7F};
+        CHECK(sound_file_length(huge, 32, 32) < 0);
+        huge[16] = 0xFF; huge[17] = 0xFF; huge[18] = 0xFF; huge[19] = 0xFF;
+        CHECK(sound_file_length(huge, 32, 32) < 0);
+    }
+}
+// ---------------------------------------------------------------- Hooks for plugins, gameplay (b0.5.28)
+extern "C" __declspec(dllexport) void* blse_test_hook_target = nullptr;
+extern "C" __declspec(dllexport) int blse_test_hook_accept = 0;
+typedef int (__cdecl* HookedFn)(int);
+// int f(int x) { return x + 1; }: push ebp; mov ebp,esp; mov eax,[ebp+8]; add eax,1; pop ebp; ret
+static const unsigned char add_one_code[] = {0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x83, 0xC0, 0x01, 0x5D, 0xC3};
+static unsigned char* code_page() {
+    return static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+}
+static int __cdecl blse_doubles(int) { return 0; }
+static void test_hooks_and_gameplay() {
+    SECTION("hooks for plugins, patch registry, gameplay payloads");
+    // The registry: overlaps between owners are refused, the same patch again is accepted.
+    {
+        PatchRegistry r;
+        Patch a; a.address = 0x1000; a.size = 5; a.owner = 7; a.label = "seven";
+        Patch b = a; b.address = 0x1004; b.owner = 8; b.label = "eight";
+        std::string why;
+        CHECK(r.claim(a) && r.claim(a) && r.size() == 1);
+        CHECK(!r.claim(b, &why) && why == "seven");
+        b.address = 0x1005;
+        CHECK(r.claim(b) && r.size() == 2 && r.overlapping(0x1006, 1)->owner == 8 && !r.overlapping(0x0ff0, 0x10));
+        CHECK(r.owned_by(7).size() == 1 && r.release(0x1000, 7) && !r.release(0x1000, 7) && r.size() == 1);
+    }
+    unsigned char* page = code_page();
+    CHECK(page != nullptr);
+    if (!page) return;
+    unsigned char* f = page;          // hooked by the plugin at load
+    unsigned char* g = page + 0x100;  // g(x) = f2(x) through a call instruction
+    unsigned char* f2 = page + 0x200; // called by g
+    unsigned char* f3 = page + 0x300; // hooked by BLSE: the plugin must be refused
+    unsigned char* f4 = page + 0x400; // for wrong expected bytes
+    for (unsigned char* p : {f, f2, f3, f4}) std::memcpy(p, add_one_code, sizeof(add_one_code));
+    // push dword [esp+4]; call f2; add esp,4; ret
+    const unsigned char call_g[] = {0xFF, 0x74, 0x24, 0x04, 0xE8, 0, 0, 0, 0, 0x83, 0xC4, 0x04, 0xC3};
+    std::memcpy(g, call_g, sizeof(call_g));
+    const std::int32_t rel = static_cast<std::int32_t>(f2 - (g + 9));
+    std::memcpy(g + 5, &rel, 4);
+    void* table[1] = {f2};
+    blse_test_hook_target = f;
+    MessageBus bus;
+    PluginManager pm(bus, count_log, {"b0.5.28", nullptr});
+    // Declines to load: its hook on f is undone.
+    blse_test_hook_accept = 0;
+    CHECK(pm.load(dir_of_exe() + L"hook_plugin.dll") == LoadResult::rejected);
+    CHECK(reinterpret_cast<HookedFn>(f)(2) == 3 && std::memcmp(f, add_one_code, sizeof(add_one_code)) == 0);
+    CHECK(!patch_registry().overlapping(reinterpret_cast<std::uintptr_t>(f), 1));
+    // Loads: f(2) = 3 * 10.
+    blse_test_hook_accept = 1;
+    CHECK(pm.load(dir_of_exe() + L"hook_plugin.dll") == LoadResult::loaded);
+    CHECK(reinterpret_cast<HookedFn>(f)(2) == 30);
+    HMODULE dll = GetModuleHandleW(L"hook_plugin.dll");
+    CHECK(dll != nullptr);
+    if (!dll) return;
+    typedef int (__cdecl* OneFn)(void*);
+    typedef int (__cdecl* SlotFn)(void**);
+    typedef int (__cdecl* FindFn)(const char*, const char*, void**);
+    auto hook_function = reinterpret_cast<OneFn>(GetProcAddress(dll, "hook_plugin_function"));
+    auto wrong_bytes = reinterpret_cast<OneFn>(GetProcAddress(dll, "hook_plugin_wrong_bytes"));
+    auto hook_call = reinterpret_cast<OneFn>(GetProcAddress(dll, "hook_plugin_call"));
+    auto hook_pointer = reinterpret_cast<SlotFn>(GetProcAddress(dll, "hook_plugin_pointer"));
+    auto unhook = reinterpret_cast<OneFn>(GetProcAddress(dll, "hook_plugin_unhook"));
+    auto find = reinterpret_cast<FindFn>(GetProcAddress(dll, "hook_plugin_find"));
+    CHECK(hook_function && wrong_bytes && hook_call && hook_pointer && unhook && find);
+    if (!hook_function || !wrong_bytes || !hook_call || !hook_pointer || !unhook || !find) return;
+    // A function BLSE already hooked: refused, and BLSE's hook keeps working.
+    InlineHook blse_hook;
+    CHECK(blse_hook.install(f3, add_one_code, 6, reinterpret_cast<void*>(&blse_doubles)) == HookResult::installed);
+    CHECK(hook_function(f3) == BLSE_HOOK_CONFLICT && reinterpret_cast<HookedFn>(f3)(5) == 0);
+    // And the other way round: BLSE refuses to hook over the plugin's hook.
+    InlineHook late;
+    CHECK(late.install(f, add_one_code, 6, reinterpret_cast<void*>(&blse_doubles)) == HookResult::conflict && late.conflict() == "hook_plugin");
+    CHECK(wrong_bytes(f4) == BLSE_HOOK_BYTES_DIFFER && reinterpret_cast<HookedFn>(f4)(1) == 2);
+    CHECK(hook_function(f4) == BLSE_HOOK_OK && reinterpret_cast<HookedFn>(f4)(1) == 4);
+    // f4's code comes back unpatched (its DLL loaded again at the same address after an
+    // engine restart): hooking it again installs the hook anew instead of answering with the stale one.
+    std::memcpy(f4, add_one_code, sizeof(add_one_code));
+    CHECK(reinterpret_cast<HookedFn>(f4)(1) == 2 && hook_function(f4) == BLSE_HOOK_OK && reinterpret_cast<HookedFn>(f4)(1) == 4);
+    // A call site: g(1) = f2(1) + 100; not a call: refused.
+    CHECK(reinterpret_cast<HookedFn>(g)(1) == 2);
+    CHECK(hook_call(g + 4) == BLSE_HOOK_OK && reinterpret_cast<HookedFn>(g)(1) == 102);
+    CHECK(hook_call(g) == BLSE_HOOK_BYTES_DIFFER);
+    // Its own patch again: the original is still f2, not its own detour (which would recurse forever).
+    CHECK(hook_call(g + 4) == BLSE_HOOK_OK && reinterpret_cast<HookedFn>(g)(1) == 102);
+    // A pointer slot, hooked twice the same way.
+    CHECK(hook_pointer(&table[0]) == BLSE_HOOK_OK && table[0] != f2 && reinterpret_cast<HookedFn>(table[0])(1) == 1);
+    CHECK(hook_pointer(&table[0]) == BLSE_HOOK_OK && reinterpret_cast<HookedFn>(table[0])(1) == 1);
+    // Unhooking restores each kind.
+    CHECK(unhook(f4) == 1 && reinterpret_cast<HookedFn>(f4)(1) == 2 && unhook(f4) == 0);
+    CHECK(unhook(g + 4) == 1 && reinterpret_cast<HookedFn>(g)(1) == 2);
+    CHECK(unhook(&table[0]) == 1 && table[0] == f2);
+    // a pointer hook another hook was put over (BLSE chains its game-event slots) is not
+    // written back: that would remove the hook on top too. Only its record goes.
+    CHECK(hook_pointer(&table[0]) == BLSE_HOOK_OK);
+    table[0] = f4;
+    CHECK(unhook(&table[0]) == 0 && table[0] == f4 && !patch_registry().overlapping(reinterpret_cast<std::uintptr_t>(&table[0]), sizeof(void*)));
+    table[0] = f2;
+    CHECK(unhook(f3) == 0); // BLSE's, not the plugin's
+    // Patterns: unique, missing, malformed.
+    void* at = nullptr;
+    CHECK(find("hook_plugin.dll", "0F 0B 13 37 ?? DE 42 99", &at) == 1 && at == reinterpret_cast<void*>(GetProcAddress(dll, "hook_plugin_marker")));
+    CHECK(find("hook_plugin.dll", "0F 0B 13 37 C0 DE 42 98", &at) == 0 && at == nullptr);
+    CHECK(find("hook_plugin.dll", "0F 0B 1", &at) == BLSE_HOOK_INVALID && find("hook_plugin.dll", "?? ??", &at) == BLSE_HOOK_INVALID);
+    CHECK(find("no_such_module.dll", "0F 0B", &at) == BLSE_HOOK_INVALID);
+    CHECK(find("hook_plugin.dll", "C3", &at) == 2 && at == nullptr); // many returns: not unique
+    // Gameplay payload helpers.
+    GameVariant v = {};
+    int type = 4, i = -7;
+    std::memcpy(v.bytes, &i, 4); std::memcpy(v.bytes + 16, &type, 4);
+    CHECK(variant_text(v) == "-7");
+    const char* text = "Tutorial";
+    type = 2; std::memcpy(v.bytes, &text, sizeof(text)); std::memcpy(v.bytes + 16, &type, 4);
+    CHECK(variant_text(v) == "Tutorial");
+    const float vec[3] = {1.5f, -2.0f, 0.0f};
+    type = 3; std::memcpy(v.bytes, vec, 12); std::memcpy(v.bytes + 16, &type, 4);
+    CHECK(variant_text(v) == "1.5 -2 0");
+    type = 0; std::memcpy(v.bytes + 16, &type, 4);
+    CHECK(variant_text(v).empty());
+    const char* bad = reinterpret_cast<const char*>(0x10);
+    type = 2; std::memcpy(v.bytes, &bad, sizeof(bad)); std::memcpy(v.bytes + 16, &type, 4);
+    CHECK(variant_text(v).empty()); // unreadable string: contained
+}
+// ---------------------------------------------------------------- Drawing for plugins (b0.5.49)
+static void test_draw_callbacks() {
+    SECTION("draw and device callbacks");
+    // the frame plugins get is ABI too (32-bit layout; struct_size lets it grow at the end).
+    CHECK(offsetof(BLSE_DrawFrame, when) == 4 && offsetof(BLSE_DrawFrame, width) == 8 && offsetof(BLSE_DrawFrame, height) == 12 &&
+          offsetof(BLSE_DrawFrame, flags) == 16 && offsetof(BLSE_DrawFrame, overlay_alpha) == 20 && offsetof(BLSE_DrawFrame, device) == 24 &&
+          offsetof(BLSE_DrawFrame, frame) == 28 && sizeof(BLSE_DrawFrame) == 32);
+    CHECK(BLSE_DRAW_LEVEL == draw_level && BLSE_DRAW_HUD == draw_hud && BLSE_DRAW_MENU == draw_menu && BLSE_DRAW_CONSOLE == draw_console &&
+          BLSE_DRAW_LOADING == draw_loading && BLSE_DRAW_BEFORE_OVERLAY == draw_before_overlay && BLSE_DRAW_AFTER_OVERLAY == draw_after_overlay &&
+          BLSE_DEVICE_LOST == device_lost && BLSE_DEVICE_RESET == device_reset);
+    const std::wstring d = dir_of_exe();
+    MessageBus bus;
+    const std::size_t draws_before = draw_callback_count(), devices_before = device_callback_count();
+    // the plugin also sets a button sound and model animations.
+    const std::size_t sounds_before = button_sounds().size(), anims_before = model_anim_registrations().size();
+    const std::size_t items_before = item_class_registrations().size(); // and a new item class
+    {
+        PluginManager pm(bus, count_log, {"b0.5.49", nullptr});
+        // A plugin that adds callbacks and declines: they go with it.
+        CHECK(pm.load(d + L"draw_reject_plugin.dll") == LoadResult::rejected);
+        CHECK(draw_callback_count() == draws_before && device_callback_count() == devices_before);
+        CHECK(button_sounds().size() == sounds_before && model_anim_registrations().size() == anims_before &&
+              item_class_registrations().size() == items_before);
+        CHECK(pm.load(d + L"draw_plugin.dll") == LoadResult::loaded);
+        CHECK(draw_callback_count() == draws_before + 2 && device_callback_count() == devices_before + 1);
+        HMODULE dll = GetModuleHandleW(L"draw_plugin.dll");
+        typedef void (__cdecl* CountsFn)(int*, int*, int*, int*);
+        typedef int (__cdecl* ChecksFn)();
+        typedef void (__cdecl* ModeFn)(int);
+        typedef void (__cdecl* LastFn)(BLSE_DrawFrame*);
+        auto counts = reinterpret_cast<CountsFn>(GetProcAddress(dll, "draw_plugin_counts"));
+        auto load_checks = reinterpret_cast<ChecksFn>(GetProcAddress(dll, "draw_plugin_load_checks"));
+        auto set_mode = reinterpret_cast<ModeFn>(GetProcAddress(dll, "draw_plugin_set_mode"));
+        auto last = reinterpret_cast<LastFn>(GetProcAddress(dll, "draw_plugin_last"));
+        CHECK(counts && load_checks && set_mode && last);
+        if (counts && load_checks && set_mode && last) {
+            // Added once per `when`; duplicates, a bad `when` and a NULL callback refused; no device here.
+            CHECK(load_checks() == 1023);
+            CHECK(button_sounds().size() == sounds_before + 1 && model_anim_registrations().size() == anims_before + 1 &&
+                  item_class_registrations().size() == items_before + 1);
+            CHECK(draw_callbacks_active() && d3d9_device() == nullptr && *d3d9_unavailable_reason() != '\0');
+            int before = 0, after = 0, lost = 0, reset = 0;
+            DrawFrame f;
+            f.width = 800; f.height = 600; f.flags = draw_level | draw_hud; f.overlay_alpha = 255;
+            f.when = draw_before_overlay; run_draw_callbacks(f);
+            f.when = draw_after_overlay; run_draw_callbacks(f);
+            counts(&before, &after, &lost, &reset);
+            CHECK(before == 1 && after == 1 && lost == 0 && reset == 0); // after: the same frame number
+            BLSE_DrawFrame seen = {};
+            last(&seen);
+            CHECK(seen.struct_size == sizeof(BLSE_DrawFrame) && seen.when == BLSE_DRAW_BEFORE_OVERLAY && seen.width == 800 &&
+                  seen.height == 600 && seen.flags == (BLSE_DRAW_LEVEL | BLSE_DRAW_HUD) && seen.overlay_alpha == 255 &&
+                  seen.device == nullptr && seen.frame != 0);
+            // Device loss and reset are passed on once each.
+            simulate_device_release_for_tests();
+            simulate_device_release_for_tests();
+            CHECK(d3d9_device_lost() && d3d9_device() == nullptr);
+            simulate_device_restore_for_tests();
+            simulate_device_restore_for_tests();
+            counts(&before, &after, &lost, &reset);
+            CHECK(!d3d9_device_lost() && lost == 1 && reset == 1);
+            {
+                // A device whose vtable is in heap memory (as Windows' own d3d9.dll makes it) passes when
+                // its methods are code; methods pointing at data, or a null device, do not.
+                std::vector<void*> vt(119, reinterpret_cast<void*>(&GetTickCount));
+                void* fake_device = vt.data();
+                void* object = &fake_device;
+                CHECK(device_plausible_for_tests(object));
+                vt[60] = &vt[0];
+                CHECK(!device_plausible_for_tests(object));
+                void* null_vtable = nullptr;
+                CHECK(!device_plausible_for_tests(&null_vtable));
+            }
+            // an engine restart checks the device watch again; the callbacks stay.
+            draw_callbacks_engine_restart();
+            CHECK(!d3d9_device_lost() && draw_callback_count() == draws_before + 2 && device_callback_count() == devices_before + 1 &&
+                  std::strcmp(d3d9_unavailable_reason(), "MaterialSystem.dll is not loaded") == 0);
+            // The before callback removes the after one: it is skipped in the same frame.
+            set_mode(2);
+            f.when = draw_before_overlay; run_draw_callbacks(f);
+            f.when = draw_after_overlay; run_draw_callbacks(f);
+            counts(&before, &after, &lost, &reset);
+            CHECK(before == 2 && after == 1 && draw_callback_count() == draws_before + 1);
+            // A crash in a draw callback disables the plugin; its callbacks are gone.
+            set_mode(1);
+            const std::size_t crashed = pm.crashed_count();
+            f.when = draw_before_overlay; run_draw_callbacks(f);
+            CHECK(pm.crashed_count() == crashed + 1 && draw_callback_count() == draws_before && device_callback_count() == devices_before);
+            CHECK(button_sounds().size() == sounds_before && model_anim_registrations().size() == anims_before);
+            // its item class stays (a save may hold its items; no plugin code runs for it).
+            CHECK(item_class_registrations().size() == items_before + 1 && item_class_template("item_w_draw_test_blade") == "item_w_katana");
+            set_mode(0);
+            run_draw_callbacks(f);
+            simulate_device_release_for_tests();
+            simulate_device_restore_for_tests();
+            counts(&before, &after, &lost, &reset);
+            CHECK(before == 3 && lost == 1 && reset == 1);
+        }
+    }
+    CHECK(draw_callback_count() == draws_before && device_callback_count() == devices_before &&
+          item_class_registrations().size() == items_before); // the manager's end drops a disabled plugin's classes
+    // a manager destroyed with the plugin still enabled drops all three as well.
+    {
+        PluginManager pm(bus, count_log, {"b0.5.49", nullptr});
+        CHECK(pm.load(d + L"draw_plugin.dll") == LoadResult::loaded);
+        CHECK(draw_callback_count() == draws_before + 2 && button_sounds().size() == sounds_before + 1 &&
+              model_anim_registrations().size() == anims_before + 1);
+    }
+    CHECK(draw_callback_count() == draws_before && device_callback_count() == devices_before);
+    CHECK(button_sounds().size() == sounds_before && model_anim_registrations().size() == anims_before &&
+          item_class_registrations().size() == items_before);
+}
+// ---------------------------------------------------------------- Main-thread tasks, targets (b0.5.27)
+static std::vector<std::string> task_events;
+static void BLSE_CALL task_listener(const char*, const void* payload, size_t size, void*) {
+    task_events.push_back(std::string(static_cast<const char*>(payload), size));
+}
+static void test_tasks_and_targets() {
+    SECTION("main-thread tasks and player targets");
+    MessageBus bus;
+    task_events.clear();
+    bus.subscribe(internal_owner, "task.ran", task_listener, nullptr);
+    {
+        PluginManager pm(bus, count_log, {"b0.5.27", nullptr});
+        CHECK(pm.load(dir_of_exe() + L"task_plugin.dll") == LoadResult::loaded);
+        typedef int (__cdecl* DoneFn)();
+        auto done = reinterpret_cast<DoneFn>(GetProcAddress(GetModuleHandleW(L"task_plugin.dll"), "task_plugin_done"));
+        CHECK(done != nullptr);
+        if (done) {
+            // Wait for the worker's three tasks without running them.
+            for (int i = 0; i < 100 && pm.queued_tasks() < 3; ++i) Sleep(10);
+            CHECK(pm.queued_tasks() == 3 && task_events.empty()); // nothing runs on the worker thread
+            pm.run_tasks();
+            CHECK(task_events.size() == 3 && task_events[0] == "1 main" && task_events[1] == "2 main" && task_events[2] == "3 main");
+            CHECK(pm.crashed_count() == 1 && pm.queued_tasks() == 0); // the third task crashed: the plugin is disabled
+            CHECK(done() == 0);                                       // and add_task refuses now
+            pm.run_tasks();
+            CHECK(task_events.size() == 3);
+        }
+        // A plugin that queues a task while loading and then declines: the task is dropped with it
+        // (it would call into the unloaded DLL).
+        const std::size_t clan_rules_before = chargen_rule_count(), clan_filters_before = chargen_filter_count();
+        CHECK(pm.load(dir_of_exe() + L"task_reject_plugin.dll") == LoadResult::rejected);
+        CHECK(pm.queued_tasks() == 0);
+        // its clan rule and filter went with it (the filter's record was freed).
+        CHECK(chargen_rule_count() == clan_rules_before && chargen_filter_count() == clan_filters_before);
+        CHECK(button_sounds().empty()); // its button sound went too
+        pm.run_tasks();
+        CHECK(task_events.size() == 3);
+    }
+    // Without the game, there are no targets.
+    TargetInfo t;
+    CHECK(!player_target(TargetKind::look, t) && !player_target(TargetKind::in_use, t));
+    t.classname = "npc_VHuman"; t.name = "guard"; t.handle = 12345;
+    CHECK(target_payload(t) == std::string("npc_VHuman\0guard\0" "12345", 22));
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus bus2;
+    {
+        PythonModule mod(api, bus2, {"b0.5.27", nullptr}, capture);
+        CHECK(mod.install());
+        for (const char* f : {"look_target", "using_object", "discipline_target"}) {
+            Object* r = fake::call(f, {});
+            CHECK(r == &fake::none_obj);
+            py::decref(r);
+        }
+    }
+    fake::reset();
+}
+
+// ---------------------------------------------------------------- Text entry, alignment, sizes (b0.5.25)
+static void test_hud_text_entry() {
+    SECTION("HUD text entry, alignment and sizes");
+    HudAlign a;
+    CHECK(parse_align("left", a) && a == HudAlign::left && parse_align("CENTER", a) && a == HudAlign::center && parse_align("right", a) && a == HudAlign::right);
+    CHECK(!parse_align("middle", a) && !parse_align(nullptr, a));
+    CHECK(narrow(L"été") == "\xC3\xA9t\xC3\xA9" && narrow(L"").empty());
+    HudOverlay hud;
+    CHECK(hud.set_input(1, "name", 0.3f, 0.4f, 0.3f, 0.05f, "Ab", 20, 5, 0x000000B0u, 0xA0A0A0FFu, 0xFFFFFFFFu) == HudSet::ok);
+    const HudElement* e = hud.find(1, "name");
+    CHECK(e && e->kind == HudKind::input && e->text == L"Ab" && e->max_chars == 5);
+    CHECK(hud.set_input(1, "name", 0.3f, 0.4f, 0.3f, 0.05f, nullptr, 20, 5, 0, 0, 0xFFFFFFFFu) == HudSet::ok && hud.find(1, "name")->text == L"Ab"); // null keeps
+    CHECK(hud.set_input(1, "long", 0.1f, 0.1f, 0.1f, 0.1f, "abcdefgh", 20, 3, 0, 0, 0) == HudSet::ok && hud.find(1, "long")->text == L"abc"); // cut
+    CHECK(hud.set_input(1, "bad", 0, 0, 0.1f, 0.1f, "", 20, 0, 0, 0, 0) == HudSet::invalid && hud.set_input(1, "bad", 0, 0, 0.1f, 0.1f, "", 20, 1024, 0, 0, 0) == HudSet::invalid);
+    CHECK(hud.set_input(1, "bad", 0, 0, 0.1f, 0.1f, "", 7, 10, 0, 0, 0) == HudSet::invalid && hud.set_input(1, "bad", 0, 0, 0, 0.1f, "", 20, 10, 0, 0, 0) == HudSet::invalid);
+    // Focus and editing.
+    CHECK(!hud.focused() && !hud.type(L"x") && !hud.backspace());
+    CHECK(!hud.focus(1, "nope") && !hud.focus(2, "name"));
+    CHECK(hud.focus(1, "name") && hud.focused() == hud.find(1, "name"));
+    CHECK(hud.type(L"c\x01" L"d") && hud.focused()->text == L"Abcd"); // control characters are dropped
+    CHECK(hud.type(L"efg") && hud.focused()->text == L"Abcde");          // max 5
+    CHECK(!hud.type(L"z"));
+    CHECK(hud.backspace() && hud.focused()->text == L"Abcd");
+    CHECK(hud.set_input(1, "name", 0.3f, 0.4f, 0.3f, 0.05f, "", 20, 5, 0, 0, 0) == HudSet::ok && hud.type(L"\U0001F600") && hud.focused()->text.size() == 2);
+    CHECK(hud.backspace() && hud.focused()->text.empty()); // a surrogate pair goes at once
+    hud.set(1, "name", "now text", 0, 0, 0xFFFFFFFFu, 20);
+    CHECK(!hud.focused());                                 // not an input any more
+    CHECK(hud.set_input(1, "name", 0.3f, 0.4f, 0.3f, 0.05f, "x", 20, 5, 0, 0, 0) == HudSet::ok && hud.focus(1, "name"));
+    CHECK(hud.remove(1, "name") && !hud.focused());
+    CHECK(hud.set_input(1, "name", 0.3f, 0.4f, 0.3f, 0.05f, "x", 20, 5, 0, 0, 0) == HudSet::ok && !hud.focused()); // a new one is not focused
+    CHECK(hud.focus(1, "name"));
+    hud.remove_owner(1);
+    CHECK(!hud.focused());
+    // Caret, selection and editing (b0.5.26).
+    {
+        HudOverlay ed;
+        using M = HudOverlay::Move;
+        CHECK(ed.set_input(1, "f", 0, 0, 0.5f, 0.1f, "hello world", 20, 30, 0, 0, 0) == HudSet::ok && ed.focus(1, "f"));
+        HudElement* f = ed.focused();
+        CHECK(f->caret == 11 && f->anchor == 11);                                  // new text: caret at the end
+        CHECK(ed.move(M::word_left, false) && f->caret == 6);
+        CHECK(ed.move(M::word_left, false) && f->caret == 0 && !ed.move(M::left, false));
+        CHECK(ed.move(M::word_right, false) && f->caret == 6);
+        CHECK(ed.type(L"big ") && f->text == L"hello big world" && f->caret == 10);  // inserted at the caret
+        CHECK(ed.move(M::left, true) && ed.move(M::left, true) && ed.selection() == L"g ");
+        CHECK(!ed.move(M::left, false) || f->caret == 8);                         // collapses to the selection's left edge
+        CHECK(f->caret == 8 && f->anchor == 8 && ed.selection().empty());
+        CHECK(ed.move(M::end, true) && ed.selection() == L"g world");
+        CHECK(ed.type(L"!") && f->text == L"hello bi!" && f->caret == 9);           // typing replaces the selection
+        ed.select_all();
+        CHECK(ed.selection() == L"hello bi!" && ed.backspace() && f->text.empty() && f->caret == 0);
+        CHECK(ed.type(L"abc") && ed.move(M::home, false) && ed.delete_forward() && f->text == L"bc" && f->caret == 0);
+        CHECK(ed.move(M::end, false) && !ed.delete_forward());
+        CHECK(ed.type(L"x\r\ny\tz") && f->text == L"bcx  y z");                    // pasted line breaks become spaces
+        CHECK(ed.type(std::wstring(40, L'q')) && f->text.size() == 30);             // max 30 characters
+        CHECK(ed.set_input(1, "f", 0, 0, 0.5f, 0.1f, "", 20, 4, 0, 0, 0) == HudSet::ok && ed.type(L"ab\U0001F600") && f->text.size() == 4);
+        CHECK(ed.move(M::left, false) && f->caret == 2);                           // over the whole surrogate pair
+        CHECK(ed.delete_forward() && f->text == L"ab");
+        CHECK(ed.set_input(1, "f", 0, 0, 0.5f, 0.1f, "", 20, 3, 0, 0, 0) == HudSet::ok && ed.type(L"ab\U0001F600") && f->text == L"ab"); // no half pair
+        f->caret = 99; f->anchor = 99;
+        CHECK(ed.type(L"c") && f->text == L"abc");                                 // out-of-range caret is clamped
+        ed.click_at(0.25f, 0.5f);
+        CHECK(f->click_x == 0.25f && f->click_y == 0.5f && !f->click_extend);
+        ed.click_at(0.3f, 0.5f, true); // a drag before the click was drawn: the click stays a plain click
+        CHECK(f->click_x == 0.25f && !f->click_extend);
+        f->click_x = f->click_y = -1.0f; // drawn
+        ed.click_at(0.3f, 0.5f, true); // a drag
+        CHECK(f->click_x == 0.3f && f->click_extend);
+        // Several lines (b0.5.36): line breaks kept, Up/Down by the lines as drawn.
+        CHECK(ed.set_multiline(1, "f", true) && !ed.set_multiline(1, "t", true) && !ed.set_multiline(1, "none", true));
+        CHECK(ed.set_input(1, "f", 0, 0, 0.5f, 0.1f, "", 20, 200, 0, 0, 0) == HudSet::ok && f->multiline);
+        CHECK(ed.type(L"ab\r\ncd\nef") && f->text == L"ab\ncd\nef" && f->caret == 8);
+        f->prefix.clear();
+        for (int i = 0; i <= static_cast<int>(f->text.size()); ++i) f->prefix.push_back(i * 10); // 10 pixels each
+        f->lines = wrap_lines(f->text, f->prefix, 1000);
+        CHECK(f->lines.size() == 3 && f->lines[1].first == 3 && f->lines[1].second == 5);
+        CHECK(ed.move(M::up, false) && f->caret == 5);          // the end of "cd" (same distance from the left)
+        CHECK(ed.move(M::up, false) && f->caret == 2 && ed.move(M::up, false) && f->caret == 0); // then the start
+        CHECK(ed.move(M::down, true) && f->caret == 3 && ed.selection() == L"ab\n");
+        CHECK(ed.move(M::end, false) && f->caret == 5 && ed.move(M::home, false) && f->caret == 3); // the line's ends
+        CHECK(ed.set_multiline(1, "f", false) && f->text == L"ab cd ef"); // one line again
+        // Wrapping: after the last space that fits, else where it does not fit; a final line break gives an empty line.
+        {
+            std::vector<int> px;
+            const std::wstring w = L"one two three\n";
+            for (int i = 0; i <= static_cast<int>(w.size()); ++i) px.push_back(i * 10);
+            const auto lines = wrap_lines(w, px, 75); // 7 characters fit
+            CHECK(lines.size() == 4 && lines[0] == std::make_pair(0, 4) && lines[1] == std::make_pair(4, 8));
+            CHECK(lines[2] == std::make_pair(8, 13) && lines[3] == std::make_pair(14, 14));
+            const auto last = wrap_lines(L"abcdefghij", std::vector<int>{0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100}, 35);
+            CHECK(last.size() == 4 && last[0].second == 3 && last[3].first == 9 && last[3].second == 10);
+            CHECK(line_of(last, 3) == 1 && line_of(last, 0) == 0 && line_of(last, 10) == 3);
+            CHECK(wrap_lines(L"", std::vector<int>{0}, 50).size() == 1 && wrap_lines(L"a\n", std::vector<int>{0, 10, 10}, 50).size() == 2);
+        }
+        HudVAlign v;
+        CHECK(parse_valign("middle", v) && v == HudVAlign::middle && parse_valign("BOTTOM", v) && v == HudVAlign::bottom && !parse_valign("up", v));
+        CHECK(ed.set(1, "t", "Label", 0.5f, 0.5f, 0xFFFFFFFFu, 20) == HudSet::ok && ed.set_valign(1, "t", HudVAlign::bottom) && !ed.set_valign(1, "f", HudVAlign::top));
+        ed.set_screen_size(1000, 500);
+        HudElement& t = ed.elements_for_drawing()[1];
+        t.text_wide = 100; t.text_tall = 50;
+        CHECK(ed.top_of(t) == 0.4f && ed.set_clickable(1, "t", true));
+        std::string hid;
+        Owner ho = 0;
+        CHECK(ed.hit_test(0.55f, 0.45f, hid, ho) && hid == "t" && !ed.hit_test(0.55f, 0.55f, hid, ho));
+        CHECK(!control_active("+jump") && !control_active(nullptr));
+    }
+    // Inputs are hit without being marked clickable.
+    std::string id;
+    Owner owner = 0;
+    CHECK(hud.set_input(3, "field", 0.3f, 0.4f, 0.3f, 0.05f, "", 20, 5, 0, 0, 0) == HudSet::ok && hud.hit_test(0.35f, 0.42f, id, owner) && id == "field");
+    // Alignment and sizes.
+    CHECK(hud.set(3, "title", "Centered", 0.5f, 0.1f, 0xFFFFFFFFu, 24) == HudSet::ok && hud.set_align(3, "title", HudAlign::center));
+    CHECK(!hud.set_align(3, "field", HudAlign::center) && !hud.set_align(3, "missing", HudAlign::left));
+    float w = 0, h = 0;
+    CHECK(!hud.size_of(3, "title", w, h));                 // not drawn yet
+    CHECK(hud.size_of(3, "field", w, h) && w == 0.3f && h == 0.05f);
+    hud.set_screen_size(1000, 500);
+    HudElement& t = hud.elements_for_drawing()[1];
+    t.text_wide = 200; t.text_tall = 25;
+    CHECK(hud.size_of(3, "title", w, h) && w == 0.2f && h == 0.05f);
+    CHECK(hud.left_of(t) == 0.4f);
+    CHECK(hud.set_clickable(3, "title", true) && hud.hit_test(0.45f, 0.12f, id, owner) && id == "title" && !hud.hit_test(0.65f, 0.12f, id, owner));
+    CHECK(hud.set_align(3, "title", HudAlign::right) && hud.left_of(t) == 0.3f && hud.hit_test(0.35f, 0.12f, id, owner) && id == "title");
+    // Python
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"b0.5.25", nullptr}, capture);
+        CHECK(mod.install());
+        HudOverlay ph;
+        mod.set_hud(&ph);
+        Object* r = fake::call("hud_input", {fake::str("q"), fake::real(0.1), fake::real(0.1), fake::real(0.3), fake::real(0.05)});
+        CHECK(as_int(r) == 1 && ph.find(python_owner, "q") && ph.find(python_owner, "q")->max_chars == 64 && ph.find(python_owner, "q")->size == 20); py::decref(r);
+        r = fake::call("hud_input", {fake::str("q"), fake::real(0.1), fake::real(0.1), fake::real(0.3), fake::real(0.05), fake::str("hi"), fake::integer(24), fake::integer(10)});
+        CHECK(as_int(r) == 1 && ph.find(python_owner, "q")->text == L"hi"); py::decref(r);
+        CHECK(!fake::call("hud_input", {fake::str("q"), fake::real(0.1), fake::real(0.1), fake::real(0.3), fake::real(0.05), fake::str(""), fake::integer(24), fake::integer(0)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        r = fake::call("hud_input_text", {fake::str("q")}); CHECK(r && fake::as(r)->s == "hi"); py::decref(r);
+        CHECK(!fake::call("hud_input_text", {fake::str("none")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        r = fake::call("hud_focus", {fake::str("q")}); CHECK(as_int(r) == 1 && ph.focused()); py::decref(r);
+        r = fake::call("hud_focus", {}); CHECK(as_int(r) == 1 && !ph.focused()); py::decref(r);
+        ph.set_input(9, "other", 0, 0, 0.1f, 0.1f, "", 20, 5, 0, 0, 0);
+        ph.focus(9, "other");
+        r = fake::call("hud_focus", {fake::str("")}); CHECK(as_int(r) == 1 && ph.focused()); py::decref(r); // another mod's focus stays
+        r = fake::call("hud_focus", {fake::str("missing")}); CHECK(as_int(r) == 0); py::decref(r);
+        r = fake::call("hud_set", {fake::str("t"), fake::str("x"), fake::real(0.5), fake::real(0), fake::str("#FFFFFF"), fake::integer(24), fake::str("center")});
+        CHECK(as_int(r) == 1 && ph.find(python_owner, "t")->align == HudAlign::center); py::decref(r);
+        CHECK(!fake::call("hud_set", {fake::str("t"), fake::str("x"), fake::real(0.5), fake::real(0), fake::str("#FFFFFF"), fake::integer(24), fake::str("up")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        r = fake::call("hud_align", {fake::str("t"), fake::str("right")}); CHECK(as_int(r) == 1 && ph.find(python_owner, "t")->align == HudAlign::right); py::decref(r);
+        r = fake::call("hud_align", {fake::str("q"), fake::str("right")}); CHECK(as_int(r) == 0); py::decref(r);
+        r = fake::call("hud_align", {fake::str("t"), fake::str("left"), fake::str("middle")});
+        CHECK(as_int(r) == 1 && ph.find(python_owner, "t")->valign == HudVAlign::middle); py::decref(r);
+        CHECK(!fake::call("hud_align", {fake::str("t"), fake::str("left"), fake::str("up")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        r = fake::call("hud_set", {fake::str("t"), fake::str("x"), fake::real(0.5), fake::real(0), fake::str("#FFFFFF"), fake::integer(24), fake::str("center"), fake::str("bottom")});
+        CHECK(as_int(r) == 1 && ph.find(python_owner, "t")->valign == HudVAlign::bottom); py::decref(r);
+        // Updating the text without alignment arguments keeps the alignment.
+        r = fake::call("hud_set", {fake::str("t"), fake::str("y"), fake::real(0.5), fake::real(0)});
+        CHECK(as_int(r) == 1 && ph.find(python_owner, "t")->align == HudAlign::center && ph.find(python_owner, "t")->valign == HudVAlign::bottom); py::decref(r);
+        CHECK(!fake::call("is_control_down", {fake::str("+jump")}) && fake::error == fake::p_runtime_error); fake::ErrClear(); // no input hooks in tests
+        r = fake::call("plugin_version", {fake::str("nothere")}); CHECK(r == &fake::none_obj); py::decref(r);
+        r = fake::call("plugins", {}); CHECK(r && fake::as(r)->items.empty()); py::decref(r);
+        r = fake::call("hud_size", {fake::str("q")});
+        CHECK(r && fake::as(r)->items.size() == 2 && std::fabs(fake::as(fake::as(r)->items[0])->f - 0.3) < 1e-6); py::decref(r);
+        r = fake::call("hud_size", {fake::str("t")}); CHECK(r == &fake::none_obj); py::decref(r); // not drawn yet
+        mod.set_hud(nullptr);
+    }
+    fake::reset();
+}
+
+// ---------------------------------------------------------------- Input (b0.5.24)
+static void test_input() {
+    SECTION("Input");
+    CHECK(key_from_name("a") == 'a' && key_from_name("A") == 'a' && key_from_name("5") == '5' && key_from_name("[") == '[');
+    CHECK(key_from_name("F5") == 139 && key_from_name("f5") == 139 && key_from_name("MOUSE1") == key_mouse1 && key_from_name("mouse5") == key_mouse5);
+    CHECK(key_from_name("SPACE") == 32 && key_from_name("ENTER") == 13 && key_from_name("KP_ENTER") == 169 && key_from_name("MWHEELUP") == key_wheel_up);
+    CHECK(key_from_name("SEMICOLON") == ';' && key_from_name("PAUSE") == 255 && key_from_name("SHIFT") == 134);
+    CHECK(key_from_name("") == -1 && key_from_name(nullptr) == -1 && key_from_name("F13") == -1 && key_from_name(" ") == -1 && key_from_name("\x7f") == -1);
+    CHECK(!std::strcmp(key_name('a'), "a") && !std::strcmp(key_name(139), "F5") && !std::strcmp(key_name(241), "MOUSE1") && !std::strcmp(key_name(32), "SPACE"));
+    CHECK(key_name('A') == nullptr && key_name(0) == nullptr && key_name(200) == nullptr && !std::strcmp(key_name(';'), "SEMICOLON"));
+    // Every name maps back to its key.
+    int named = 0;
+    for (int k = 0; k < key_count; ++k) if (const char* n = key_name(k)) { ++named; CHECK(key_from_name(n) == k); }
+    CHECK(named > 150);
+    CHECK(is_mouse_key(key_mouse1) && is_mouse_key(key_wheel_down) && !is_mouse_key('a') && !is_mouse_key(246));
+    KeyBlocks blocks;
+    blocks.set(1, 'k', true);
+    blocks.set(1, 'k', true); // once per owner
+    blocks.set(2, 'k', true);
+    CHECK(blocks.size() == 2 && blocks.blocked('k') && !blocks.blocked('j'));
+    blocks.set(1, 'k', false);
+    CHECK(blocks.blocked('k'));           // still blocked by owner 2
+    blocks.remove_owner(2);
+    CHECK(!blocks.blocked('k') && blocks.size() == 0);
+    CursorRequests cursor;
+    cursor.set(1, true); cursor.set(2, true); cursor.set(1, true);
+    CHECK(cursor.active());
+    cursor.set(1, false);
+    CHECK(cursor.active());
+    cursor.remove_owner(2);
+    CHECK(!cursor.active());
+    cursor.set(3, true); cursor.clear();
+    CHECK(!cursor.active());
+    const std::string p = key_payload(139, "game");
+    CHECK(p == std::string("F5\0game", 7) && key_payload(200, "menu") == std::string("KEY200\0menu", 11));
+    // Unnamed keys are reported as KEY<n> and accepted back.
+    CHECK(key_from_name("KEY200") == 200 && key_from_name("key5") == 5 && key_from_name("KEY0") == 0);
+    CHECK(key_from_name("KEY256") == -1 && key_from_name("KEY") == -1 && key_from_name("KEYx") == -1 && key_from_name("KEY99999999999") == -1);
+    const std::string c = click_payload("ok_button", key_mouse1, 0.25f, 0.5f, "python");
+    CHECK(c == std::string("ok_button\0MOUSE1\0" "0.2500\0" "0.5000\0python", 37));
+    CHECK(click_payload("", key_mouse1 + 1, 1, 0, "") == std::string("\0MOUSE2\0" "1.0000\0" "0.0000\0", 22));
+    // Without the engine hooks everything reports that input is unavailable.
+    std::string binding;
+    CHECK(!input_available() && !cursor_available() && key_state('a') == -1 && !key_binding('a', binding) && !press_key('a', 2));
+    CHECK(keys_bound_to("+jump").empty() && !set_cursor_mode(1, true) && !cursor_mode());
+    MessageBus bus;
+    CHECK(!install_input(nullptr, bus, GetCurrentThreadId(), capture).installed);
+    CHECK(!install_input("other-build", bus, GetCurrentThreadId(), capture).installed);
+}
+
+// ---------------------------------------------------------------- Discipline control
+static int discipline_filter_calls = 0;
+static void BLSE_CALL halve_potence(BLSE_Discipline* d, void*) {
+    ++discipline_filter_calls;
+    if (!std::strcmp(d->discipline, "potence")) d->cost_factor *= 0.5f;
+    if (!std::strcmp(d->discipline, "celerity") && !std::strcmp(d->owner_class, "npc_VCop")) d->allow = 0;
+}
+static void BLSE_CALL bad_cost(BLSE_Discipline* d, void*) { d->cost_factor = -3.0f; }
+static void test_disciplines() {
+    SECTION("Discipline control");
+    CHECK(scale_cost(-1, 0.0f) == 0 && scale_cost(-1, 2.0f) == -2 && scale_cost(-1, 0.5f) == -1 && scale_cost(-3, 0.5f) == -2);
+    CHECK(scale_cost(-2, 0.25f) == -1 && scale_cost(-1, 0.4f) == 0 && scale_cost(4, 0.5f) == 2 && scale_cost(-1, 1e9f) == -1000000);
+    DisciplineRules rules;
+    bool allow; float cost;
+    auto check = [&](const char* d, const char* cls, const char* name) { allow = true; cost = 1.0f; rules.apply(d, cls, name, allow, cost); };
+    CHECK(rules.set(1, "potence", "player", false, 1.0f) && rules.size() == 1);
+    check("potence", "player", ""); CHECK(!allow && cost == 1.0f);
+    check("Potence", "PLAYER", ""); CHECK(!allow);                                // case-insensitive
+    check("celerity", "player", ""); CHECK(allow);
+    check("potence", "npc_VCop", "cop"); CHECK(allow);
+    CHECK(rules.set(1, "*", "cop", true, 2.0f));                                   // a targetname
+    check("potence", "npc_VCop", "cop"); CHECK(allow && cost == 2.0f);
+    CHECK(rules.set(2, "potence", "*", true, 0.5f));
+    check("potence", "npc_VCop", "cop"); CHECK(allow && cost == 1.0f);             // costs multiply
+    CHECK(rules.set(1, "potence", "player", true, 1.0f) && rules.size() == 2);     // neutral removes
+    CHECK(!rules.set(1, "", "*", false, 1.0f) && !rules.set(1, "x", std::string(64, 'a').c_str(), false, 1.0f));
+    CHECK(!rules.set(1, "x", "*", true, -1.0f) && !rules.set(1, "x", "*", true, std::numeric_limits<float>::infinity()));
+    rules.clear(2);
+    CHECK(rules.size() == 1 && rules.size() == 1);
+    // decide_activation: rules first, then filters (which see the rules' result).
+    DisciplineFilters filters;
+    set_discipline_control(&rules, &filters);
+    CHECK(discipline_control_active());
+    DisciplineRequest q;
+    q.owner_class = "npc_VCop"; q.owner_name = "cop"; q.discipline = "potence"; q.owner_index = 40; q.level = 2;
+    CHECK(decide_activation(q, cost) && cost == 2.0f && discipline_filter_calls == 0);
+    CHECK(filters.add(7, halve_potence, nullptr) && !filters.add(0, halve_potence, nullptr) && !filters.add(7, nullptr, nullptr));
+    CHECK(decide_activation(q, cost) && cost == 1.0f && discipline_filter_calls == 1);
+    q.discipline = "celerity";
+    CHECK(!decide_activation(q, cost));                                            // the filter blocks
+    q.owner_class = "player"; q.owner_name = "";
+    CHECK(decide_activation(q, cost) && cost == 1.0f);
+    filters.add(8, bad_cost, nullptr);
+    CHECK(decide_activation(q, cost) && cost == 0.0f);                             // invalid factors become 0
+    filters.remove_owner(8); filters.remove_owner(7); rules.clear(1);
+    CHECK(!discipline_control_active());
+    set_discipline_control(nullptr, nullptr);
+    CHECK(decide_activation(q, cost) && cost == 1.0f && !discipline_control_active());
+    // blse.set_discipline_rule / clear_discipline_rules
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"b0.5.21", nullptr}, capture);
+        CHECK(mod.install());
+        CHECK(!fake::call("set_discipline_rule", {fake::str("potence")}) && fake::error == fake::p_runtime_error); fake::ErrClear();
+        DisciplineRules pr;
+        mod.set_discipline_rules(&pr);
+        Object* r = fake::call("set_discipline_rule", {fake::str("potence"), fake::str("player"), fake::integer(0)});
+        CHECK(as_int(r) == 1 && pr.size() == 1); py::decref(r);
+        check("potence", "player", "");
+        r = fake::call("set_discipline_rule", {fake::str("celerity"), fake::str("*"), fake::integer(1), fake::integer(0)});
+        CHECK(as_int(r) == 1 && pr.size() == 2); py::decref(r);
+        bool a = true; float c = 1.0f; pr.apply("celerity", "player", "", a, c);
+        CHECK(a && c == 0.0f);
+        CHECK(!fake::call("set_discipline_rule", {fake::str("")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        pr.set(9, "auspex", "*", false, 1.0f);
+        r = fake::call("clear_discipline_rules", {}); py::decref(r);
+        CHECK(pr.size() == 1);                                                     // only Python's rules
+        mod.set_discipline_rules(nullptr);
+    }
+    fake::reset();
+}
+
+// ---------------------------------------------------------------- dialogue control
+static int dialog_filter_calls = 0;
+static void BLSE_CALL dialog_filter(BLSE_DialogLine* d, void*) {
+    ++dialog_filter_calls;
+    if (d->line == 30 && d->is_reply) d->visible = 0;
+    if (d->line == 31) d->replace_text = "From a plugin";
+    if (d->line == 32 && d->is_reply) d->visible = 1; // a filter may show a reply a rule hid
+}
+
+static void test_dialog_control() {
+    SECTION("dialogue control");
+    const char* jack = "dlg/main characters/Jack_Tutorial.dlg";
+    CHECK(dialog_file_matches("jack_tutorial.dlg", jack) && dialog_file_matches("main characters/jack_tutorial.dlg", jack));
+    CHECK(dialog_file_matches("dlg/main characters/jack_tutorial.dlg", "dlg\\main characters\\jack_tutorial.dlg"));
+    CHECK(dialog_file_matches("*", jack) && !dialog_file_matches("ack_tutorial.dlg", jack) && !dialog_file_matches("therese.dlg", jack));
+    CHECK(reply_prefix_length("\x7f\x7f\x7f  Hello") == 5 && reply_prefix_length("Hello") == 0 && reply_prefix_length(nullptr) == 0);
+    CHECK(reply_prefix_length("\x7f" "Hi") == 1);
+    DialogControl c;
+    BLSE_DialogLine d = {sizeof(BLSE_DialogLine), jack, "npc_V", "jack", 25, 1, "m", "f", 1, nullptr};
+    bool visible; std::string text;
+    auto decide = [&](int line, int reply) { d.line = line; d.is_reply = reply; c.decide(d, visible, text); };
+    CHECK(!c.active());
+    CHECK(c.hide(1, "Jack_Tutorial.dlg", 25, true) && c.active());
+    decide(25, 1); CHECK(!visible && text.empty());
+    decide(25, 0); CHECK(visible);                                                // NPC lines are never hidden
+    decide(26, 1); CHECK(visible);
+    CHECK(c.set_text(1, "jack_tutorial.dlg", 25, "New text"));
+    decide(25, 1); CHECK(!visible && text == "New text");
+    CHECK(c.set_text(2, "*", 25, "Other") );
+    decide(25, 1); CHECK(text == "New text");                                     // the earliest text rule wins
+    CHECK(c.hide(1, "jack_tutorial.dlg", 25, false));
+    decide(25, 1); CHECK(visible && text == "New text");
+    CHECK(c.set_text(1, "jack_tutorial.dlg", 25, nullptr));
+    decide(25, 1); CHECK(visible && text == "Other");
+    c.clear(2);
+    CHECK(!c.active());                                                           // empty rules are removed
+    CHECK(!c.hide(1, "", 3, true) && !c.hide(1, "x.dlg", 0, true) && !c.set_text(1, std::string(260, 'a').c_str(), 3, "t"));
+    CHECK(!c.set_text(1, "x.dlg", 3, std::string(max_dialog_text + 1, 'a').c_str()) && c.set_text(1, "x.dlg", 3, std::string(max_dialog_text, 'a').c_str()));
+    c.clear(1);
+    // Filters run after the rules and see their decision.
+    CHECK(c.add_filter(7, dialog_filter, nullptr) && !c.add_filter(0, dialog_filter, nullptr) && !c.add_filter(7, nullptr, nullptr));
+    c.hide(1, "*", 32, true);
+    decide(30, 1); CHECK(!visible && dialog_filter_calls == 1);
+    decide(31, 0); CHECK(visible && text == "From a plugin");
+    decide(32, 1); CHECK(visible);
+    c.remove_owner(7); c.clear(1);
+    CHECK(!c.active());
+    // blse.hide_dialog_reply / set_dialog_text / clear_dialog_rules
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"b0.5.22", nullptr}, capture);
+        CHECK(mod.install());
+        CHECK(!fake::call("hide_dialog_reply", {fake::str("a.dlg"), fake::integer(3)}) && fake::error == fake::p_runtime_error); fake::ErrClear();
+        mod.set_dialog_control(&c);
+        Object* r = fake::call("hide_dialog_reply", {fake::str("jack_tutorial.dlg"), fake::integer(25)});
+        CHECK(as_int(r) == 1); py::decref(r);
+        decide(25, 1); CHECK(!visible);
+        r = fake::call("set_dialog_text", {fake::str("jack_tutorial.dlg"), fake::integer(26), fake::str("Hi")});
+        CHECK(as_int(r) == 1); py::decref(r);
+        decide(26, 1); CHECK(visible && text == "Hi");
+        r = fake::call("set_dialog_text", {fake::str("jack_tutorial.dlg"), fake::integer(26), (py::incref(api.None), api.None)});
+        CHECK(as_int(r) == 1); py::decref(r);
+        decide(26, 1); CHECK(text.empty());
+        CHECK(!fake::call("hide_dialog_reply", {fake::str("a.dlg"), fake::integer(0)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        c.hide(9, "*", 40, true);
+        r = fake::call("clear_dialog_rules", {}); py::decref(r);
+        decide(25, 1); CHECK(visible);
+        decide(40, 1); CHECK(!visible);                                           // only Python's rules
+        mod.set_dialog_control(nullptr);
+    }
+    fake::reset();
+}
+
+// ---------------------------------------------------------------- crash report
+static std::string crash_text;
+static void __cdecl crash_print(void* file, const char* format, ...) {
+    if (file != reinterpret_cast<void*>(0x1234)) { crash_text += "<wrong file>"; return; }
+    char buffer[1024];
+    va_list ap; va_start(ap, format);
+    vsnprintf(buffer, sizeof(buffer), format, ap);
+    va_end(ap);
+    crash_text += buffer;
+}
+struct CrashProbe { CrashReportInfo info; };
+static void crash_from_handler(const char*, const void*, std::size_t, void* user) {
+    crash_text.clear();
+    write_crash_section(crash_print, reinterpret_cast<void*>(0x1234), static_cast<CrashProbe*>(user)->info, GetCurrentThreadId());
+}
+static void nested_publish(const char*, const void*, std::size_t, void* user) {
+    static_cast<MessageBus*>(user)->publish("test.inner", "", 0);
+}
+// BLSE's own crash log: a real access violation, written from inside the exception filter.
+static std::wstring thread_crash_path;
+static bool thread_crash_written = false;
+static int write_from_filter(EXCEPTION_POINTERS* ex) {
+    thread_crash_written = write_thread_crash_log(ex, thread_crash_path.c_str());
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+static __declspec(noinline) void fault_write() { *static_cast<volatile int*>(nullptr) = 7; }
+static void cause_fault() {
+    __try { fault_write(); } __except (write_from_filter(GetExceptionInformation())) {}
+}
+static std::string read_file(const std::wstring& path) {
+    std::string out;
+    if (FILE* f = _wfopen(path.c_str(), L"rb")) {
+        char buf[4096];
+        std::size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+        fclose(f);
+    }
+    return out;
+}
+static void test_thread_crash_log() {
+    SECTION("thread crash log");
+    thread_crash_path = dir_of_exe() + L"thread_crash_test.log";
+    DeleteFileW(thread_crash_path.c_str());
+    cause_fault();
+    CHECK(thread_crash_written);
+    const std::string t = read_file(thread_crash_path);
+    CHECK(t.find("BLSE crash log") == 0);
+    CHECK(t.find("Exception 0xC0000005 (access violation): writing address 0x00000000") != std::string::npos);
+    CHECK(t.find("unit_tests.exe+0x") != std::string::npos);                      // the faulting module and offset
+    CHECK(t.find("The crash is in the code of the BLSE plugin") == std::string::npos);
+    CHECK(t.find("Registers (") != std::string::npos && t.find("EIP=") != std::string::npos);
+    CHECK(t.find("EIP=") != std::string::npos && t.find("code unit_tests.exe+0x") != std::string::npos); // EIP described as code
+    CHECK(t.find("Objects and text on the stack") != std::string::npos);
+    // What values point to (b0.5.25).
+    {
+        struct Base { virtual ~Base() {} int v = 1; };
+        struct DescribedThing : Base { int w = 2; };
+        static DescribedThing thing;
+        static const char words[] = "hello crash log";
+        char d[160];
+        describe_crash_value(reinterpret_cast<std::uintptr_t>(&thing), d, sizeof(d));
+        CHECK(std::strstr(d, "object of class") && std::strstr(d, "DescribedThing"));
+        describe_crash_value(reinterpret_cast<std::uintptr_t>(words), d, sizeof(d));
+        CHECK(!std::strcmp(d, "text \"hello crash log\""));
+        describe_crash_value(0, d, sizeof(d));
+        CHECK(!d[0]);
+        describe_crash_value(0x1234, d, sizeof(d));
+        CHECK(!d[0]);
+        describe_crash_value(reinterpret_cast<std::uintptr_t>(&test_thread_crash_log), d, sizeof(d));
+        CHECK(std::strstr(d, "code unit_tests.exe+0x") == d);
+        int plain = 5;
+        describe_crash_value(reinterpret_cast<std::uintptr_t>(&plain), d, sizeof(d));
+        CHECK(!d[0]);
+    }
+    CHECK(t.find("[esp+0x") != std::string::npos);                                // return addresses found
+    CHECK(t.find("-----[ BLSE ]-----") != std::string::npos && t.find("Last BLSE log lines:") != std::string::npos);
+    std::string lower = t;
+    for (char& ch : lower) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+    CHECK(t.find("Modules:") != std::string::npos && lower.find("kernel32.dll") != std::string::npos);
+    CHECK(!write_thread_crash_log(nullptr, thread_crash_path.c_str()));
+    DeleteFileW(thread_crash_path.c_str());
+}
+
+static void test_crash_report() {
+    SECTION("crash report");
+    const CrashReportInfo info = {"b0.5.8", "vtmb-test", GetCurrentThreadId()};
+    log::write("crash report probe line");
+    crash_text.clear();
+    write_crash_section(crash_print, reinterpret_cast<void*>(0x1234), info, GetCurrentThreadId());
+    CHECK(crash_text.find("BLSE b0.5.8, build vtmb-test\n") == 0);
+    CHECK(crash_text.find("Crashed on the game's main thread.") != std::string::npos);
+    CHECK(crash_text.find("Map: (no level running)") != std::string::npos);
+    CHECK(crash_text.find("Mod code running: none") != std::string::npos);
+    CHECK(crash_text.find("BLSE events being delivered: none") != std::string::npos);
+    CHECK(crash_text.find("] crash report probe line\n") != std::string::npos);  // recent log lines, with time
+    CHECK(crash_text.find("<wrong file>") == std::string::npos);
+    write_crash_section(nullptr, nullptr, info, 0);                                // no printer: nothing happens
+    crash_text.clear();
+    write_crash_section(crash_print, reinterpret_cast<void*>(0x1234), info, GetCurrentThreadId() + 1);
+    CHECK(crash_text.find("Crashed on another thread") != std::string::npos && crash_text.find("Mod code running: none") != std::string::npos);
+    // While mod code runs inside nested event deliveries.
+    MessageBus bus;
+    CrashProbe probe = {info};
+    bus.subscribe(python_owner, "test.inner", crash_from_handler, &probe);
+    bus.subscribe(7, "test.outer", nested_publish, &bus);
+    bus.publish("test.outer", "", 0);
+    CHECK(crash_text.find("Mod code running: Python") != std::string::npos);
+    CHECK(crash_text.find("BLSE events being delivered (outermost first): test.outer test.inner\n") != std::string::npos);
+    crash_text.clear();
+    write_crash_section(crash_print, reinterpret_cast<void*>(0x1234), info, GetCurrentThreadId());
+    CHECK(crash_text.find("BLSE events being delivered: none") != std::string::npos); // popped again
+    // Plugins are listed with their state (a manager with one healthy and one crashed plugin).
+    {
+        MessageBus b;
+        PluginManager pm(b, count_log, {"b0.5.8", nullptr});
+        CHECK(pm.load(dir_of_exe() + L"hello_plugin.dll") == LoadResult::loaded);
+        CHECK(pm.load(dir_of_exe() + L"crash_load_plugin.dll") == LoadResult::crashed);
+        crash_text.clear();
+        write_crash_section(crash_print, reinterpret_cast<void*>(0x1234), info, GetCurrentThreadId());
+        CHECK(crash_text.find("Plugins:\n  hello_plugin\n  crash_load_plugin (disabled after a crash)\n") != std::string::npos);
+    }
+    crash_text.clear();
+    write_crash_section(crash_print, reinterpret_cast<void*>(0x1234), info, GetCurrentThreadId());
+    CHECK(crash_text.find("Plugins:\n  (none)\n") != std::string::npos);            // managers remove theirs
+    // The log keeps the last 24 lines.
+    for (int i = 0; i < 30; ++i) log::writef("ring %d", i);
+    crash_text.clear();
+    write_crash_section(crash_print, reinterpret_cast<void*>(0x1234), info, GetCurrentThreadId());
+    CHECK(crash_text.find("] ring 5\n") == std::string::npos && crash_text.find("] ring 6\n") != std::string::npos);
+    CHECK(crash_text.find("] ring 29\n") != std::string::npos && crash_text.find("probe line") == std::string::npos);
+    log::close(); // the writes above opened the fallback log; test_log opens its own
+}
+
+// ---------------------------------------------------------------- log
+static void test_log() {
+    SECTION("log");
+    const std::wstring path = dir_of_exe() + L"unit_test.log";
+    DeleteFileW(path.c_str()); DeleteFileW((path + L".old").c_str());
+    log::open(path);
+    CHECK(log::path() == path);
+    log::write("first line");
+    log::writef("number %d", 42);
+    log::close();
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    char buf[256] = {}; DWORD n = 0;
+    CHECK(f != INVALID_HANDLE_VALUE && ReadFile(f, buf, sizeof(buf) - 1, &n, nullptr));
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    CHECK(std::strstr(buf, "] first line\r\n") && std::strstr(buf, "] number 42\r\n"));
+    log::open(path); // reopening rotates the previous file to .old
+    log::close();
+    CHECK(GetFileAttributesW((path + L".old").c_str()) != INVALID_FILE_ATTRIBUTES);
+}
+
+// Mods' conversations (dialog_content.h): parsing, merging, numbering.
+static void test_dialog_content() {
+    SECTION("dialogue content");
+    std::vector<DialogRow> rows;
+    std::string error;
+    const char* dlg =
+        "{\t1\t}{\tHalt! Who goes there?\t}{\tHalt, lady!\t}{\t#\t}{\t}{\t}{\t}{\t}{\t}{\t}{\t}{\t}{\t}\r\n"
+        "{\t2\t}{\tA friend.\t}{\tA friend.\t}{\t5\t}{\tIsClan(pc,\"Brujah\")\t}{\tG.Guard = 1\t}{\t}{\t}{\t}{\t}{\t}{\t}{\tA fiend.\t}\r\n"
+        "{\t3\t}{\t}{\t}{\t#\t}{\t}{\t}{\t}{\t}{\t}{\t}{\t}{\t}{\t}\r\n" // no text: skipped, as the game does
+        "{ 5 }{ Pass. }{ Pass. }{ # }{ }{ }\n";                                // short rows are fine (6 columns)
+    CHECK(parse_dlg_rows(dlg, rows, error) && rows.size() == 3);
+    CHECK(rows.size() == 3 && rows[0].line == 1 && rows[0].next == -1 && rows[0].text[2] == "Halt, lady!");
+    CHECK(rows.size() == 3 && rows[1].next == 5 && rows[1].text[4] == "IsClan(pc,\"Brujah\")" && rows[1].text[5] == "G.Guard = 1" && rows[1].text[12] == "A fiend.");
+    CHECK(rows.size() == 3 && rows[2].line == 5 && rows[2].text[12].empty());
+    CHECK(!parse_dlg_rows("{ 1 }{ a }{ a }{ # }{ }", rows, error));               // 5 columns
+    CHECK(!parse_dlg_rows("{ x }{ a }{ a }{ # }{ }{ }", rows, error));            // bad number
+    CHECK(!parse_dlg_rows("{ 1 }{ a }{ a }{ # }{ }{ }\n{ 1 }{ b }{ b }{ # }{ }{ }", rows, error)); // twice
+    CHECK(!parse_dlg_rows("{ 1 }{ a }{ a }{ # }{ }{ " + std::string(300, 'x') + " }", rows, error)); // the game cuts actions at 255
+    CHECK(!parse_dlg_rows("{ 1 }{ a {b} }{ a }{ # }{ }{ }", rows, error) && !parse_dlg_rows("{ 1 }{ a ", rows, error));
+    CHECK(normalized_dialog_name(" DLG\\Mods\\Guard.DLG ") == "dlg/mods/guard.dlg");
+    CHECK(valid_virtual_dialog_name("blse/mymod/guard.dlg") && !valid_virtual_dialog_name("guard.txt") && !valid_virtual_dialog_name("../x.dlg"));
+
+    DialogContent c;
+    const Owner a = 11, b = 12;
+    CHECK(c.empty());
+    CHECK(c.define(a, "BLSE/Test/Guard.dlg", dlg, error) && c.is_virtual("blse/test/guard.dlg"));
+    CHECK(c.define(b, "blse/test/guard.dlg", dlg, error));                     // another mod: the later one wins (b0.5.48)
+    CHECK(c.define(a, "blse/test/guard.dlg", dlg, error));                     // again: replaced
+    CHECK(!c.define(a, "guard", dlg, error) && !c.define(a, "x.dlg", "", error));
+    DialogBuild v = c.build("blse/test/guard.dlg", {});
+    CHECK(v.is_virtual && v.rows.size() == 3 && v.offers.empty());
+    // Extending a real file: numbers from 10000 on; a clash: the later registration wins (b0.5.48).
+    CHECK(!c.extend(a, "jack.dlg", "{ 50 }{ a }{ a }{ # }{ }{ }", error));
+    CHECK(c.extend(a, "jack.dlg", "{ 10001 }{ Mod line }{ Mod line }{ # }{ }{ }\n{ 10002 }{ Back }{ Back }{ 21 }{ }{ }", error));
+    CHECK(c.extend(b, "main characters/jack.dlg", "{ 10002 }{ Clash }{ Clash }{ 21 }{ }{ }\n{ 20000 }{ Other }{ Other }{ # }{ }{ }", error));
+    CHECK(!c.add_reply(a, "jack.dlg", 21, "{ 1 }{ a }{ a }{ # }{ }{ }", false, error)); // a reply leads to a line
+    CHECK(!c.add_reply(a, "jack.dlg", 0, "{ 1 }{ a }{ a }{ 5 }{ }{ }", false, error));
+    CHECK(c.add_reply(a, "jack.dlg", 21, "{ 1 }{ Tell me more. }{ Tell me more. }{ 10001 }{ }{ }", false, error));
+    CHECK(c.add_reply(b, "JACK.DLG", 21, "{ 1 }{ First! }{ First! }{ 10001 }{ }{ }", true, error));
+    const std::vector<int> jack = {11, 12, 21, 22, 26, 1968};
+    DialogBuild j = c.build("dlg/main characters/jack.dlg", jack);
+    CHECK(!j.is_virtual && j.notes.size() == 1);                                 // 10002 of the second mod
+    // rows: barrier 1969, links 1970 (first) and 1971, then 10001, 10002 (mod b's, the later), 20000 (mod b)
+    CHECK(j.rows.size() == 6 && j.rows[0].line == 1969 && j.rows[0].next == -1 && j.rows[1].line == 1970 && j.rows[2].line == 1971);
+    CHECK(j.rows.size() == 6 && j.rows[1].text[1] == "First!" && j.rows[2].text[1] == "Tell me more." && j.rows[4].text[1] == "Clash" && j.rows[5].line == 20000);
+    CHECK(j.offers.size() == 2 && j.offers[0].reply_line == 1970 && j.offers[0].first && j.offers[1].reply_line == 1971 && j.offers[1].npc_line == 21);
+    CHECK(c.build("dlg/santa monica/therese.dlg", {1, 2}).rows.empty());     // untouched files get nothing
+    c.clear(b);
+    CHECK(c.build("dlg/main characters/jack.dlg", jack).rows.size() == 4 && c.remove_dialog(a, "blse/test/guard.dlg") && !c.is_virtual("blse/test/guard.dlg"));
+    c.clear(a);
+    CHECK(c.empty());
+
+    // The plugin table: the dialogue block (with set_keyvalue) follows the mod folder block.
+    CHECK(offsetof(BLSE_HostAPI, set_keyvalue) == offsetof(BLSE_HostAPI, add_dialog) + 3 * sizeof(void*) &&
+          offsetof(BLSE_HostAPI, set_companion) == offsetof(BLSE_HostAPI, set_keyvalue) + sizeof(void*));
+    CHECK(!set_keyvalue(1, "targetname", "x") && !set_keyvalue(1, "bad key", "x")); // no level in tests
+}
+
+// the same reply or nodes registered again by one mod are kept once.
+static void test_dialog_content_again() {
+    SECTION("dialogue content registered again");
+    DialogContent c;
+    std::string error;
+    const Owner a = 21, b = 22;
+    const char* reply = "{ 1 }{ Again? }{ Again? }{ 10001 }{ }{ }";
+    const char* nodes = "{ 10001 }{ Mod line }{ Mod line }{ # }{ }{ }";
+    for (int i = 0; i < 3; ++i) CHECK(c.add_reply(a, "jack.dlg", 21, reply, false, error) && c.extend(a, "jack.dlg", nodes, error));
+    CHECK(c.add_reply(b, "jack.dlg", 21, reply, false, error));                 // another mod: its own link
+    CHECK(c.add_reply(a, "jack.dlg", 21, reply, true, error));                  // first=1 is another registration
+    const DialogBuild j = c.build("dlg/main characters/jack.dlg", {11, 21, 22});
+    CHECK(j.offers.size() == 3 && j.notes.empty()); // a's link (first and not), b's link; 10001 once, no clash note
+    c.clear(a);
+    c.clear(b);
+    CHECK(c.empty());
+}
+
+// Animation (b0.5.49): the pure parts; the game functions are unavailable in tests.
+void test_animation() {
+    SECTION("animation: options, rules, sequence tables, refusals without the game");
+    bool ok = false;
+    CHECK(parse_animation_options("loop still", ok) == (anim_loop | anim_still) && ok);
+    CHECK(parse_animation_options("", ok) == 0 && ok && parse_animation_options(nullptr, ok) == 0 && ok);
+    CHECK(parse_animation_options("LOOP,once", ok) == 0 && ok);
+    parse_animation_options("loop dance", ok);
+    CHECK(!ok);
+    const std::vector<std::string> seqs = split_sequences(" walk_a, walk_b  walk_c;");
+    CHECK(seqs.size() == 3 && seqs[0] == "walk_a" && seqs[2] == "walk_c" && split_sequences(nullptr).empty());
+
+    std::vector<AnimationRule> rules(5);
+    rules[0].who = "#1234"; rules[0].activity = 9;
+    rules[1].who = "model:Prostitute/"; rules[1].activity = 9;
+    rules[2].who = "npc_VPedestrian"; rules[2].activity = 9;
+    rules[3].who = "Bob"; rules[3].activity = 1;
+    rules[4].who = "*"; rules[4].activity = 19;
+    const char* model = "character/npc/common/prostitute/prostitute_1/prostitute_1.mdl";
+    CHECK(match_animation_rule(rules, 9, 9, 1234, "npc_VPedestrian", "", model) == &rules[0]);   // one entity first
+    CHECK(match_animation_rule(rules, 9, 9, 99, "npc_VPedestrian", "", model) == &rules[1]);     // then the model
+    CHECK(match_animation_rule(rules, 9, 9, 99, "NPC_VPEDESTRIAN", "", "x.mdl") == &rules[2]);   // class, any case
+    CHECK(match_animation_rule(rules, 9, 9, 99, "npc_VCop", "", "x.mdl") == nullptr);
+    CHECK(match_animation_rule(rules, 2, 1, 99, "npc_VCop", "bob", nullptr) == &rules[3]);        // translated activity, name
+    CHECK(match_animation_rule(rules, 19, 300, 5, "", "", nullptr) == &rules[4]);
+    CHECK(match_animation_rule(rules, 1, 1, 5, "x", "", nullptr) == nullptr);
+
+    // A studiohdr with three own sequences, then one with included models.
+    std::vector<unsigned char> hdr(0x4000, 0);
+    auto put = [&](std::size_t o, int v) { std::memcpy(&hdr[o], &v, 4); };
+    put(0x110, 3);
+    put(0x114, 0x400);
+    const char* names[3] = {"idle", "walk_injured", "dance"};
+    for (int i = 0; i < 3; ++i) {
+        const std::size_t d = 0x400 + static_cast<std::size_t>(i) * 0x2fc;
+        put(d, 0x200); put(d + 4, 0x220); put(d + 8, i == 2 ? 1 : 0); put(d + 12, -1);
+        strcpy_s(reinterpret_cast<char*>(&hdr[d + 0x200]), 32, names[i]);
+        strcpy_s(reinterpret_cast<char*>(&hdr[d + 0x220]), 32, i == 2 ? "ACT_DANCE" : "ACT_IDLE");
+    }
+    CHECK(header_sequence_count(hdr.data()) == 3 && header_sequence_count(nullptr) == -1);
+    std::string name, act;
+    int flags = 0;
+    CHECK(header_sequence(hdr.data(), 2, name, act, flags) && name == "dance" && act == "ACT_DANCE" && flags == 1);
+    CHECK(header_sequence(hdr.data(), 1, name, act, flags) && name == "walk_injured" && flags == 0);
+    CHECK(!header_sequence(hdr.data(), 3, name, act, flags) && !header_sequence(hdr.data(), -1, name, act, flags));
+    put(0x194, 2);
+    put(0x198, 0x3000);
+    put(0x3000 + 0x74 + 8, 5); put(0x3000 + 0x74 + 0xc, 7);       // the last include: sequences 5..11
+    CHECK(header_sequence_count(hdr.data()) == 12);
+    put(0x3000 + 0x74 + 8, 0x7fffffff); put(0x3000 + 0x74 + 0xc, 0); // as in the file, before the game loads it
+    CHECK(header_sequence_count(hdr.data()) == -1);
+
+    // Nothing works without the game; nothing is hooked.
+    CHECK(!animation_available() && !play_animation(2, "idle", 1.0f, 0) && !stop_animation(2) && lookup_sequence(2, "idle") == -1);
+    AnimationState state;
+    std::vector<SequenceInfo> list;
+    CHECK(!animation_state(2, state) && !list_sequences(2, list) && activity_id("ACT_WALK") == -1 && activity_name(9).empty());
+    CHECK(!set_animation_rule(python_owner, "*", "ACT_WALK", "walk_injured") && animation_rules().empty());
+    animation_tick();
+    animation_remove_owner(python_owner);
+
+    // The plugin table: the animation block follows mod_info.
+    CHECK(offsetof(BLSE_HostAPI, list_sequences) == offsetof(BLSE_HostAPI, hud_font) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, activity_name) == offsetof(BLSE_HostAPI, list_sequences) + 8 * sizeof(void*) &&
+          offsetof(BLSE_HostAPI, screen_size) == offsetof(BLSE_HostAPI, activity_name) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, set_chargen_clan_rule) == offsetof(BLSE_HostAPI, screen_size) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, add_chargen_clan_filter) == offsetof(BLSE_HostAPI, set_chargen_clan_rule) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, set_button_sound) == offsetof(BLSE_HostAPI, add_chargen_clan_filter) + sizeof(void*));
+    // b0.5.49: drawing with Direct3D 9 follows the menu sounds.
+    CHECK(offsetof(BLSE_HostAPI, add_draw_callback) == offsetof(BLSE_HostAPI, play_ui_sound) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, remove_draw_callback) == offsetof(BLSE_HostAPI, add_draw_callback) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, d3d9_device) == offsetof(BLSE_HostAPI, remove_draw_callback) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, add_device_callback) == offsetof(BLSE_HostAPI, d3d9_device) + sizeof(void*));
+    // animations added to models follow the drawing functions.
+    CHECK(offsetof(BLSE_HostAPI, add_model_animations) == offsetof(BLSE_HostAPI, add_device_callback) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, model_animations) == offsetof(BLSE_HostAPI, add_model_animations) + sizeof(void*));
+    // New item classes follow the model animations.
+    CHECK(offsetof(BLSE_HostAPI, add_item_class) == offsetof(BLSE_HostAPI, model_animations) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, item_classes) == offsetof(BLSE_HostAPI, add_item_class) + sizeof(void*) &&
+          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, item_classes) + sizeof(void*));
+    {
+        // b0.5.49: clan rules while a character is made; the later rule for a clan wins.
+        std::vector<ChargenClanRule> rules(3);
+        rules[0].owner = 1; rules[0].clan = "Brujah"; rules[0].replacement = "Gangrel";
+        rules[1].owner = 2; rules[1].clan = "brujah"; rules[1].replacement = "Toreador";
+        rules[2].owner = 2; rules[2].clan = "Malkavian"; rules[2].block = true;
+        CHECK(apply_chargen_clan_rules(rules, "BRUJAH") == "Toreador" && apply_chargen_clan_rules(rules, "Malkavian") == "-" &&
+              apply_chargen_clan_rules(rules, "Ventrue").empty());
+        CHECK(apply_chargen_clan_rules(rules, "Player_Brujah") == "Toreador" && apply_chargen_clan_rules(rules, "Player_Malkavian") == "-" &&
+              clan_name_matches("player_brujah", "Player_Brujah") && !clan_name_matches("Bru", "Player_Brujah") && !clan_name_matches("", "x"));
+        CHECK(clan_step(3, 2, 7) == 1 && clan_step(1, 2, 7) == -1 && clan_step(0, 6, 7) == 1 && clan_step(6, 0, 7) == -1 &&
+              clan_step(4, 2, 7) == 0 && clan_step(3, -1, 7) == 0);
+        // Shared schedules: the name table's index 43 (SCHED_DIE_RAGDOLL) is number 44, index 44
+        // (SCHED_WAIT_FOR_SCRIPT) number 45; only the base schedules (indexes 0..66) are used.
+        CHECK(shared_schedule_number(0) == 0 && shared_schedule_number(2) == 2 && shared_schedule_number(3) == 4 &&
+              shared_schedule_number(43) == 44 && shared_schedule_number(44) == 45 && shared_schedule_number(66) == 67 &&
+              shared_schedule_number(67) == -1 && shared_schedule_number(-1) == -1);
+        CHECK(set_chargen_clan_rule(7, "Brujah", "Gangrel") && set_chargen_clan_rule(7, "Nosferatu", nullptr) &&
+              set_chargen_clan_rule(7, "Brujah", "") && !set_chargen_clan_rule(7, "", "Gangrel") && !set_chargen_clan_rule(7, nullptr, nullptr));
+        chargen_remove_owner(7);
+    }
+    {
+        // the sheet keeps its creating mode after Cancel, so no
+        // creation starts in a game loaded from a save; a fresh map start (New Game, the menu, `map`)
+        // allows it again, a level change keeps what the game was.
+        CHECK(chargen_game_from_save(false, true, false) && chargen_game_from_save(true, false, true) &&
+              !chargen_game_from_save(false, false, true) && !chargen_game_from_save(true, false, false));
+        CHECK(chargen_may_start(1, false, false) && !chargen_may_start(1, false, true) && !chargen_may_start(0, false, false) &&
+              !chargen_may_start(1, true, false));
+        // Arrows counted in the ring of player clans: the wrap from the last to the first is one step.
+        CHECK(clan_step(0, 6, 7) == 1 && clan_step(6, 0, 7) == -1 && clan_step(0, 1, 2) == 0);
+        const std::size_t r = chargen_rule_count();
+        CHECK(set_chargen_clan_rule(9, "Brujah", nullptr) && set_chargen_clan_rule(9, "brujah", "Gangrel") && chargen_rule_count() == r + 1);
+        chargen_remove_owner(9);
+        CHECK(chargen_rule_count() == r);
+    }
+    CHECK(std::strcmp(BLSE_MSG_ANIM_STARTED, "blse.anim_started") == 0 && std::strcmp(BLSE_MSG_ANIM_ENDED, "blse.anim_ended") == 0);
+}
+
+// menu sounds' rules (matching, conflicts, owners) and the plugin table; nothing is attached
+// without the game.
+static void test_menu_sounds() {
+    std::printf("[menu sounds: rules, conflicts, owners]\n");
+    // The plugin table: the menu sounds block ends it.
+    CHECK(offsetof(BLSE_HostAPI, set_button_sound) == offsetof(BLSE_HostAPI, add_chargen_clan_filter) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, clear_button_sounds) == offsetof(BLSE_HostAPI, set_button_sound) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, play_ui_sound) == offsetof(BLSE_HostAPI, clear_button_sounds) + sizeof(void*));
+    CHECK(std::strcmp(BLSE_MSG_MENU_HOVER, "blse.menu_hover") == 0);
+
+    // Kinds.
+    ButtonEvent e = ButtonEvent::click;
+    CHECK(button_event_from_name("HOVER", e) && e == ButtonEvent::hover && button_event_from_name("leave", e) && e == ButtonEvent::leave &&
+          button_event_from_name("press", e) && e == ButtonEvent::press && button_event_from_name("click", e) && e == ButtonEvent::click);
+    CHECK(!button_event_from_name("release", e) && !button_event_from_name("", e) && !button_event_from_name(nullptr, e));
+    CHECK(std::strcmp(button_event_name(ButtonEvent::hover), "hover") == 0 && std::strcmp(button_event_name(ButtonEvent::click), "click") == 0);
+
+    // Button patterns: the whole path, or (without '/') the button's own name; '*' crosses '/'.
+    CHECK(button_pattern_matches("Panel/LoadGame", "Panel/LoadGame") && button_pattern_matches("loadgame", "Panel/LoadGame") &&
+          button_pattern_matches("Load*", "Panel/LoadGame") && button_pattern_matches("*", "a/b/c") && button_pattern_matches("Panel/*", "Panel/x/y") &&
+          button_pattern_matches("#?", "Sheet/#3") && button_pattern_matches("Load????", "Panel/LoadGame"));
+    CHECK(!button_pattern_matches("Panel", "Panel/LoadGame") && !button_pattern_matches("Other/LoadGame", "Panel/LoadGame") &&
+          !button_pattern_matches("", "x") && !button_pattern_matches("Load", "Panel/LoadGame") && !button_pattern_matches("x/Load*", "Panel/LoadGame"));
+
+    // Conflicts: an exact button beats a wildcard (whenever it was set); among equals the later wins.
+    auto rule = [](Owner o, const char* screen, const char* button, ButtonEvent k, const char* file) {
+        ButtonSoundRule r;
+        r.owner = o; r.screen = screen; r.button = button; r.kind = k; r.file = file;
+        return r;
+    };
+    std::vector<ButtonSoundRule> v;
+    v.push_back(rule(1, "game_menu", "LoadGame", ButtonEvent::hover, "exact_early.wav"));
+    v.push_back(rule(2, "*", "*", ButtonEvent::hover, "any.wav"));
+    v.push_back(rule(2, "game_menu", "*", ButtonEvent::hover, "menu_any.wav"));
+    v.push_back(rule(3, "game_menu", "*", ButtonEvent::click, "click.wav"));
+    ButtonPlaces load = {{"game_menu", "Panel/LoadGame"}};
+    ButtonPlaces quit = {{"game_menu", "Panel/Quit"}};
+    ButtonPlaces opt = {{"options", "Sheet/OK"}};
+    CHECK(best_button_sound(v, load, ButtonEvent::hover) == 0);    // exact, set first
+    CHECK(best_button_sound(v, quit, ButtonEvent::hover) == 2);    // the later of two wildcards
+    CHECK(best_button_sound(v, opt, ButtonEvent::hover) == 1);     // only '*' matches that screen
+    CHECK(best_button_sound(v, load, ButtonEvent::click) == 3 && best_button_sound(v, opt, ButtonEvent::click) == -1);
+    CHECK(best_button_sound(v, load, ButtonEvent::leave) == -1 && best_button_sound(v, ButtonPlaces(), ButtonEvent::hover) == -1);
+    v.push_back(rule(4, "GAME_MENU", "panel/loadgame", ButtonEvent::hover, "exact_late.wav"));
+    CHECK(best_button_sound(v, load, ButtonEvent::hover) == 4);    // two exact rules: the later
+    v.push_back(rule(5, "game_menu", "Load*", ButtonEvent::hover, "wild_late.wav"));
+    CHECK(best_button_sound(v, load, ButtonEvent::hover) == 4);    // a later wildcard does not beat it
+    // A button in two open screens (the journal, a tab of the character screen): either place.
+    ButtonPlaces tab = {{"journal", "List/Quest1"}, {"character", "Tabs/QuestLogPanel/List/Quest1"}};
+    std::vector<ButtonSoundRule> w;
+    w.push_back(rule(1, "character", "Quest*", ButtonEvent::press, "a.wav"));
+    CHECK(best_button_sound(w, tab, ButtonEvent::press) == 0);
+
+    // The stored rules: replaced (and made the latest) when set again, removed with '', per owner.
+    const Owner a = 9001, b = 9002;
+    CHECK(!button_sounds_exist() && button_sounds().empty());
+    const unsigned g = button_sounds_generation();
+    CHECK(set_button_sound(a, "game_menu", "*", "hover", "a1.wav", 0.5f, 100) && button_sounds_exist() && button_sounds_generation() != g);
+    CHECK(set_button_sound(b, "game_menu", "*", "hover", "b1.wav", 2.0f, 999));
+    std::string file;
+    float volume = 0;
+    int pitch = 0;
+    CHECK(button_sound_for(quit, ButtonEvent::hover, file, volume, pitch) && file == "b1.wav" && volume == 1.0f && pitch == 255);
+    CHECK(set_button_sound(a, "GAME_MENU", "*", "hover", "a2.wav", -1.0f, 0)); // a's rule again: now the latest
+    CHECK(button_sound_for(quit, ButtonEvent::hover, file, volume, pitch) && file == "a2.wav" && volume == 0.0f && pitch == 1);
+    CHECK(button_sounds().size() == 2 && button_sounds("game_menu").size() == 2 && button_sounds("options").empty());
+    CHECK(button_screen_named("game_menu") && !button_screen_named("options") && !button_screen_named(nullptr));
+    CHECK(button_named(quit) && !button_named(opt));
+    CHECK(set_button_sound(a, "game_menu", "*", "hover", "", 1.0f, 100) && button_sounds().size() == 1); // '' removes
+    CHECK(button_sound_for(quit, ButtonEvent::hover, file, volume, pitch) && file == "b1.wav");
+    CHECK(!set_button_sound(a, "", "*", "hover", "x.wav", 1, 100) && !set_button_sound(a, "s", "", "hover", "x.wav", 1, 100) &&
+          !set_button_sound(a, "s", "b", "release", "x.wav", 1, 100) && !set_button_sound(a, "s", "b", "hover", nullptr, 1, 100) &&
+          !set_button_sound(a, nullptr, "b", "hover", "x.wav", 1, 100) && !set_button_sound(a, "s", "b", "hover", std::string(300, 'x').c_str(), 1, 100) &&
+          !set_button_sound(a, std::string(256, 's').c_str(), "b", "hover", "x.wav", 1, 100));
+    CHECK(set_button_sound(a, "options", "OK", "click", "ok.wav", 1, 100) && button_sounds().size() == 2);
+    {
+        float nan = std::numeric_limits<float>::quiet_NaN();
+        CHECK(set_button_sound(a, "options", "Cancel", "click", "c.wav", nan, 100));
+        const auto all = button_sounds();
+        CHECK(all.size() == 3 && all.back().volume == 0.0f && all.back().owner == a && all.back().kind == ButtonEvent::click);
+    }
+    clear_button_sounds(a);
+    CHECK(button_sounds().size() == 1 && button_sounds()[0].owner == b);
+    clear_button_sounds(b);
+    CHECK(!button_sounds_exist() && button_sounds().empty() && !button_sound_for(quit, ButtonEvent::hover, file, volume, pitch));
+    // At most 512 rules.
+    int stored = 0;
+    for (int i = 0; i < 512; ++i) stored += set_button_sound(a, "s", ("b" + std::to_string(i)).c_str(), "hover", "x.wav", 1, 100) ? 1 : 0;
+    CHECK(stored == 512);
+    CHECK(!set_button_sound(a, "s", "one_more", "hover", "x.wav", 1, 100) && button_sounds().size() == 512);
+    CHECK(set_button_sound(a, "s", "b0", "hover", "y.wav", 1, 100)); // replacing one still works at the limit
+    clear_button_sounds(a);
+    CHECK(button_sounds().empty());
+
+    // Without the game: no sound, no swaps.
+    CHECK(!play_ui_sound("interface/mm_click_on.wav", 1.0f, 100) && !ui_sound_uses_ambient());
+
+    // the Python functions (argument forms, the list, None removes, gone at an engine restart).
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus pybus;
+    {
+        PythonModule mod(api, pybus, {"b0.5.49", nullptr}, count_log);
+        CHECK(mod.install());
+        CHECK(set_button_sound(b, "options", "*", "click", "other.wav", 1, 100)); // another mod's rule
+        Object* r = fake::call("set_button_sound", {fake::str("game_menu"), fake::str("BTN_*"), fake::str("hover"), fake::str("ui/h.wav")});
+        CHECK(as_int(r) == 1); py::decref(r);
+        r = fake::call("set_button_sound", {fake::str("game_menu"), fake::str("Quit"), fake::str("click"), fake::str("ui/q.wav"), fake::real(0.25), fake::integer(90)});
+        CHECK(as_int(r) == 1); py::decref(r);
+        r = fake::call("set_button_sound", {fake::str("game_menu"), fake::str("Quit"), fake::str("release"), fake::str("ui/q.wav")});
+        CHECK(as_int(r) == 0); py::decref(r); // not a kind
+        r = fake::call("button_sounds", {});
+        CHECK(r && fake::as(r)->items.size() == 3);
+        if (r && fake::as(r)->items.size() == 3) {
+            const auto* other = fake::as(fake::as(r)->items[0]);
+            const auto* quit_rule = fake::as(fake::as(r)->items[2]);
+            CHECK(other->items.size() == 7 && fake::as(other->items[6])->i == 0 && fake::as(other->items[3])->s == "other.wav");
+            CHECK(quit_rule->items.size() == 7 && fake::as(quit_rule->items[0])->s == "game_menu" && fake::as(quit_rule->items[1])->s == "Quit" &&
+                  fake::as(quit_rule->items[2])->s == "click" && fake::as(quit_rule->items[4])->f == 0.25 && fake::as(quit_rule->items[5])->i == 90 &&
+                  fake::as(quit_rule->items[6])->i == 1);
+        }
+        py::decref(r);
+        r = fake::call("button_sounds", {fake::str("options")});
+        CHECK(r && fake::as(r)->items.size() == 1); py::decref(r);
+        r = fake::call("set_button_sound", {fake::str("game_menu"), fake::str("Quit"), fake::str("click"), &fake::none_obj});
+        CHECK(as_int(r) == 1 && button_sounds().size() == 2); py::decref(r); // None removes
+        r = fake::call("play_ui_sound", {fake::str("ui/q.wav")});
+        CHECK(as_int(r) == 0); py::decref(r); // no game
+        fake::modules.clear(); // the game drops sys.modules at an engine restart
+        CHECK(mod.reinstall_after_restart() && button_sounds().size() == 1 && button_sounds()[0].owner == b); // Python's rules go
+    }
+    clear_button_sounds(b);
+    CHECK(button_sounds().empty());
+}
+
+// a small synthetic version 2531 studio file: 3 bones, 2 own sequences, `includes` include
+// entries (each with its bone table), strings at the end.
+namespace {
+void put_i32(std::vector<unsigned char>& f, std::size_t o, int v) { std::memcpy(&f[o], &v, 4); }
+int get_i32(const std::vector<unsigned char>& f, std::size_t o) { int v; std::memcpy(&v, &f[o], 4); return v; }
+std::size_t put_text(std::vector<unsigned char>& f, const char* text) {
+    const std::size_t at = f.size();
+    f.insert(f.end(), text, text + std::strlen(text) + 1);
+    return at;
+}
+std::string text_at(const std::vector<unsigned char>& f, std::size_t at) { return reinterpret_cast<const char*>(&f[at]); }
+std::vector<unsigned char> synthetic_model(int includes) {
+    std::vector<unsigned char> f(0x19c, 0);
+    std::memcpy(&f[0], "IDST", 4);
+    put_i32(f, 4, 2531);
+    put_i32(f, 8, 0x12345678); // checksum
+    std::memcpy(&f[0xc], "character/test/test.mdl", 24);
+    put_i32(f, 0xf0, 3);
+    const std::size_t seqs = f.size();
+    f.resize(seqs + 2 * 0x2fc, 0);
+    const std::size_t inc = f.size();
+    f.resize(inc + static_cast<std::size_t>(includes) * 0x74, 0);
+    const std::size_t tables = f.size();
+    f.resize(tables + static_cast<std::size_t>(includes) * 3 * 0x38, 0x11);
+    const char* names[2] = {"Idle", "Walk"};
+    const std::size_t act = put_text(f, "ACT_IDLE");
+    for (int k = 0; k < 2; ++k) {
+        const std::size_t d = seqs + static_cast<std::size_t>(k) * 0x2fc;
+        const std::size_t n = put_text(f, names[k]);
+        put_i32(f, d, static_cast<int>(n - d));
+        put_i32(f, d + 4, static_cast<int>(act - d));
+        put_i32(f, d + 0xc, 5);
+        put_i32(f, d + 0x10, 1);
+    }
+    for (int k = 0; k < includes; ++k) {
+        const std::size_t e = inc + static_cast<std::size_t>(k) * 0x74;
+        const std::size_t p = put_text(f, k == 0 ? "models/character/shared/male/npc_allsequences.mdl" : "models/character/shared/male/frenzy.mdl");
+        put_i32(f, e, static_cast<int>(p - e));
+        put_i32(f, e + 8, 0x7fffffff);
+        put_i32(f, e + 0x10, static_cast<int>(tables + static_cast<std::size_t>(k) * 3 * 0x38 - e));
+        for (std::size_t j = 0x14; j < 0x74; ++j) f[e + j] = 0xff;
+    }
+    while (f.size() % 4) f.push_back(0);
+    put_i32(f, 0x110, 2);
+    put_i32(f, 0x114, static_cast<int>(seqs));
+    put_i32(f, 0x194, includes);
+    put_i32(f, 0x198, includes ? static_cast<int>(inc) : 0);
+    put_i32(f, 0x8c, static_cast<int>(f.size()));
+    return f;
+}
+std::string* model_anims_sink = nullptr;
+}
+
+// New item classes from mods: the pure parts and the registry.
+void test_item_classes() {
+    std::string n;
+    CHECK(valid_item_class_name("item_w_MyMod_Sword", n) && n == "item_w_mymod_sword");
+    CHECK(!valid_item_class_name("item_", n) && !valid_item_class_name("npc_sword", n) && !valid_item_class_name("item_w sword", n) &&
+          !valid_item_class_name("item_w-sword", n) && !valid_item_class_name(nullptr, n) && n.empty());
+    CHECK(valid_item_class_name(std::string("item_" + std::string(58, 'a')).c_str(), n) &&
+          !valid_item_class_name(std::string("item_" + std::string(59, 'a')).c_str(), n));
+    // The katana's create function as vampire.dll has it (rva 0x3e62d0).
+    const unsigned char katana[52] = {0x56, 0x68, 0x10, 0x09, 0x00, 0x00, 0xE8, 0xAE, 0x78, 0xC2, 0xFF, 0x8B, 0xF0, 0x83, 0xC4, 0x04, 0x85, 0xF6,
+                                      0x74, 0x20, 0x8B, 0xCE, 0xE8, 0x71, 0x32, 0xC2, 0xFF, 0xC7, 0x06, 0xE4, 0x73, 0x4D, 0x10, 0x8B, 0x06, 0x68,
+                                      0x68, 0x76, 0x58, 0x10, 0x8B, 0xCE, 0xFF, 0x90, 0xA8, 0x01, 0x00, 0x00, 0x8B, 0xC6, 0x5E, 0xC3};
+    CreateShape c;
+    CHECK(parse_create_function(katana, sizeof(katana), 0x103e62d0, c) && c.size == 0x910 && c.allocator == 0x1000db89 &&
+          c.constructor == 0x1000955c && c.vtable == 0x104d73e4 && c.name == 0x10587668);
+    unsigned char changed[52];
+    std::memcpy(changed, katana, sizeof(changed));
+    changed[44] = 0xAC; // another vtable slot than PostConstructor
+    CHECK(!parse_create_function(changed, sizeof(changed), 0x103e62d0, c) && c.size == 0);
+    CHECK(!parse_create_function(katana, 51, 0x103e62d0, c) && !parse_create_function(nullptr, 52, 0, c));
+    std::memcpy(changed, katana, sizeof(changed));
+    changed[2] = 0x10; changed[3] = 0x00; // size 0x10: no entity
+    CHECK(!parse_create_function(changed, sizeof(changed), 0x103e62d0, c));
+    // blse/items.txt
+    std::vector<std::string> errors;
+    const auto lines = parse_item_class_list("\xEF\xBB\xBF# new weapons\r\nitem_w_mymod_sword item_w_katana // a sword\r\n\r\n"
+                                             "ITEM_G_MYMOD_PACK, item_g_bloodpack\nitem_w_x\nsword item_w_katana\nitem_w_aaa item_w_aaa\n"
+                                             "item_w_bbb item_w_katana extra\n", errors);
+    CHECK(lines.size() == 2 && lines[0].classname == "item_w_mymod_sword" && lines[0].template_class == "item_w_katana" &&
+          lines[1].classname == "item_g_mymod_pack" && lines[1].template_class == "item_g_bloodpack");
+    CHECK(errors.size() == 4 && errors[0].find("line 5:") == 0 && errors[1].find("line 6:") == 0 && errors[2].find("line 7:") == 0 &&
+          errors[3].find("line 8:") == 0);
+    // a template registered after the class that names it (resolved at init): followed to the
+    // game's class, also over several steps; a loop ends on a registered name.
+    {
+        std::vector<ItemClassRegistration> regs(4);
+        regs[0].classname = "item_w_a"; regs[0].template_class = "item_w_b";
+        regs[1].classname = "item_w_b"; regs[1].template_class = "item_w_c";
+        regs[2].classname = "item_w_c"; regs[2].template_class = "item_w_katana";
+        regs[3].classname = "item_w_loop"; regs[3].template_class = "item_w_loop";
+        CHECK(final_item_template(regs, "item_w_b") == "item_w_katana" && final_item_template(regs, "item_w_knife") == "item_w_knife" &&
+              final_item_template(regs, "item_w_loop") == "item_w_loop");
+    }
+    // The registry before vampire.dll is known (tests): kept, checked at init.
+    const std::size_t before = item_class_registrations().size();
+    std::string why;
+    CHECK(add_item_class(77, "item_w_test_blade", "item_w_katana", "test", &why) == 1);
+    CHECK(add_item_class(77, "item_w_test_blade", "item_w_knife", "test2", &why) == 1); // the later registration wins
+    CHECK(add_item_class(77, "item_w_test_axe", "item_w_test_blade", "test", &why) == 1 && item_class_template("item_w_test_axe") == "item_w_knife");
+    CHECK(add_item_class(77, "sword", "item_w_katana", "test", &why) == 0 && !why.empty());
+    CHECK(add_item_class(77, "item_w_test_c", "item_w_test_c", "test", &why) == 0);
+    CHECK(item_class_registrations().size() == before + 2 && item_class_template("ITEM_W_TEST_BLADE") == "item_w_knife" &&
+          item_class_template("item_w_nothing").empty());
+    CHECK(item_classes_report().find("item_w_test_blade\titem_w_knife\ttest2\t0\n") != std::string::npos && !item_classes_available());
+    std::string printed;
+    static std::string* sink = nullptr;
+    sink = &printed;
+    item_classes_console([](const char* t) { *sink += t; });
+    CHECK(printed.find("item_w_test_axe as item_w_knife (test), 0 created") != std::string::npos && printed.find("2 new item class(es)") != std::string::npos);
+    item_classes_remove_owner(77);
+    CHECK(item_class_registrations().size() == before);
+    // A class from a mod folder's blse/items.txt (BLSE's own owner) stays when a script registers it
+    // again and then goes away; a script's own class goes with it.
+    CHECK(add_item_class(internal_owner, "item_w_test_mod", "item_w_katana", "mod test", &why) == 1);
+    CHECK(add_item_class(python_owner, "item_w_test_mod", "item_w_knife", "python", &why) == 1);
+    CHECK(add_item_class(python_owner, "item_w_test_script", "item_w_katana", "python", &why) == 1);
+    item_classes_remove_owner(python_owner);
+    CHECK(item_class_registrations().size() == before + 1 && item_class_template("item_w_test_mod") == "item_w_knife" &&
+          item_class_template("item_w_test_script").empty());
+    item_classes_remove_owner(internal_owner);
+    CHECK(item_class_registrations().size() == before);
+}
+
+void test_model_anims() {
+    // Paths: one spelling per model.
+    std::string key;
+    CHECK(normalize_model_path("Models\\Character\\Shared\\Male\\NPC_AllSequences.MDL", key) && key == "models/character/shared/male/npc_allsequences.mdl");
+    CHECK(normalize_model_path("character/x.mdl", key) && key == "models/character/x.mdl");
+    CHECK(normalize_model_path("./models//mymod/a.mdl", key) && key == "models/mymod/a.mdl");
+    CHECK(!normalize_model_path("models/x.txt", key) && !normalize_model_path("../x.mdl", key) && !normalize_model_path("C:/x.mdl", key) &&
+          !normalize_model_path("", key) && !normalize_model_path(nullptr, key) && !normalize_model_path(".mdl", key));
+    CHECK(is_shared_folder("models/character/shared/female/frenzy.mdl") && !is_shared_folder("models/character/npc/x.mdl"));
+
+    // The rewriter: two includes added, one sequence hidden.
+    const std::vector<unsigned char> base = synthetic_model(1);
+    std::vector<std::string> inc, names;
+    CHECK(studio_includes(base.data(), base.size(), inc) && inc.size() == 1 && inc[0] == "models/character/shared/male/npc_allsequences.mdl");
+    CHECK(studio_sequence_names(base.data(), base.size(), names) && names.size() == 2 && names[1] == "Walk");
+    std::vector<unsigned char> out;
+    std::vector<std::string> hidden;
+    std::string error;
+    const std::vector<std::string> add = {"models/mymod/a.mdl", "models/mymod/b.mdl"};
+    CHECK(rewrite_studio_file(base.data(), base.size(), add, {"walk"}, out, &hidden, &error));
+    const std::size_t old_len = base.size();
+    CHECK(!out.empty() && static_cast<std::size_t>(get_i32(out, 0x8c)) == out.size() && out.size() % 4 == 0 && out.size() > old_len);
+    CHECK(get_i32(out, 8) == 0x12345678 && get_i32(out, 4) == 2531 && get_i32(out, 0x194) == 3);
+    const std::size_t array = static_cast<std::size_t>(get_i32(out, 0x198));
+    CHECK(array >= old_len && array % 4 == 0 && array + 3 * 0x74 <= out.size());
+    // The old entry, moved: its path and bone table are the same as before.
+    const std::size_t old_entry = static_cast<std::size_t>(get_i32(base, 0x198));
+    const std::size_t old_table = old_entry + get_i32(base, old_entry + 0x10);
+    CHECK(text_at(out, array + get_i32(out, array)) == "models/character/shared/male/npc_allsequences.mdl" &&
+          array + get_i32(out, array + 0x10) == old_table && get_i32(out, array + 8) == 0x7fffffff && out[array + 0x14] == 0xff);
+    // The new entries: path, first sequence 0x7fffffff, count 0, -1 fill, a bone table each.
+    std::size_t tables[2] = {};
+    for (int k = 0; k < 2; ++k) {
+        const std::size_t e = array + static_cast<std::size_t>(k + 1) * 0x74;
+        CHECK(text_at(out, e + get_i32(out, e)) == add[static_cast<std::size_t>(k)]);
+        CHECK(get_i32(out, e + 4) == 0 && get_i32(out, e + 8) == 0x7fffffff && get_i32(out, e + 0xc) == 0);
+        bool filled = true;
+        for (std::size_t j = 0x14; j < 0x74; ++j) filled = filled && out[e + j] == 0xff;
+        CHECK(filled);
+        tables[k] = e + static_cast<std::size_t>(get_i32(out, e + 0x10));
+        CHECK(tables[k] >= array + 3 * 0x74 && tables[k] + 3 * 0x38 <= out.size());
+        const unsigned char first[8] = {0xff, 0xff, 0, 0, 0xff, 0xff, 0xff, 0xff};
+        bool record = true;
+        for (int b = 0; b < 3; ++b) {
+            const std::size_t r = tables[k] + static_cast<std::size_t>(b) * 0x38;
+            record = record && std::memcmp(&out[r], first, 8) == 0;
+            for (std::size_t j = 8; j < 0x38; ++j) record = record && out[r + j] == 0;
+        }
+        CHECK(record);
+    }
+    CHECK(tables[1] == tables[0] + 3 * 0x38);
+    CHECK(studio_includes(out.data(), out.size(), inc) && inc.size() == 3 && inc[1] == add[0] && inc[2] == add[1]);
+    // The hidden sequence: renamed, no activity, weight 0; the other one untouched.
+    CHECK(hidden.size() == 1 && hidden[0] == "Walk");
+    CHECK(studio_sequence_names(out.data(), out.size(), names) && names.size() == 2 && names[0] == "Idle" && names[1] == "Walk@orig");
+    const std::size_t seq0 = static_cast<std::size_t>(get_i32(out, 0x114)), seq1 = seq0 + 0x2fc;
+    CHECK(text_at(out, seq1 + get_i32(out, seq1 + 4)).empty() && get_i32(out, seq1 + 0xc) == -1 && get_i32(out, seq1 + 0x10) == 0);
+    CHECK(text_at(out, seq0 + get_i32(out, seq0 + 4)) == "ACT_IDLE" && get_i32(out, seq0 + 0xc) == 5 && get_i32(out, seq0 + 0x10) == 1);
+    // The rest of the original is unchanged.
+    bool same = true;
+    for (std::size_t i = 0; i < old_len; ++i) {
+        const bool header_field = (i >= 0x8c && i < 0x90) || (i >= 0x194 && i < 0x19c);
+        const bool walk_fields = i >= seq1 && i < seq1 + 0x14 && !(i >= seq1 + 8 && i < seq1 + 0xc);
+        if (!header_field && !walk_fields) same = same && out[i] == base[i];
+    }
+    CHECK(same);
+    // Hiding only (no includes added): the include table stays where it was.
+    CHECK(rewrite_studio_file(base.data(), base.size(), {}, {"idle", "missing"}, out, &hidden, &error) && hidden.size() == 1 &&
+          get_i32(out, 0x194) == 1 && get_i32(out, 0x198) == get_i32(base, 0x198));
+    // A model without includes gets its first one; nothing to do leaves it alone; bad files are refused.
+    const std::vector<unsigned char> bare = synthetic_model(0);
+    CHECK(rewrite_studio_file(bare.data(), bare.size(), {"models/mymod/a.mdl"}, {}, out, nullptr, &error) &&
+          studio_includes(out.data(), out.size(), inc) && inc.size() == 1 && inc[0] == "models/mymod/a.mdl");
+    CHECK(!rewrite_studio_file(base.data(), base.size(), {}, {"nothing"}, out, &hidden, &error) && out.empty());
+    std::vector<unsigned char> wrong = base;
+    put_i32(wrong, 4, 2530);
+    error.clear();
+    CHECK(!rewrite_studio_file(wrong.data(), wrong.size(), add, {}, out, nullptr, &error) && !error.empty());
+    wrong = base;
+    put_i32(wrong, 0x194, 900);
+    CHECK(!rewrite_studio_file(wrong.data(), wrong.size(), add, {}, out, nullptr, &error));
+    CHECK(!rewrite_studio_file(base.data(), 0x100, add, {}, out, nullptr, &error));
+
+    // Which registrations a model gets, in which order.
+    const std::string shared = "models/character/shared/male/npc_allsequences.mdl", lacroix = "models/character/npc/lacroix.mdl";
+    std::vector<ModelAnimRegistration> regs(6);
+    const char* files[6] = {"models/m/a.mdl", "models/m/b.mdl", "models/m/c.mdl", "models/m/d.mdl", "models/m/a.mdl", "models/m/e.mdl"};
+    const bool replace[6] = {false, true, true, true, false, false};
+    const std::string targets[6] = {shared, lacroix, shared, shared, lacroix, "models/character/npc/other.mdl"};
+    for (std::size_t k = 0; k < 6; ++k) {
+        regs[k].target = targets[k];
+        regs[k].file = files[k];
+        regs[k].replace = replace[k];
+        regs[k].order = static_cast<unsigned>(k + 1);
+    }
+    auto plan = plan_model_includes(lacroix, {shared}, false, regs);
+    CHECK(plan.size() == 4 && plan[0]->file == "models/m/d.mdl" && plan[1]->file == "models/m/c.mdl" && plan[2]->file == "models/m/b.mdl" &&
+          plan[3]->file == "models/m/a.mdl");
+    CHECK(plan_model_includes(shared, {"models/character/shared/male/frenzy.mdl"}, true, regs).empty()); // never into an include
+    plan = plan_model_includes("models/character/npc/bob.mdl", {shared, "models/m/c.mdl"}, false, regs); // c already included
+    CHECK(plan.size() == 2 && plan[0]->file == "models/m/d.mdl" && plan[1]->file == "models/m/a.mdl");
+    CHECK(plan_model_includes("models/character/npc/bob.mdl", {"models/x.mdl"}, false, regs).empty());
+    // A replacer that applies whatever its target (the model's tree uses a file where it hides names).
+    plan = plan_model_includes("models/character/pc/player.mdl", {"models/x.mdl"}, false, regs, {3});
+    CHECK(plan.size() == 1 && plan[0]->file == "models/m/c.mdl");
+    CHECK(plan_model_includes(shared, {}, true, regs, {3}).empty());
+
+    // Include trees, read from the files: cycles and unknown files are fine.
+    std::map<std::string, std::vector<std::string>> graph = {
+        {"t", {"a", "b"}}, {"a", {"leaf"}}, {"b", {"leaf", "t"}}, {"pc", {"pcidles"}}, {"pcidles", {"b"}}};
+    const IncludesOf of = [&graph](const std::string& m) -> const std::vector<std::string>* {
+        const auto it = graph.find(m);
+        return it == graph.end() ? nullptr : &it->second;
+    };
+    const std::set<std::string> tree = include_closure({"t"}, of);
+    CHECK(tree.size() == 4 && tree.count("t") && tree.count("a") && tree.count("b") && tree.count("leaf"));
+    const std::set<std::string> pc = include_closure({"pcidles"}, of);
+    CHECK(pc.count("leaf") && pc.count("t") && !pc.count("pc") && include_closure({"unknown"}, of).size() == 1 && include_closure({"t"}, of, 2).size() == 2);
+
+    // blse/animations.txt
+    std::vector<std::string> errors;
+    const auto lines = parse_animation_list("\xEF\xBB\xBF# comment\r\nmodels/a.mdl models/b.mdl\r\n\r\n\"models/with space.mdl\"\tmodels/c.mdl  REPLACE // note\n"
+                                            "models/a.mdl\nmodels/a.mdl models/b.mdl sometimes\nmodels/a.mdl \"models/b.mdl\nx.mdl y.mdl add",
+                                            errors);
+    CHECK(lines.size() == 3 && lines[0].target == "models/a.mdl" && lines[0].file == "models/b.mdl" && !lines[0].replace &&
+          lines[1].target == "models/with space.mdl" && lines[1].replace && lines[2].file == "y.mdl" && !lines[2].replace);
+    CHECK(errors.size() == 3 && errors[0].find("line 5") == 0 && errors[1].find("line 6") == 0 && errors[2].find("line 7") == 0);
+
+    // Registrations without the game: kept until the build is known; per owner.
+    const std::size_t before = model_anim_registrations().size();
+    CHECK(add_model_animations(77, "Models\\Character\\NPC\\Bob.mdl", "models/mymod/bob_anims.mdl", model_anims_replace, "test") == 1);
+    CHECK(add_model_animations(77, "models/character/npc/bob.mdl", "models/mymod/bob_anims.mdl", 0, "test") == 1); // same pair: mode changed
+    CHECK(add_model_animations(77, "bob.txt", "models/a.mdl", 0, "test") == 0 && add_model_animations(77, "models/a.mdl", "models/A.mdl", 0, "test") == 0);
+    const auto now = model_anim_registrations();
+    CHECK(now.size() == before + 1 && now.back().target == "models/character/npc/bob.mdl" && !now.back().replace && now.back().who == "test");
+    const std::string report = model_anims_report("BOB");
+    CHECK(report == "registered\tmodels/character/npc/bob.mdl\tmodels/mymod/bob_anims.mdl\tadd\ttest\n" && model_anims_report("nothing").empty());
+    std::string printed;
+    model_anims_sink = &printed;
+    model_anims_console([](const char* t) { *model_anims_sink += t; }, "bob");
+    CHECK(printed.find("bob_anims.mdl add test") != std::string::npos && printed.find("1 registration(s)") != std::string::npos);
+    model_anims_remove_owner(77);
+    CHECK(model_anim_registrations().size() == before && !model_anims_available());
+    CHECK(BLSE_ANIMS_REPLACE == model_anims_replace);
+    std::size_t seen = 1, files_read = 1;
+    model_anims_counts(seen, files_read);
+    CHECK(seen == 0 && files_read == 0); // no model load without the game
+    CHECK(menu_sound_copy_count() == 0);
+
+    // After a load: sequence numbers past a model's end.
+    CHECK(sequence_out_of_range(10, 10) && sequence_out_of_range(-1, 3) && !sequence_out_of_range(9, 10) && !sequence_out_of_range(50, -1) &&
+          !sequence_out_of_range(50, 0));
+}
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0); // a crash must not swallow the output
+    test_message_bus();
+    test_build_profile();
+    test_python_module();
+    test_save_store();
+    test_console();
+    test_script_loader();
+    test_entity_outputs();
+    test_python_deferred();
+    test_script_host();
+    test_native_functions();
+    test_damage();
+    test_stats();
+    test_python_commands();
+    test_plugin_manager();
+    test_function_recognition();
+    test_dialog();
+    test_inventory();
+    test_hud_text();
+    test_menus();
+    test_hud_overlay();
+    test_hud_shapes();
+    test_hud_text_entry();
+    test_plugin_info();
+    test_tasks_and_targets();
+    test_draw_callbacks();
+    test_hooks_and_gameplay();
+    test_cvars_items_inputs();
+    test_changes_b0533();
+    test_files_b0535();
+    test_b0537();
+    test_b0538();
+    test_b0540();
+    test_b0541();
+    test_b0542();
+    test_b0543();
+    test_b0544();
+    test_b0545();
+    test_b0546();
+    test_b0547();
+    test_companions();
+    test_animation();
+    test_menu_sounds();
+    test_model_anims();
+    test_item_classes();
+    test_json_limits();
+    test_menus_camera_sound();
+    test_input();
+    test_disciplines();
+    test_dialog_control();
+    test_dialog_content();
+    test_dialog_content_again();
+    test_thread_crash_log();
+    test_crash_report();
+    test_log();
+    std::printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

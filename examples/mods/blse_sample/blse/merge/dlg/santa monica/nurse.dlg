@@ -1,0 +1,5 @@
+// A .dlg line merge: rows replace the game's rows with the same number (or are added); the rest
+// of the game's file stays. Here only the clinic nurse's first line changes. A row with an empty
+// text would remove that line. A mod later in loadorder.txt that changes the same line wins. The game
+// removes text between [ and ] from dialogue lines, so marks like that do not show.
+{	11	}{	Please, wait your turn and you'll be seen. - BLSE sample	}{	Please, wait your turn and you'll be seen. - BLSE sample	}{	#	}{	npc.SetDisposition("Neutral", 1)	}{	G.Nurse_Talk = 1	}{	}{	}{	}{	}{	}{	}{	}

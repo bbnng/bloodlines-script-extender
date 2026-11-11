@@ -1,0 +1,67 @@
+#ifndef BLSE_CAMERA_SOUND_H
+#define BLSE_CAMERA_SOUND_H
+// Camera and sounds (b0.5.30).
+//
+// Camera (client.dll, checked by code bytes): the client's CInput object is the pointer at rva
+// 0x27ba58 (vtable rva 0x224d4c). Its byte +0xf0 is "third person". Slot 36 is what the
+// `togglecamera` command runs (rva 0xff800): it flips the flag and lets the game apply its rules
+// (sniper rifles force third person off and on, an unholstered weapon may be put away). The
+// `thirdperson` / `firstperson` commands (slots 34 / 35) only set the flag.
+// Field of view (vampire.dll): CBasePlayer::m_Local (+0x1e40) m_iFOV (+0x38), networked to the
+// client, which renders with it; the cheat-protected `fov` command writes the same field.
+//
+// Sounds (engine.dll IEngineSoundClient003, checked by code bytes): slot 3 EmitSound with a filter
+// naming the local player, the way client.dll plays player/stealth_discovered.wav (see the .cpp);
+// SND_STOP (4) on the same entity and channel stops it. Paths are below sound/.
+// (Slot 12 GetSoundDuration returned nonsense: 0.0025 s for a one-second sound.)
+#include "message_bus.h"
+#include <windows.h>
+namespace blse {
+// Remembers client.dll; the camera is bound (and its code checked) at the first use.
+bool init_camera(HMODULE client_dll);
+// 1 third person, 0 first person, -1 unavailable.
+int camera_third_person();
+// Switches through the game's own toggle when the mode differs. False if unavailable, outside a
+// level or not on the main thread. (A placed camera then no longer switches back afterwards.)
+bool set_camera_third_person(bool third);
+// The player's field of view (degrees; 0 = the game's default, as normally), -1 outside a level.
+int player_fov();
+bool set_player_fov(int degrees); // 0..179, 0 restores the default
+
+// The view the last frame was rendered from (b0.5.31): position and angles (pitch, yaw, roll), in
+// first and third person. False outside a level.
+bool camera_view(float (&origin)[3], float (&angles)[3]);
+// b0.5.32: renders from this position and/or these angles (null keeps the game's) until cleared or
+// the level ends. Only the picture moves: the player still walks and aims as before. The hook on
+// CViewRender::Render is installed at the first use.
+bool set_camera_view(Owner owner, const float* origin, const float* angles);
+void clear_camera_view();
+// Clears it if this owner placed it (Python restart, a plugin disabled or unloaded).
+void clear_camera_view_of(Owner owner);
+// At level_init: the view goes back to the game's; third person BLSE switched to for the camera is
+// switched back at the next game frame (camera_tick, from the game frame's safe point).
+void camera_level_changed();
+void camera_tick();
+bool camera_view_overridden();
+
+bool init_sound(HMODULE engine_dll);
+// Heard by the player without position (also while the game is paused by a menu or the console).
+bool play_sound(const char* file, float volume, int pitch);
+// an interface sound, the way the game's main menu plays its own (IEngineSoundClient003 slot 10
+// EmitAmbientSound, flags 0x2800), also on the main menu with no level loaded and over the paused
+// Esc menu. If slot 10's code differs, it falls back to play_sound's way (slot 3). Main thread. Button sounds (menu_sounds.h) play with it.
+bool play_ui_sound(const char* file, float volume, int pitch);
+bool ui_sound_uses_ambient(); // true when slot 10 was found (else play_ui_sound uses slot 3)
+// b0.5.31: from a point in the world, or following an entity (by index); attenuation 0 is heard
+// everywhere, 0.8 is normal, larger fades faster.
+bool play_sound_at(const char* file, const float (&origin)[3], float volume, int pitch, float attenuation);
+bool play_sound_on(const char* file, int entity_index, float volume, int pitch, float attenuation);
+// Stops a sound: the one on that entity, or (entity_index 0) one from play_sound or play_sound_at.
+bool stop_sound(const char* file, int entity_index = 0);
+// b0.5.31: a sound file's length in seconds, read from its header (WAV: format and data size; MP3: the
+// Xing/Info frame count or the bit rate) through the game's file system; -1 if unknown.
+double sound_length(const char* file);
+// Exposed for tests: the length of a sound file from its first `n` bytes and its total size.
+double sound_file_length(const unsigned char* data, int n, unsigned total);
+}
+#endif

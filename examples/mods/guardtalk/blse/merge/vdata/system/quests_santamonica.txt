@@ -1,0 +1,26 @@
+// guardtalk: a journal quest added to the game's Santa Monica quest table (the journal's Santa
+// Monica tab), merged with the game's file and every other mod's instead of replacing it.
+// "+Quest" adds a block. The Title must not START with the Title of one of the game's quests: the
+// game finds a quest by the start of its name.
+QuestTable
+{
+	+Quest
+	{
+		"Title"		"GuardTalk_Pass"
+		"DisplayName"	"A Word With The Guard"
+
+		CompletionState
+		{
+			"ID"		"1"
+			"Description"	"A guard stands in your way. Perhaps talking to him helps."
+			"Type"		"incomplete"
+		}
+
+		CompletionState
+		{
+			"ID"		"2"
+			"Description"	"The guard let you pass. Words can open doors too."
+			"Type"		"success"
+		}
+	}
+}

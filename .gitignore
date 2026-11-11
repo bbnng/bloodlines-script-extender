@@ -1,0 +1,36 @@
+# Build output (build.cmd)
+build/
+*.obj
+*.pdb
+*.ilk
+
+# Local copy of the game used for testing
+test-game/
+
+# Machine-specific
+*.lnk
+
+# Secrets and credentials
+.env
+.env.*
+*.pem
+*.p12
+*.key
+credentials.json
+service-account.json
+
+# Crash dumps, logs, saves and game data
+*.dmp
+*.log
+*.sav
+*.vpk
+
+# Release packages and editor/OS files
+*.zip
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+__pycache__/
+*.pyc

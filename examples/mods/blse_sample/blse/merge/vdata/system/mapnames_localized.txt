@@ -1,0 +1,6 @@
+// Merged into the game's vdata/system/mapnames_localized.txt: only this key changes.
+// The save and load screens show the new name for saves made on the map sm_apartment_1.
+MapNames
+{
+	"sm_apartment_1"	"Santa Monica (Santa Monica Suites) [BLSE sample]"
+}
