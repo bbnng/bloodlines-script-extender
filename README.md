@@ -4,7 +4,7 @@ BLSE is a script extender for *Vampire: The Masquerade – Bloodlines*. It was m
 
 On its own BLSE changes nothing in the game. It gives other mods (Python scripts and native plugins) events to react to, functions to call, and a safer way to change the game's behaviour. If you only want to play mods that need it, installing BLSE is all you have to do.
 
-**Documentation website:** [bigbannng.github.io/blse-dev](https://bigbannng.github.io/blse-dev/) (the same guides and references as in [docs/](docs/README.md), easier to browse).
+**Documentation website:** [blse-docs.pages.dev](https://blse-docs.pages.dev/) (the same guides and references as in [docs/](docs/README.md), easier to browse).
 
 ## What it gives modders
 
@@ -38,7 +38,7 @@ A Companion mod and a Sprint mod are available as separate optional downloads, e
 
 ## Making mods
 
-Documentation for modders is on the [website](https://bigbannng.github.io/blse-dev/) and in [docs/](docs/README.md). New to modding? [Start here](docs/start-here.md): a step-by-step first mod with no programming. References: [Python mods](docs/python/getting-started.md), [native plugins](docs/plugins/getting-started.md), [mod folders](docs/python/mod-folders.md) and the [installing and troubleshooting guide](docs/installing.md). The release zip has an `SDK` folder with the plugin header and examples, including a Sprint mod as a Python script and as a plugin; the same files are in `include/` and `examples/` here.
+Documentation for modders is on the [website](https://blse-docs.pages.dev/) and in [docs/](docs/README.md). New to modding? [Start here](docs/start-here.md): a step-by-step first mod with no programming. References: [Python mods](docs/python/getting-started.md), [native plugins](docs/plugins/getting-started.md), [mod folders](docs/python/mod-folders.md) and the [installing and troubleshooting guide](docs/installing.md). The release zip has an `SDK` folder with the plugin header and examples, including a Sprint mod as a Python script and as a plugin; the same files are in `include/` and `examples/` here.
 
 ## Building
 
