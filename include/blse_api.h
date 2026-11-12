@@ -1,6 +1,6 @@
 /* Bloodlines Script Extender (BLSE) native plugin API.
  *
- * A plugin is a 32-bit x86 DLL placed in Bin/loader/blse/plugins/ that exports
+ * A plugin is a 32-bit x86 DLL placed in Bin/loader/blse/mods/<mod>/blse/plugins/ that exports
  *
  *     BLSE_EXPORT int BLSE_CALL BLSE_PluginLoad(const BLSE_HostAPI* host);
  *
@@ -871,10 +871,34 @@ typedef int (BLSE_CALL *BLSE_ModelAnimationsFn)(void *context, const char *filte
  * entities made this session). */
 typedef int (BLSE_CALL *BLSE_AddItemClassFn)(void *context, const char *classname, const char *template_class);
 typedef int (BLSE_CALL *BLSE_ItemClassesFn)(void *context, char *buffer, size_t capacity, size_t *size);
+/* Player outfits (docs/python/appearance.md, docs/plugins/world-and-data.md). The game
+ * picks the player's model from clan + gender + armor every time a weapon or armor is wielded or put
+ * away (also when first / third person changes), so a plain SetModel does not last. BLSE keeps one
+ * player model slot: an outfit (registered by id) or a raw model. While it is filled, BLSE puts its
+ * model back whenever the game picks the clan model; scripts' and cutscenes' own models and the
+ * Protean beast form pass unchanged. Armor keeps its stats. All six: main thread only (0 from
+ * other threads), as every host function.
+ * add_outfit: registers outfit `id` (1-63 of a-z 0-9 _) from "key=value" lines, the keys of
+ *   blse/outfits.txt: name, male, female, male.<clan>, female.<clan>, skin, body.<group>,
+ *   material.<original>. The same id again: the later registration wins. 1 ok, 0 refused (the
+ *   reason is logged), -1 not available on this build. A plugin's outfits end when it declines.
+ * wear_outfit: puts the outfit on the player (id NULL or "": takes the outfit or model off, the
+ *   game's model returns). Kept in the save. 1 ok, 0 refused (logged), -1 not available.
+ * worn_outfit: the worn outfit's id ("" none).
+ * list_outfits: "id<TAB>who<TAB>name<TAB>male<TAB>female" lines.
+ * set_player_model: a raw model in the slot (NULL or "" removes it); options BLSE_LOOK_KEEP keeps it
+ *   in the save (else it ends with the level). 1 / 0 / -1 as above.
+ * player_model: the model the player has now ("" unknown). */
+typedef int (BLSE_CALL *BLSE_AddOutfitFn)(void *context, const char *id, const char *fields);
+typedef int (BLSE_CALL *BLSE_WearOutfitFn)(void *context, const char *id);
+typedef int (BLSE_CALL *BLSE_WornOutfitFn)(void *context, char *buffer, size_t capacity, size_t *size);
+typedef int (BLSE_CALL *BLSE_ListOutfitsFn)(void *context, char *buffer, size_t capacity, size_t *size);
+typedef int (BLSE_CALL *BLSE_SetPlayerModelFn)(void *context, const char *model, unsigned options);
+typedef int (BLSE_CALL *BLSE_PlayerModelFn)(void *context, char *buffer, size_t capacity, size_t *size);
 /* Animation (BLSE b0.5.49; see docs/plugins/world-and-data.md). Main thread, while a level runs.
  * list_sequences: the entity's sequences in the game's numbering (its model's and the animation
- * models it includes), "index	name	activity	loops	duration
-" each (activity "" if none,
+ * models it includes), "index<TAB>name<TAB>activity<TAB>loops<TAB>duration<LF>"
+ * each (activity "" if none,
  * loops 1 or 0, duration in seconds). lookup_sequence: a sequence by name (case ignored) or by its
  * number in decimal; -1 if the model has none.
  * play_animation: plays it on the entity, rate 0..16 (1 normal). An NPC keeps it against its own AI
@@ -1203,6 +1227,13 @@ typedef struct BLSE_HostAPI {
     /* --- new item classes (b0.5.49) --- */
     BLSE_AddItemClassFn add_item_class;
     BLSE_ItemClassesFn item_classes;
+    /* --- player outfits (0.6) --- */
+    BLSE_AddOutfitFn add_outfit;
+    BLSE_WearOutfitFn wear_outfit;
+    BLSE_WornOutfitFn worn_outfit;
+    BLSE_ListOutfitsFn list_outfits;
+    BLSE_SetPlayerModelFn set_player_model;
+    BLSE_PlayerModelFn player_model;
 } BLSE_HostAPI;
 
 typedef int (BLSE_CALL *BLSE_PluginLoadFn)(const BLSE_HostAPI *host);
@@ -1294,12 +1325,13 @@ typedef struct BLSE_PluginInfo {
  * original damage, damage type bits. Native subscribers are called inside game code; Python
  * subscribers at the next safe point. Only on recognized game builds. */
 #define BLSE_MSG_DAMAGE "blse.damage"
-/* Stat change (BLSE b0.5.4), published after a character stat's base value changed:
+/* Stat change (BLSE b0.5.5), published after a character stat's base value changed:
  * blood pool, health, humanity, ... Payload: eight NUL-separated text fields: owner entity index,
  * stat index, old value, new value, the game method that changed it (IncBase, DecBase, AddBase,
  * SubBase, SetBase), the cause (the game functions that led to the change, innermost first,
  * separated by " < "), the entity name the innermost of them reported, and the stat's name from
- * the game's stat definitions (vdata/system/stats.txt, e.g. "BloodPool", "Health", "Humanity").
+ * the game's stat definitions (vdata/system/stats.txt), in lower case as the game stores it:
+ * "bloodpool", "health", "humanity", ...
  * Filling a new character's stats with their defaults is not reported.
  * Native subscribers are called inside game code; Python subscribers at the next safe point.
  * Only on recognized game builds. */
@@ -1352,7 +1384,8 @@ typedef struct BLSE_PluginInfo {
 #define BLSE_MSG_MENU_OPENED "blse.menu_opened"
 #define BLSE_MSG_MENU_CLOSED "blse.menu_closed"
 /* A button a mod added (menu_add_button, BLSE b0.5.32) was clicked. Payload: the screen's name and
- * the button's path, NUL-separated. Delivered right away. */
+ * the button's path, NUL-separated. Clicks are queued and published at the next menu tick (the
+ * next painted frame), not inside the click. */
 #define BLSE_MSG_MENU_BUTTON "blse.menu_button"
 /* A button lit up under the pointer (BLSE b0.5.49): any button of an open screen or a mod's
  * window, the game's own included. Payload: the screen's name and the button's path (as
@@ -1401,8 +1434,9 @@ typedef struct BLSE_PluginInfo {
 /* Save-game data (BLSE 0.3).
  * Values written with save_set are kept with the game's own script variables: they are written
  * into every save game, replaced when a save is loaded, carried across level transitions, and
- * cleared when a new game starts. Write a value whenever it changes; there is no "before save"
- * step. Keys follow the topic rules; prefix them with your mod name.
+ * cleared when a new game starts. Write a value whenever it changes, or at blse.before_save
+ * (BLSE b0.5.9), published just before the game writes a save. Keys follow the topic rules;
+ * prefix them with your mod name.
  *
  * Published once after a save game has been loaded and restored, on the first server frame of
  * the loaded level: read your values here (at blse.level_init they may still be the old ones).
@@ -1551,6 +1585,12 @@ typedef struct BLSE_PluginInfo {
 #define BLSE_MSG_ANIM_STARTED "blse.anim_started"
 #define BLSE_MSG_ANIM_ENDED "blse.anim_ended"
 #define BLSE_MSG_ANIM_CHOSEN "blse.anim_chosen"
+/* Player outfits. outfit_changed: the player model slot changed. Payload, NUL-separated: the
+ * outfit now ("" none, "*" a raw model from set_player_model), the one before, the model BLSE set
+ * ("" the game's own), the reason: "wear", "remove", "load" (worn again from a save), "missing" (a
+ * save's or the worn outfit's model or registration is gone: the game's model is back), "level" (a
+ * raw model without keep ended with the level), "unregistered" (its plugin went away). */
+#define BLSE_MSG_OUTFIT_CHANGED "blse.outfit_changed"
 
 #ifdef __cplusplus
 }

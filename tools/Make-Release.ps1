@@ -33,28 +33,17 @@ function Put([string]$source, [string]$target) {
 
 # Game files: extract the "Bin" folder into the game folder.
 Put 'build\blse.vtm' 'Bin\loader\blse.vtm'
-New-Item -ItemType Directory -Force -Path (Join-Path $stage 'Bin\loader\blse\plugins') | Out-Null
-Set-Content -LiteralPath (Join-Path $stage 'Bin\loader\blse\plugins\put plugins here.txt') -Encoding ascii -Value @(
-    'Place BLSE plugin DLLs (32-bit) in this folder. They are loaded at game start in alphabetical order.',
-    'Only install plugins you trust: they run with the same rights as the game.')
-
-New-Item -ItemType Directory -Force -Path (Join-Path $stage 'Bin\loader\blse\scripts') | Out-Null
-Set-Content -LiteralPath (Join-Path $stage 'Bin\loader\blse\scripts\put python mods here.txt') -Encoding ascii -Value @(
-    'Place BLSE Python mods (.py files, Python 2.1) in this folder. They run at game start in alphabetical order.')
-
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'Bin\loader\blse\mods') | Out-Null
 Set-Content -LiteralPath (Join-Path $stage 'Bin\loader\blse\mods\put mod folders here.txt') -Encoding ascii -Value @(
-    'Place mod folders here: each one holds game files (materials, models, sound, vdata, ...) the game finds as',
-    'if they were its own, without replacing anything. config\loadorder.txt sets their order (a later line wins).',
-    'Delete a folder to remove that mod.')
+    'Place mod folders here, one folder per mod. A mod folder holds game files (materials, models, sound,',
+    'vdata, ...) the game finds as if they were its own, without replacing anything, and what BLSE runs:',
+    'Python scripts in <mod>\blse\scripts and plugin DLLs in <mod>\blse\plugins. config\loadorder.txt sets',
+    'the order (a later line wins). Delete a folder to remove that mod.',
+    'Only install plugins you trust: they run with the same rights as the game.')
 
 # The package installs no mods: the example mods are source in the SDK only (the Companion and
-# Sprint mods are released as separate downloads).
-Put 'examples\scripts\whereami.py' 'SDK\examples\scripts\whereami.py'
-Put 'examples\scripts\killcount.py' 'SDK\examples\scripts\killcount.py'
-Put 'examples\scripts\companion.py' 'SDK\examples\scripts\companion.py'
-
-# Example mod folders (blse_sample, guardtalk): SDK examples.
+# Sprint mods are released as separate downloads, tools\Make-DemoMods.ps1).
+# Example mod folders (whereami, killcount, companion, sprint, blse_sample, guardtalk): SDK examples.
 foreach ($file in Get-ChildItem -Recurse -File examples\mods) {
     $relative = $file.FullName.Substring((Resolve-Path examples\mods).Path.Length + 1)
     Put "examples\mods\$relative" "SDK\examples\mods\$relative"
@@ -63,7 +52,6 @@ foreach ($file in Get-ChildItem -Recurse -File examples\mods) {
 # SDK
 Put 'include\blse_api.h' 'SDK\include\blse_api.h'
 foreach ($example in Get-ChildItem examples\*.cpp) { Put "examples\$($example.Name)" "SDK\examples\$($example.Name)" }
-Put 'examples\scripts\sprint.py' 'SDK\examples\scripts\sprint.py'
 Put 'examples\config\sprint.ini' 'SDK\examples\config\sprint.ini'
 Set-Content -LiteralPath (Join-Path $stage 'SDK\README.txt') -Encoding ascii -Value @(
     'BLSE SDK',
@@ -71,21 +59,25 @@ Set-Content -LiteralPath (Join-Path $stage 'SDK\README.txt') -Encoding ascii -Va
     'include\blse_api.h   The whole native plugin API (one header, C and C++).',
     'examples\*.cpp       Small native plugins. Build one from an x86 Visual Studio command prompt:',
     '                       cl /nologo /EHsc /LD /MT /Iinclude examples\hello_plugin.cpp /Fehello.dll',
-    '                     and put the DLL in Bin\loader\blse\plugins.',
-    'examples\scripts\    Python mods (copy to Bin\loader\blse\scripts). examples\config has the',
-    '                     settings file of sprint.py.',
-    'examples\mods\       Mod folders (copy one to Bin\loader\blse\mods). blse_sample: a new file, a',
-    '                     merge, a map entity patch, a BLSE script and a game Python module. guardtalk:',
-    '                     a conversation, a reply in an existing one and a journal quest.',
+    '                     and put the DLL in Bin\loader\blse\mods\<your mod>\blse\plugins.',
+    'examples\mods\       Mod folders (copy one to Bin\loader\blse\mods). whereami, killcount, companion',
+    '                     and sprint: Python mods (blse\scripts). blse_sample: a new file, a merge, a map',
+    '                     entity patch, a BLSE script and a game Python module. guardtalk: a',
+    '                     conversation, a reply in an existing one and a journal quest.',
+    'examples\config\     The settings file of sprint (Bin\loader\blse\config\sprint.ini), with comments.',
     '',
     'Documentation is in the docs folder of this package: docs\README.md is the index.')
 
-# Documentation: the public pages only (the index, installing, the Python and plugin references).
+# Documentation: the public pages only (the index, installing, start here, where mod files go, the
+# Python and plugin references).
 # Nothing else from docs/ is shipped.
 Put 'README.md' 'README.md'
 Put 'LICENSE' 'LICENSE'   # the name README.md links to
 Put 'docs\README.md' 'docs\README.md'
 Put 'docs\installing.md' 'docs\installing.md'
+Put 'docs\start-here.md' 'docs\start-here.md'       # linked from README.md and the Python pages
+Put 'docs\features.md' 'docs\features.md'           # linked from README.md and docs\README.md
+Put 'docs\mod-structure.md' 'docs\mod-structure.md' # linked from installing.md and the Python pages
 foreach ($folder in 'python', 'plugins') {
     foreach ($doc in Get-ChildItem "docs\$folder" -Filter *.md) { Put "docs\$folder\$($doc.Name)" "docs\$folder\$($doc.Name)" }
 }
@@ -100,9 +92,7 @@ Set-Content -LiteralPath (Join-Path $stage 'INSTALL.txt') -Encoding ascii -Value
     '  Copy the "Bin" folder from this package into your game folder (the folder that contains',
     '  Vampire.exe), merging it with the existing Bin folder. This adds:',
     '    Bin\loader\blse.vtm             the BLSE runtime',
-    '    Bin\loader\blse\plugins\        folder for native plugins',
-    '    Bin\loader\blse\scripts\        folder for Python mods',
-    '    Bin\loader\blse\mods\           folder for mod folders',
+    '    Bin\loader\blse\mods\           folder for mods: one folder per mod',
     '',
     'Check',
     '  Start the game, open the console (~) and type: blse',

@@ -9,7 +9,7 @@
 // a save shows how many notes it holds. Demonstrates console commands, save data and game events.
 //
 // Build (x86 MSVC prompt):  cl /nologo /EHsc /LD /MT /Iinclude examples\savenotes_plugin.cpp
-// Install: copy savenotes_plugin.dll into the folder <game>\Bin\loader\blse\plugins
+// Install: copy savenotes_plugin.dll into the folder <game>\Bin\loader\blse\mods\savenotes\blse\plugins
 #include "blse_api.h"
 #include <cstdio>
 #include <cstdlib>

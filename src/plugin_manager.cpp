@@ -3,6 +3,7 @@
 #include "menu_sounds.h"
 #include "model_anims.h"
 #include "item_classes.h"
+#include "outfits.h"
 #include "mod_files.h"
 #include "dialog_content.h"
 #include "game_entities.h"
@@ -99,21 +100,115 @@ void BLSE_CALL PluginManager::plugin_log(const char* message) {
     }
 }
 
+namespace {
+constexpr unsigned all_endings = PluginManager::ending_declined | PluginManager::ending_crashed | PluginManager::ending_shutdown;
+constexpr unsigned unload_or_crash = PluginManager::ending_declined | PluginManager::ending_crashed;
+constexpr unsigned unload_or_shutdown = PluginManager::ending_declined | PluginManager::ending_shutdown;
+// The reasons the table gives for skipping a step.
+const char* const passed_in = "an object passed in to the manager, which may be destroyed before it";
+const char* const game_state = "plain data with no pointer into the manager; undoing it touches the game (keys, menus, "
+                               "camera, item data, conversations), which goes away with the process";
+const char* const own_records = "the manager's own records, destroyed with it";
+const char* const keep_saved = "data that calls no plugin code, and saves may name it: an item of a removed class crashes "
+                               "the game on load, a removed outfit takes the player's clothes off. It ends when the "
+                               "plugin declines to load or its manager goes";
+const char* const still_running = "the game may be running inside its patches (plugins/hooks-and-crashes.md); its detours "
+                                  "keep being called";
+}
+
+// The one cleanup table (there were three hand-kept lists that had drifted apart). Global registries come before the manager's records they point at (clan, draw,
+// input and animation filters).
+const std::vector<PluginManager::Release>& PluginManager::releases() {
+    static const std::vector<Release> table = {
+        {{"message subscriptions", unload_or_crash, nullptr, passed_in},
+         [](PluginManager& m, Session& s) { m.bus_.remove_owner(s.owner); }},
+        {{"native subscription records", unload_or_crash, nullptr, own_records},
+         [](PluginManager& m, Session& s) { m.forget(s.owner); }},
+        {{"console commands", unload_or_crash, nullptr, passed_in}, // must not call into an unloaded DLL
+         [](PluginManager& m, Session& s) { if (m.console_) m.console_->clear_handlers(s.owner); }},
+        {{"damage filters", unload_or_crash, nullptr, passed_in},
+         [](PluginManager& m, Session& s) { if (m.damage_) m.damage_->remove_owner(s.owner); }},
+        {{"Python functions", unload_or_crash, nullptr, passed_in},
+         [](PluginManager& m, Session& s) { if (m.scripts_) m.scripts_->remove_functions(s.owner); }},
+        {{"HUD elements", unload_or_crash, nullptr, passed_in},
+         [](PluginManager& m, Session& s) { if (m.hud_) m.hud_->remove_owner(s.owner); }},
+        {{"key blocks, cursor requests, held keys", unload_or_crash, nullptr, game_state},
+         [](PluginManager&, Session& s) { remove_input_owner(s.owner); }},
+        {{"animation rules and filters", all_endings, nullptr, nullptr},
+         [](PluginManager&, Session& s) { animation_remove_owner(s.owner); }},
+        {{"clan rules and filters", all_endings, nullptr, nullptr},
+         [](PluginManager&, Session& s) { chargen_remove_owner(s.owner); }},
+        {{"button sounds", all_endings, nullptr, nullptr},
+         [](PluginManager&, Session& s) { blse::clear_button_sounds(s.owner); }},
+        {{"draw and device callbacks", all_endings, nullptr, nullptr},
+         [](PluginManager&, Session& s) { draw_remove_owner(s.owner); }},
+        {{"model animations", all_endings, nullptr, nullptr}, // loaded models keep them until reloaded
+         [](PluginManager&, Session& s) { model_anims_remove_owner(s.owner); }},
+        {{"item classes", unload_or_shutdown, keep_saved, nullptr},
+         [](PluginManager&, Session& s) { item_classes_remove_owner(s.owner); }},
+        {{"outfits", unload_or_shutdown, keep_saved, nullptr},
+         [](PluginManager&, Session& s) { outfits_remove_owner(s.owner); }},
+        {{"Discipline filters", unload_or_crash, nullptr, passed_in},
+         [](PluginManager& m, Session& s) { if (m.disciplines_) m.disciplines_->remove_owner(s.owner); }},
+        {{"dialogue filters", unload_or_crash, nullptr, passed_in},
+         [](PluginManager& m, Session& s) { if (m.dialogs_) m.dialogs_->remove_owner(s.owner); }},
+        {{"file and map filters", all_endings, nullptr, nullptr},
+         [](PluginManager&, Session& s) { mod_remove_filters(s.owner); }},
+        {{"dialogue content", unload_or_crash, nullptr, game_state},
+         [](PluginManager&, Session& s) { dialog_content().clear(s.owner); }},
+        {{"input filters", all_endings, nullptr, nullptr},
+         [](PluginManager&, Session& s) { input_control().remove_owner(s.owner); }},
+        {{"menu labels and styles", unload_or_crash, nullptr, game_state},
+         [](PluginManager&, Session& s) { remove_menu_labels(s.owner); }},
+        {{"camera view", unload_or_crash, nullptr, game_state},
+         [](PluginManager&, Session& s) { clear_camera_view_of(s.owner); }},
+        {{"item data changes", unload_or_crash, nullptr, game_state},
+         [](PluginManager&, Session& s) { try { reset_items_of(s.owner); } catch (...) {} }},
+        // Only when the DLL is unloaded: these point into it.
+        {{"trampoline records", PluginManager::ending_declined,
+          "they refuse calls once the session is marked crashed, and DamageFilters::run may still hold them", own_records},
+         [](PluginManager& m, Session& s) {
+             const Session* gone = &s;
+             auto mine = [gone](const auto& record) { return record->session == gone; };
+             auto drop = [&mine](auto& v) { v.erase(std::remove_if(v.begin(), v.end(), mine), v.end()); };
+             drop(m.commands_); drop(m.filters_); drop(m.discipline_filters_); drop(m.dialog_filters_);
+             drop(m.text_filters_); drop(m.functions_); drop(m.input_filters_); drop(m.animation_filters_);
+             drop(m.clan_filters_); drop(m.draws_); drop(m.device_listeners_);
+         }},
+        {{"game patches", PluginManager::ending_declined, still_running, own_records},
+         [](PluginManager& m, Session& s) {
+             if (const std::size_t undone = m.undo_patches(s.owner)) {
+                 char line[200];
+                 sprintf_s(line, "plugin %.100s: %u game patch(es) undone (it declined to load)", s.name.c_str(),
+                           static_cast<unsigned>(undone));
+                 m.log_(line);
+             }
+         }},
+        {{"queued tasks", PluginManager::ending_declined, "run_tasks skips a crashed plugin's tasks", own_records},
+         [](PluginManager& m, Session& s) {
+             const Session* gone = &s;
+             std::lock_guard<std::mutex> lock(m.tasks_lock_);
+             m.tasks_.erase(std::remove_if(m.tasks_.begin(), m.tasks_.end(), [gone](const Task& t) { return t.session == gone; }),
+                            m.tasks_.end());
+         }},
+    };
+    return table;
+}
+
+std::vector<PluginManager::CleanupStep> PluginManager::cleanup_plan() {
+    std::vector<CleanupStep> plan;
+    for (const auto& r : releases()) plan.push_back(r.step);
+    return plan;
+}
+
+void PluginManager::release(Session& s, Ending why) {
+    for (const auto& r : releases()) if (r.step.endings & why) r.run(*this, s);
+}
+
 PluginManager::~PluginManager() {
-    // Their records go with this manager: global registries must not keep pointers to them (draw,
-    // animation, clan, input and file filters), and their model animations and button sounds go too. Only global
-    // state here: objects passed in (bus, console, HUD, ...) may already be destroyed. In the game the
-    // manager lives as long as the process; this matters for tests.
-    for (const auto& s : sessions_) {
-        draw_remove_owner(s->owner);
-        animation_remove_owner(s->owner);
-        chargen_remove_owner(s->owner);
-        blse::clear_button_sounds(s->owner);
-        model_anims_remove_owner(s->owner);
-        item_classes_remove_owner(s->owner);
-        input_control().remove_owner(s->owner);
-        mod_remove_filters(s->owner);
-    }
+    // Global registries must not keep pointers to its records, and model animations and button sounds go too;
+    // the table says what runs here.
+    for (const auto& s : sessions_) release(*s, ending_shutdown);
     auto& v = named();
     v.erase(std::remove_if(v.begin(), v.end(), [this](const Named& n) {
         for (const auto& s : sessions_) if (s->owner == n.owner) return true;
@@ -163,29 +258,7 @@ void PluginManager::disable(Session& s, const char* where, const Fault& fault) {
     if (s.crashed) return;
     s.crashed = true;
     ++crashed_;
-    bus_.remove_owner(s.owner);
-    if (console_) console_->clear_handlers(s.owner);
-    if (damage_) damage_->remove_owner(s.owner);
-    if (scripts_) scripts_->remove_functions(s.owner);
-    if (hud_) hud_->remove_owner(s.owner);
-    remove_input_owner(s.owner);
-    animation_remove_owner(s.owner); // b0.5.49: its animation rules and filters
-    chargen_remove_owner(s.owner);   // b0.5.49: its clan rules and filters
-    blse::clear_button_sounds(s.owner); // its button sounds
-    draw_remove_owner(s.owner);      // b0.5.49: its draw and device callbacks
-    model_anims_remove_owner(s.owner); // its model animations (loaded models keep them until reloaded)
-    // Its new item classes stay: they are data and call no plugin code, and items of them may
-    // already be in the world, the inventory and saves; a save holding one crashes the game on load
-    // once the class is gone. They end when the plugin declines to load or its manager goes.
-    if (disciplines_) disciplines_->remove_owner(s.owner);
-    if (dialogs_) dialogs_->remove_owner(s.owner);
-    mod_remove_filters(s.owner);
-    dialog_content().clear(s.owner);
-    input_control().remove_owner(s.owner);
-    remove_menu_labels(s.owner);
-    clear_camera_view_of(s.owner);
-    try { reset_items_of(s.owner); } catch (...) {}
-    forget(s.owner);
+    release(s, ending_crashed); // item classes, outfits and game patches stay: see the table
     char what[512];
     describe_fault(fault, what, sizeof(what));
     // Inside a BLSE function it called (b0.5.37): say which; if that ran Python, a Python error it
@@ -769,7 +842,8 @@ LoadResult PluginManager::load(const std::wstring& path, DWORD* system_error) {
               add_animation_filter, activity_id, activity_name, screen_size, set_chargen_clan_rule, add_chargen_clan_filter,
               set_button_sound, clear_button_sounds, play_ui_sound,
               add_draw_callback, remove_draw_callback, d3d9_device, add_device_callback,
-              add_model_animations, model_animations, add_item_class, list_item_classes};
+              add_model_animations, model_animations, add_item_class, list_item_classes,
+              add_outfit, wear_outfit, worn_outfit, list_outfits, set_player_model, player_model};
     const BLSE_HostAPI* api = &s->api;
     int accepted = 0;
     bool ok = true;
@@ -791,53 +865,8 @@ LoadResult PluginManager::load(const std::wstring& path, DWORD* system_error) {
         return LoadResult::crashed;
     }
     if (!accepted) {
-        bus_.remove_owner(s->owner);
-        forget(s->owner);
         live.pop_back();
-        if (console_) console_->clear_handlers(s->owner); // its commands must not call into the unloaded DLL
-        if (damage_) damage_->remove_owner(s->owner);
-        if (scripts_) scripts_->remove_functions(s->owner);
-        if (hud_) hud_->remove_owner(s->owner);
-        remove_input_owner(s->owner);
-        animation_remove_owner(s->owner);
-        chargen_remove_owner(s->owner); // its clan filters point at clan_filters_ records erased below
-        blse::clear_button_sounds(s->owner);
-        draw_remove_owner(s->owner);    // b0.5.49: its draw and device callbacks (records erased below)
-        model_anims_remove_owner(s->owner);
-        item_classes_remove_owner(s->owner);
-        if (disciplines_) disciplines_->remove_owner(s->owner);
-        if (dialogs_) dialogs_->remove_owner(s->owner);
-        mod_remove_filters(s->owner);
-        dialog_content().clear(s->owner);
-        // Drop the trampoline records too: they point at this session, which ends here.
-        const Session* gone = s.get();
-        auto mine = [gone](const auto& record) { return record->session == gone; };
-        commands_.erase(std::remove_if(commands_.begin(), commands_.end(), mine), commands_.end());
-        filters_.erase(std::remove_if(filters_.begin(), filters_.end(), mine), filters_.end());
-        discipline_filters_.erase(std::remove_if(discipline_filters_.begin(), discipline_filters_.end(), mine), discipline_filters_.end());
-        dialog_filters_.erase(std::remove_if(dialog_filters_.begin(), dialog_filters_.end(), mine), dialog_filters_.end());
-        text_filters_.erase(std::remove_if(text_filters_.begin(), text_filters_.end(), mine), text_filters_.end());
-        functions_.erase(std::remove_if(functions_.begin(), functions_.end(), mine), functions_.end());
-        input_control().remove_owner(s->owner);
-        remove_menu_labels(s->owner);
-        clear_camera_view_of(s->owner);
-        try { reset_items_of(s->owner); } catch (...) {}
-        input_filters_.erase(std::remove_if(input_filters_.begin(), input_filters_.end(), mine), input_filters_.end());
-        animation_filters_.erase(std::remove_if(animation_filters_.begin(), animation_filters_.end(), mine), animation_filters_.end());
-        clan_filters_.erase(std::remove_if(clan_filters_.begin(), clan_filters_.end(), mine), clan_filters_.end());
-        draws_.erase(std::remove_if(draws_.begin(), draws_.end(), mine), draws_.end());
-        device_listeners_.erase(std::remove_if(device_listeners_.begin(), device_listeners_.end(), mine), device_listeners_.end());
-        // Its game patches go too: they would jump into the unloaded DLL.
-        if (const std::size_t undone = undo_patches(s->owner)) {
-            char line[200];
-            sprintf_s(line, "plugin %.100s: %u game patch(es) undone (it declined to load)", s->name.c_str(), static_cast<unsigned>(undone));
-            log_(line);
-        }
-        {
-            // Tasks it queued while loading would call into the unloaded DLL.
-            std::lock_guard<std::mutex> lock(tasks_lock_);
-            tasks_.erase(std::remove_if(tasks_.begin(), tasks_.end(), [gone](const Task& t) { return t.session == gone; }), tasks_.end());
-        }
+        release(*s, ending_declined); // everything: the DLL is unloaded next
         FreeLibrary(module);
         return LoadResult::rejected;
     }
@@ -847,38 +876,66 @@ LoadResult PluginManager::load(const std::wstring& path, DWORD* system_error) {
     return LoadResult::loaded;
 }
 
-void PluginManager::load_directory(const std::wstring& directory) {
-    std::wstring base = directory;
-    if (!base.empty() && base.back() != L'\\' && base.back() != L'/') base += L'\\';
-    WIN32_FIND_DATAW data = {};
-    HANDLE search = FindFirstFileW((base + L"*.dll").c_str(), &data);
-    if (search == INVALID_HANDLE_VALUE) return;
-    std::vector<std::wstring> names;
-    do { if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(data.cFileName); } while (FindNextFileW(search, &data));
-    FindClose(search);
-    std::sort(names.begin(), names.end(), [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
+void PluginManager::load_directory(const std::wstring& directory) { load_directories({{directory, std::string()}}); }
+
+void PluginManager::load_directories(const std::vector<PluginFolder>& folders) {
+    // Every DLL of every folder: folders in the order given, names in case-insensitive order inside each.
+    std::vector<std::wstring> paths, names;
+    std::vector<std::string> labels;
+    for (const auto& folder : folders) {
+        std::wstring base = folder.path;
+        if (!base.empty() && base.back() != L'\\' && base.back() != L'/') base += L'\\';
+        WIN32_FIND_DATAW data = {};
+        HANDLE search = FindFirstFileW((base + L"*.dll").c_str(), &data);
+        if (search == INVALID_HANDLE_VALUE) continue;
+        std::vector<std::wstring> found;
+        do { if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) found.push_back(data.cFileName); } while (FindNextFileW(search, &data));
+        FindClose(search);
+        std::sort(found.begin(), found.end(), [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
+        for (const auto& name : found) { paths.push_back(base + name); names.push_back(name); labels.push_back(folder.label); }
+    }
     // Read every plugin's declared information first, without running its code (the image is mapped
     // without DllMain or imports and released again), to order dependencies before dependents.
     std::vector<PluginMeta> metas(names.size());
     std::vector<std::string> invalid(names.size());
     std::vector<std::string> utf8(names.size());
+    std::vector<char> shadowed(names.size(), 0); // a later folder has the same file name
     for (std::size_t i = 0; i < names.size(); ++i) {
         char u[1024];
         if (!WideCharToMultiByte(CP_UTF8, 0, names[i].c_str(), -1, u, sizeof(u), nullptr, nullptr)) strcpy_s(u, "<unprintable name>");
-        utf8[i] = u;
         std::string stem = u;
         if (stem.size() > 4 && !_stricmp(stem.c_str() + stem.size() - 4, ".dll")) stem.resize(stem.size() - 4);
         metas[i].file = metas[i].name = stem;
-        HMODULE peek = LoadLibraryExW((base + names[i]).c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+        utf8[i] = labels[i].empty() ? std::string(u) : labels[i] + ": " + u; // the log names the mod folder
+    }
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        // The same file name in a later folder wins (a later mod in the load order).
+        for (std::size_t j = i + 1; j < names.size(); ++j)
+            if (!_wcsicmp(names[i].c_str(), names[j].c_str())) {
+                invalid[i] = utf8[j] + " has the same file name and comes later in the load order";
+                shadowed[i] = 1;
+                break;
+            }
+        if (!invalid[i].empty()) continue;
+        HMODULE peek = LoadLibraryExW(paths[i].c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
         if (!peek) continue; // load() reports why
         std::string error;
-        if (!read_plugin_info(reinterpret_cast<const BLSE_PluginInfo*>(GetProcAddress(peek, "BLSE_Plugin")), stem, metas[i], error))
+        if (!read_plugin_info(reinterpret_cast<const BLSE_PluginInfo*>(GetProcAddress(peek, "BLSE_Plugin")), metas[i].file, metas[i], error))
             invalid[i] = "its BLSE_Plugin information is invalid: " + error;
         FreeLibrary(peek);
     }
+    // Plan the order without the skipped copies (they would clash by name with the copy that wins).
+    std::vector<std::size_t> kept;
+    std::vector<PluginMeta> kept_metas;
+    for (std::size_t i = 0; i < names.size(); ++i)
+        if (!shadowed[i]) { kept.push_back(i); kept_metas.push_back(metas[i]); }
+    std::vector<std::size_t> planned;
+    std::vector<std::string> planned_refused;
+    plan_load_order(kept_metas, info_.version, planned, planned_refused);
     std::vector<std::size_t> order;
-    std::vector<std::string> refused;
-    plan_load_order(metas, info_.version, order, refused);
+    std::vector<std::string> refused(names.size());
+    for (const std::size_t k : planned) order.push_back(kept[k]);
+    for (std::size_t k = 0; k < kept.size(); ++k) refused[kept[k]] = planned_refused[k];
     for (std::size_t i = 0; i < names.size(); ++i) {
         const std::string& why = !invalid[i].empty() ? invalid[i] : refused[i];
         if (why.empty()) continue;
@@ -889,7 +946,7 @@ void PluginManager::load_directory(const std::wstring& directory) {
     for (const std::size_t i : order) {
         if (!invalid[i].empty()) continue;
         DWORD error = ERROR_SUCCESS;
-        const LoadResult result = load(base + names[i], &error);
+        const LoadResult result = load(paths[i], &error);
         const PluginMeta* meta = result == LoadResult::loaded ? own_plugin(metas[i].name.c_str()) : nullptr;
         char line[1400];
         if (error != ERROR_SUCCESS) sprintf_s(line, "plugin %.300s: %s (Windows error %lu)", utf8[i].c_str(), describe(result), error);
@@ -2727,6 +2784,62 @@ int BLSE_CALL PluginManager::list_item_classes(void* ctx, char* buffer, size_t c
         copy_out(item_classes_report(), buffer, capacity, size);
         return 1;
     } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::add_outfit(void* ctx, const char* id, const char* fields) {
+    HostCallScope host_call_("add_outfit");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try {
+        std::string why;
+        const int r = blse::register_outfit_text(s->owner, id, fields, plugin_name(s->owner), &why);
+        if (r == 0) plugin_log(("add_outfit refused: " + why).c_str());
+        return r;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::wear_outfit(void* ctx, const char* id) {
+    HostCallScope host_call_("wear_outfit");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try {
+        if (!id || !*id) {
+            if (!blse::outfits_available()) return -1;
+            blse::take_off_outfit();
+            return 1;
+        }
+        std::string why;
+        const int r = blse::wear_outfit(id, &why);
+        if (r == 0) plugin_log(("wear_outfit refused: " + why).c_str());
+        return r;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::worn_outfit(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("worn_outfit");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try { copy_out(blse::worn_outfit(), buffer, capacity, size); return 1; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::list_outfits(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("list_outfits");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try { copy_out(blse::outfits_report(), buffer, capacity, size); return 1; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::set_player_model(void* ctx, const char* model, unsigned options) {
+    HostCallScope host_call_("set_player_model");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try {
+        std::string why;
+        const int r = blse::set_player_model(model, options, &why);
+        if (r == 0) plugin_log(("set_player_model refused: " + why).c_str());
+        return r;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::player_model(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("player_model");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try { copy_out(blse::player_model(), buffer, capacity, size); return 1; } catch (...) { return 0; }
 }
 int BLSE_CALL PluginManager::set_chargen_clan_rule(void* ctx, const char* clan, const char* replacement) {
     HostCallScope host_call_("set_chargen_clan_rule");

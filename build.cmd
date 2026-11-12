@@ -9,7 +9,7 @@ if not exist build mkdir build
 if not exist build\obj mkdir build\obj
 
 set "CXX=cl /nologo /std:c++17 /permissive- /utf-8 /W4 /EHsc /MT /O2 /Zi /Iinclude /Isrc /Fobuild\obj\ /Fdbuild\obj\"
-set "CORE=src\log.cpp src\build_profile.cpp src\message_bus.cpp src\plugin_manager.cpp src\python_api.cpp src\python_module.cpp src\save_store.cpp src\console.cpp src\module_check.cpp src\script_loader.cpp src\inline_hook.cpp src\entity_outputs.cpp src\damage.cpp src\stats.cpp src\plugin_guard.cpp src\game_events.cpp src\crash_report.cpp src\dialog.cpp src\game_entities.cpp src\inventory.cpp src\entity_events.cpp src\hud_text.cpp src\menus.cpp src\hud_overlay.cpp src\disciplines.cpp src\dialog_control.cpp src\input.cpp src\plugin_info.cpp src\saveload.cpp src\patch_registry.cpp src\gameplay_events.cpp src\signature.cpp src\cvars.cpp src\items.cpp src\menu_contents.cpp src\menu_sounds.cpp src\camera_sound.cpp src\game_files.cpp src\ini_files.cpp src\models.cpp src\appearance.cpp src\chargen.cpp src\translations.cpp src\frame_stats.cpp src\json_files.cpp src\entity_data.cpp src\python_strings.cpp src\shared_db.cpp src\npc_ai.cpp src\world.cpp src\mod_paths.cpp src\keyvalues_merge.cpp src\entity_lump.cpp src\mod_files.cpp src\mod_files_python.cpp src\dialog_content.cpp src\python_content.cpp src\companions.cpp src\animation.cpp src\animation_python.cpp src\draw_callbacks.cpp src\model_anims.cpp src\item_classes.cpp src\item_classes_python.cpp"
+set "CORE=src\log.cpp src\build_profile.cpp src\message_bus.cpp src\plugin_manager.cpp src\python_api.cpp src\python_module.cpp src\save_store.cpp src\console.cpp src\module_check.cpp src\script_loader.cpp src\inline_hook.cpp src\entity_outputs.cpp src\damage.cpp src\stats.cpp src\plugin_guard.cpp src\game_events.cpp src\crash_report.cpp src\dialog.cpp src\game_entities.cpp src\inventory.cpp src\entity_events.cpp src\hud_text.cpp src\menus.cpp src\hud_overlay.cpp src\disciplines.cpp src\dialog_control.cpp src\input.cpp src\plugin_info.cpp src\saveload.cpp src\patch_registry.cpp src\gameplay_events.cpp src\signature.cpp src\cvars.cpp src\items.cpp src\menu_contents.cpp src\menu_sounds.cpp src\camera_sound.cpp src\game_files.cpp src\ini_files.cpp src\models.cpp src\appearance.cpp src\chargen.cpp src\translations.cpp src\frame_stats.cpp src\json_files.cpp src\entity_data.cpp src\python_strings.cpp src\shared_db.cpp src\npc_ai.cpp src\world.cpp src\mod_paths.cpp src\keyvalues_merge.cpp src\entity_lump.cpp src\mod_files.cpp src\mod_files_python.cpp src\dialog_content.cpp src\python_content.cpp src\companions.cpp src\animation.cpp src\animation_python.cpp src\draw_callbacks.cpp src\model_anims.cpp src\item_classes.cpp src\item_classes_python.cpp src\outfits.cpp src\outfits_python.cpp"
 
 echo == runtime
 %CXX% /MP /LD src\runtime.cpp %CORE% /Febuild\blse.vtm /link /INCREMENTAL:NO /PDB:build\blse.pdb /IMPLIB:build\obj\blse.lib >build\obj\runtime.txt || (type build\obj\runtime.txt & exit /b 1)
@@ -27,6 +27,13 @@ cl /nologo /W4 /MT /Iinclude /Fobuild\obj\ /LD tests\c_plugin.c /Febuild\c_plugi
 if not exist build\plugin-dir mkdir build\plugin-dir
 copy /y build\hello_plugin.dll build\plugin-dir\a_hello.dll >nul
 copy /y tests\no_entry_plugin.cpp build\plugin-dir\not_a_dll.txt >nul
+rem Plugins in two folders, as the loose plugins folder and a mod folder (load_directories).
+if not exist build\plugin-mods\loose mkdir build\plugin-mods\loose
+if not exist build\plugin-mods\modA mkdir build\plugin-mods\modA
+copy /y build\meta\aaa_dependent.dll build\plugin-mods\loose\aaa_dependent.dll >nul
+copy /y build\hello_plugin.dll build\plugin-mods\loose\a_hello.dll >nul
+copy /y build\hello_plugin.dll build\plugin-mods\modA\a_hello.dll >nul
+copy /y build\meta\meta_base.dll build\plugin-mods\modA\meta_base.dll >nul
 
 echo == tests
 %CXX% /MP tests\unit_tests.cpp %CORE% /Febuild\unit_tests.exe >build\obj\unit_tests.txt || (type build\obj\unit_tests.txt & exit /b 1)

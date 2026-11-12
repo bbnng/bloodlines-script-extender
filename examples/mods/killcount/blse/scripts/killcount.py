@@ -1,6 +1,6 @@
 # killcount: an example BLSE Python mod (Python 2.1, the game's interpreter).
 #
-# Install: copy this file to <game>\Bin\loader\blse\scripts\killcount.py
+# Install: copy the folder examples\mods\killcount to <game>\Bin\loader\blse\mods\killcount
 #
 # Counts the NPCs the player kills, per kind (classname), and keeps the counts with the save game.
 # Console command:

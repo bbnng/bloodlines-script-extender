@@ -7,6 +7,7 @@
 #include "log.h"
 #include "entity_data.h"
 #include "appearance.h"
+#include "outfits.h"
 #include <windows.h>
 #include <cctype>
 #include <cmath>
@@ -428,7 +429,7 @@ void refresh_kept_positions() {
 }
 
 int __fastcall hook_save_state(void* self, void*) {
-    try { entity_data_before_save(); refresh_kept_positions(); appearance_before_save(); } catch (...) {} // b0.5.40: positions to find entities again
+    try { entity_data_before_save(); refresh_kept_positions(); appearance_before_save(); outfits_before_save(); } catch (...) {} // b0.5.40: positions to find entities again
     const bool ours = GetCurrentThreadId() == model_thread && !scaled.empty();
     if (ours) {
         for (Scaled& r : scaled) {
@@ -439,6 +440,7 @@ int __fastcall hook_save_state(void* self, void*) {
         }
     }
     const int result = original_save_state(self, nullptr);
+    outfits_after_save(); // the outfit's model back on the player
     if (ours) {
         for (Scaled& r : scaled) {
             if (!record_alive(r)) continue;

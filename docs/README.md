@@ -6,21 +6,22 @@ BLSE is in beta, but its API is stable: later versions only add to it, so mods m
 
 | You want to | Start with |
 |---|---|
+| See everything BLSE can do | [Features](features.md) |
 | Install BLSE or mods that need it | [Installing and troubleshooting](installing.md) |
 | Know where a mod's files go (scripts, plugins, mod folders, settings) | [Where mod files go](mod-structure.md) |
 | Make your first mod, **without any programming** | [Start here: your first mod](start-here.md): a step-by-step guide that changes an item, adds a new sword and puts it in a shop |
 | Make things happen in the game (react to events, show text, add commands) | [Getting started with Python mods](python/getting-started.md): starts from zero, no Python knowledge needed |
 | Write native C++ plugins | [Plugins: getting started](plugins/getting-started.md) (for programmers) |
 
-There are three kinds of BLSE mods, and one mod can mix them:
+Every mod is one folder in `Bin/loader/blse/mods`. It can hold three kinds of things, and one mod can mix them:
 
-- **Mod folders**: folders of game files and small text files. No code. New and changed items, merchants, dialogue lines, quests, map changes, models, textures and sounds. [Mod folders](python/mod-folders.md)
+- **Game files and small text files**: no code. New and changed items, merchants, dialogue lines, quests, map changes, models, textures and sounds. [Mod folders](python/mod-folders.md)
 - **Python scripts**: `.py` text files that react to what happens in the game. Most mods that need logic are scripts.
 - **Native plugins**: compiled C++ DLLs, for programmers who need speed or to change the game's own code.
 
 ## Python mods
 
-Python mods are single `.py` files (the game's Python 2.1) that BLSE runs at game start. This is the easiest way to make a mod that does things.
+Python mods are `.py` files (the game's Python 2.1) in a mod folder's `blse/scripts`, which BLSE runs at game start. This is the easiest way to make a mod that does things.
 
 | Page | Covers |
 |---|---|
@@ -31,7 +32,7 @@ Python mods are single `.py` files (the game's Python 2.1) that BLSE runs at gam
 | [Combat, damage, stats and Disciplines](python/combat.md) | Damage rules, stat changes, Disciplines (blocking, cost), kills, pushes, the game's Python errors |
 | [The world](python/world.md) | Spawning and teleporting entities, inventories of any character, finding entities, console variables, frame rate, camera, sounds |
 | [NPC AI](python/npc-ai.md) | Relationships and enemies, schedules, moving and following, senses, why an NPC does not fire |
-| [Models and appearance](python/appearance.md) | Scaling models and single bones, faces, skins, body groups, colour, materials |
+| [Models and appearance](python/appearance.md) | Scaling models and single bones, faces, skins, body groups, colour, materials, outfits for the player |
 | [Animation](python/animation.md) | A model's sequences, playing one on any NPC, the current animation, start and end events, rules for an activity, new animations for the game's models, swinging bones |
 | [Companions](python/companions.md) | NPCs that go with the player through level changes and fight beside them |
 | [Saved data, settings and translations](python/data.md) | Save-game data, values on entities, the shared database, JSON, `.ini` settings, translated text |
@@ -48,7 +49,7 @@ Plugins are 32-bit DLLs that use the C API in `include/blse_api.h`. Use one when
 |---|---|
 | [Getting started](plugins/getting-started.md) | The plugin contract, plugin information, the host API, messaging, building, examples |
 | [Events, filters and game rules](plugins/events-and-filters.md) | Events, character creation, damage and Discipline filters, stat changes, dialogue, keys |
-| [The world, saved data and settings](plugins/world-and-data.md) | Save-game data, settings, world functions, NPC AI, animation, models and appearance, camera, sound |
+| [The world, saved data and settings](plugins/world-and-data.md) | Save-game data, settings, world functions, NPC AI, animation, models and appearance, player outfits, camera, sound |
 | [Interface](plugins/interface.md) | On-screen text, game screens, the HUD overlay, translated text |
 | [Drawing with Direct3D 9](plugins/drawing.md) | Draw callbacks before and after the HUD overlay, the game's device, device loss (b0.5.49) |
 | [Hooks and crash reports](plugins/hooks-and-crashes.md) | Hooking game code through BLSE, plugin crashes, reading a crash log |

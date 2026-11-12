@@ -56,6 +56,12 @@ public:
     LoadResult load(const std::wstring& path, DWORD* system_error = nullptr);
     // Loads every *.dll in `directory` in case-insensitive name order and logs each result.
     void load_directory(const std::wstring& directory);
+    // A folder of plugins and how the log names it ("" for the loose plugins folder, else the mod).
+    struct PluginFolder { std::wstring path; std::string label; };
+    // Loads the plugins of several folders as one set, in the same order as one folder (dependencies
+    // first, otherwise by file name). When two folders hold a DLL of the same file name, the later
+    // folder's is loaded (the load order rule of mod folders) and the other is logged as not loaded.
+    void load_directories(const std::vector<PluginFolder>& folders);
     std::size_t loaded_count() const { return loaded_; }
     bool on_thread() const { return GetCurrentThreadId() == thread_; }
     // The plugin name (file name without .dll) for an owner, or nullptr.
@@ -74,6 +80,19 @@ public:
     const std::string& last_reason() const { return last_reason_; }
     // Number of plugins disabled after a crash (including crashes in BLSE_PluginLoad).
     std::size_t crashed_count() const { return crashed_; }
+    // How a plugin's registrations end. One table serves all three endings, so a new feature is added
+    // in one place and every ending it skips says why:
+    //   declined: BLSE_PluginLoad returned 0 and the DLL is unloaded, so everything goes;
+    //   crashed:  the DLL stays loaded and its records refuse calls (Session::crashed);
+    //   shutdown: the manager is destroyed (tests; in the game it lives as long as the process).
+    enum Ending : unsigned { ending_declined = 1, ending_crashed = 2, ending_shutdown = 4 };
+    struct CleanupStep {
+        const char* what;
+        unsigned endings;              // Ending bits
+        const char* kept_on_crash;     // why the step does not run on a crash (nullptr: it runs)
+        const char* kept_at_shutdown;  // why it does not run at shutdown (nullptr: it runs)
+    };
+    static std::vector<CleanupStep> cleanup_plan(); // the table, in the order it runs (for tests)
 private:
     // The host API given to the plugin lives here, so plugins may keep the pointer (b0.5.6).
     struct Session { PluginManager* manager; Owner owner; std::string name; bool crashed = false; BLSE_HostAPI api = {}; PluginMeta meta; };
@@ -133,6 +152,9 @@ private:
     void disable(Session& s, const char* where, const Fault& fault, const Checkpoint& before);
     void disable(Session& s, const char* where, const Fault& fault); // no state to restore
     void forget(Owner owner); // drops the trampolines of `owner`
+    struct Release { CleanupStep step; void (*run)(PluginManager& m, Session& s); };
+    static const std::vector<Release>& releases();
+    void release(Session& s, Ending why); // runs every step of the table that `why` includes
     MessageBus& bus_;
     BLSE_LogFn log_;
     HostInfo info_;
@@ -335,6 +357,12 @@ private:
     static int BLSE_CALL model_animations(void*, const char*, char*, size_t, size_t*);
     static int BLSE_CALL add_item_class(void*, const char*, const char*);
     static int BLSE_CALL list_item_classes(void*, char*, size_t, size_t*); // the API's item_classes
+    static int BLSE_CALL add_outfit(void*, const char*, const char*);
+    static int BLSE_CALL wear_outfit(void*, const char*);
+    static int BLSE_CALL worn_outfit(void*, char*, size_t, size_t*);
+    static int BLSE_CALL list_outfits(void*, char*, size_t, size_t*);
+    static int BLSE_CALL set_player_model(void*, const char*, unsigned);
+    static int BLSE_CALL player_model(void*, char*, size_t, size_t*);
     struct NativeClanFilter { BLSE_ChargenClanFilterFn filter; void* user; Session* session; };
     static int run_clan_filter(void* user, int clan, const char* clan_name, int old_clan);
     std::vector<std::unique_ptr<NativeClanFilter>> clan_filters_;

@@ -1,4 +1,4 @@
-# The sample mod folder's BLSE script (runs after Bin/loader/blse/scripts). Python 2.1.
+# The sample mod folder's BLSE script (runs in the mods' load order). Python 2.1.
 import blse
 
 

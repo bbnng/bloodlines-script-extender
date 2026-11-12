@@ -219,6 +219,7 @@ void __cdecl on_init_hotkeys() {
 
 // ChangeClan(manager, clan, player): thiscall, ret 8; sub esp,20h; push ebx; mov ebx,[esp+28h].
 constexpr std::uint32_t rva_change_clan = 0x206aa0, rva_clans = 0x738d10;
+constexpr int max_clans = 4096; // a sanity limit: the table has 330 clans with the Unofficial Patch
 const unsigned char change_clan_code[8] = {0x83, 0xEC, 0x20, 0x53, 0x8B, 0x5C, 0x24, 0x28};
 InlineHook clan_hook;
 unsigned char* server_base = nullptr;
@@ -240,7 +241,7 @@ int clan_index(const std::string& name, const std::string& like) {
     if (!server_base || name.empty()) return -1;
     const int count = clan_count();
     int fallback = -1;
-    for (int k = 0; k < count && k < 256; ++k) {
+    for (int k = 0; k < count && k < max_clans; ++k) {
         const std::string n = clan_name(k);
         if (_stricmp(n.c_str(), name.c_str()) == 0) return k;
         if (clan_name_matches(name, n)) {
@@ -297,7 +298,7 @@ void __fastcall hook_change_clan(void* manager, void* edx, int clan, void* playe
             if (applied < 0 || (applied == session.clan && clan != session.clan)) {
                 const std::string prefix = prefix_of(clan_name(clan));
                 std::vector<int> ring; // the clans with that prefix, in table order
-                for (int k = 0, count = clan_count(); k < count && k < 256; ++k)
+                for (int k = 0, count = clan_count(); k < count && k < max_clans; ++k)
                     if (_stricmp(prefix_of(clan_name(k)).c_str(), prefix.c_str()) == 0) ring.push_back(k);
                 const int n = static_cast<int>(ring.size());
                 const int at = static_cast<int>(std::find(ring.begin(), ring.end(), clan) - ring.begin());

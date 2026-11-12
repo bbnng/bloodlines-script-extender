@@ -862,6 +862,15 @@ std::vector<std::wstring> mod_script_dirs() {
     return out;
 }
 
+std::vector<std::pair<std::wstring, std::string>> mod_plugin_dirs() {
+    std::vector<std::pair<std::wstring, std::string>> out;
+    for (const auto& m : state().mods) {
+        const std::wstring dir = m.dir + L"\\blse\\plugins";
+        if (is_dir(dir)) out.push_back({dir, m.name});
+    }
+    return out;
+}
+
 std::size_t mod_files_patched_prefix(const void* code) {
     if (!st || !st->hooked) return 0;
     for (int i = 0; i < hook_count; ++i)

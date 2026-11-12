@@ -1,7 +1,8 @@
-// sprint: the Sprint example mod as a native BLSE plugin (the same as examples/scripts/sprint.py;
+// sprint: the Sprint example mod as a native BLSE plugin (the same as examples/mods/sprint/blse/scripts/sprint.py;
 // install one of the two, not both: they use the same console commands and settings file).
 //
-// Build as a 32-bit DLL (build.cmd does) and copy it to <game>\Bin\loader\blse\plugins\sprint.dll.
+// Build as a 32-bit DLL (build.cmd does) and copy it to <game>\Bin\loader\blse\mods\sprint\blse\plugins\sprint.dll
+// (instead of the folder's blse\scripts\sprint.py: install one of the two).
 // Settings: <game>\Bin\loader\blse\config\sprint.ini (examples/config/sprint.ini; made with the
 // defaults if it is missing). After editing it, type "sprint reload" in the console.
 //

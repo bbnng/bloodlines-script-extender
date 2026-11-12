@@ -16,9 +16,7 @@ What gets installed:
 | Path (inside the game folder) | Purpose |
 |---|---|
 | `Bin/loader/blse.vtm` | The BLSE runtime |
-| `Bin/loader/blse/scripts/` | Python mods (`.py` files) |
-| `Bin/loader/blse/plugins/` | Native plugins (`.dll` files) |
-| `Bin/loader/blse/mods/` | Mod folders (see below) |
+| `Bin/loader/blse/mods/` | Mod folders: one folder per mod, with its files, Python scripts and plugins (see below) |
 | `Bin/loader/blse/blse.log` | The log of the current run (`blse.log.old`: the previous run). It stops growing at 64 MiB |
 
 BLSE creates more folders when mods need them: `config/` (settings, `.ini`), `data/` (JSON files), `translations/` (text for each language), `cache/` (files BLSE built from several mods' changes; safe to delete) and crash logs next to `blse.log`.
@@ -27,16 +25,17 @@ BLSE creates more folders when mods need them: `config/` (settings, `.ini`), `da
 
 Not sure where a download goes? [Where mod files go](mod-structure.md) shows every folder, how to recognise each kind of mod and the common mistakes.
 
-Python mods go in `Bin/loader/blse/scripts/`, plugins in `Bin/loader/blse/plugins/`. Scripts and plugins load at game start in alphabetical order. A mod's own page may name other mods it needs; a plugin whose dependencies are missing is not loaded, and the log says why.
+Every mod is one folder in `Bin/loader/blse/mods/` (see [Mod folders](#mod-folders) below). Its Python scripts are in the folder's `blse/scripts/`, its plugins (`.dll` files) in `blse/plugins/`, and they load at game start. A mod's own page may name other mods it needs; a mod or plugin whose requirements are missing is not loaded, and the log says why.
 
 Plugins are native code with the same rights as the game: only install plugins from people you trust.
 
 ### Mod folders
 
-Some mods come as a folder (for example `my_mod` with `models`, `sound`, `vdata` ... inside). Put the whole folder in `Bin/loader/blse/mods/`. You do not copy anything into the game's own folders and nothing is replaced, so several such mods can be installed together.
+A mod comes as a folder (for example `my_mod` with `models`, `sound`, `vdata`, `blse` ... inside). Put the whole folder in `Bin/loader/blse/mods/`. You do not copy anything into the game's own folders and nothing is replaced, so several such mods can be installed together.
 
 - **Order**: `Bin/loader/blse/config/loadorder.txt` lists the mod folders. Mods are combined where they can be; where two change the same thing (a file, a line of dialogue, a value), the one further down wins. BLSE adds new folders to the end; move a line to change the order, or put `-` in front of a name to switch that mod off. Mods that build on other mods go below them. `blse.log` lists the order and every conflict.
-- **A mod is off**: a mod can name what it needs (a BLSE version, other mods). If something is missing, BLSE switches that mod off and says why: type `blse` in the console, or see `blse.log`.
+- **A mod is off**: a mod can name what it needs (a BLSE version, other mods). If something is missing, BLSE switches that mod off and says why: type `blse` in the console, or see `blse.log`. A mod that is off runs none of its scripts and loads none of its plugins.
+- **Two plugins with the same file name**: if two mods ship a `.dll` with the same name, only the one from the mod further down is loaded; the log names the other as not loaded.
 - **Removing**: delete the mod's folder. Keep the mod while you play a game you started with it: a save can contain items, quests or characters from it, and a save holding a new item from a removed mod makes the game crash when it loads.
 
 ## Settings

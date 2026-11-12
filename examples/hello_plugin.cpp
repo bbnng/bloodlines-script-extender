@@ -1,5 +1,5 @@
 ﻿// Minimal BLSE plugin: logs one line at load. Build as a 32-bit DLL and place it in
-// Bin/loader/blse/plugins/.
+// Bin/loader/blse/mods/<your mod>/blse/plugins/.
 #include "blse_api.h"
 
 extern "C" BLSE_EXPORT int BLSE_CALL BLSE_PluginLoad(const BLSE_HostAPI* host) {

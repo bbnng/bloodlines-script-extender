@@ -1,6 +1,6 @@
 # companion: an example companion library for BLSE (Python 2.1, the game's interpreter).
 #
-# Install: copy this file to <game>\Bin\loader\blse\scripts\companion.py
+# Install: copy the folder examples\mods\companion to <game>\Bin\loader\blse\mods\companion
 #
 # Built only on public BLSE functions; BLSE's core gives it:
 #   blse.set_companion       the NPC goes with the player through level changes (its whole state)

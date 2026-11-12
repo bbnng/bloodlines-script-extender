@@ -1,12 +1,12 @@
 # whereami: an example BLSE Python mod (Python 2.1, the game's interpreter).
 #
-# Install: copy this file to <game>\Bin\loader\blse\scripts\whereami.py
+# Install: copy the folder examples\mods\whereami to <game>\Bin\loader\blse\mods\whereami
 #
 # Console commands:
 #   whereami          shows the current map, how you got here, and how many areas you
 #                     entered in this playthrough
 #
-# Shows: running from the scripts folder, game events, a console command, and saving a
+# Shows: running from a mod folder, game events, a console command, and saving a
 # value with the game through the game's own G object.
 import __main__
 import blse

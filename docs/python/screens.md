@@ -2,6 +2,49 @@
 
 The game's menus and screens: reading and restyling them, adding to them, mods' own windows, button sounds and blocked screens. Text and elements drawn over the game are in [the HUD overlay](interface.md#hud-overlay).
 
+Come here when your mod changes one of the game's screens (renames a button, adds a line to the character sheet, recolours the Esc menu), opens a window of its own with buttons, text fields, checkboxes and lists, gives buttons sounds, or replaces a game screen (its own inventory instead of the game's).
+
+A first example: a console command that opens a small window with a button; clicking the button closes it.
+
+```python
+import blse
+
+def open_hello(name, args):
+    blse.window_create('mymod_hello', 'Hello', 200, 150, 300, 160)
+    blse.menu_add_label('mymod_hello', '', 'text', 'Good evening, Kindred.', 20, 40, 260, 30)
+    blse.menu_add_button('mymod_hello', '', 'close', 'Close', 100, 100, 100, 30)
+
+def on_button(topic, data):
+    screen, path = data.split('\0')
+    if screen == 'mymod_hello' and path == 'close':
+        blse.window_remove('mymod_hello')
+
+blse.subscribe('blse.menu_button', on_button)
+blse.add_command('hello', open_hello, 'hello: opens a small window')
+```
+
+**Read this first**
+
+- **A screen must be open** to read or change it: most `menu_` functions return `0` (or `None`) when the screen named is not open. Change a game screen from a `blse.menu_opened` handler.
+- **Your windows count as screens**: a window's name works as `screen` in every `menu_` function, and `''` as path is the window itself.
+- **Changes do not last.** The game may rebuild a screen each time it opens or when the player does something in it; labels and buttons you add live as long as the screen (or window) does. Python's windows, added panels, styles and button sound rules are removed when Python starts again with the engine: your script makes them again.
+- **Nothing is saved.**
+- **Find panel names with `menu_panels`**: log it once and look up the `path` of the panel you want.
+- These functions need a game version BLSE recognizes (they return `0` / `None` otherwise).
+
+## Words used on this page
+
+- **Screen**: one of the game's menus or panels with a name BLSE gives it (`'game_menu'`, `'inventory'`, `'character'`, see the table below), or a mod's window by its name.
+- **Panel**: one rectangle of a screen: a label, a button, an image, a text field, or a container of other panels. Screens are trees of panels (Valve's VGUI system).
+- **Path**: names a panel inside a screen: the names from the screen down, joined by `/` (`'StatsPanel/HumanityLabel'`). `''` is the screen itself. A panel without a name is named by its position, `#0`, `#1`, ... Case does not matter.
+- **Parent path**: the panel a new panel is put into (`''` for the screen itself). Positions of new panels are relative to it.
+- **Pixels**: positions and sizes on this page are in screen pixels, from the parent's top left corner (unlike the HUD overlay, which uses fractions).
+- **Kind**: what a panel is: `'label'`, `'button'`, `'text_entry'` (a text field), `'image'`, `'panel'` (another VGUI panel) or `''`.
+- **Command**: a word a button sends to its screen when clicked (`'Close'`).
+- **Owner**: who added a panel or window (Python or a plugin). You can only remove or change the style of what your side added, unless stated.
+- **Pattern**: a text with wildcards: `*` any characters, `?` one character.
+- **Payload**: the text an event hands to your handler: fields separated by NUL characters (character 0), read with `data.split('\0')`.
+
 ## Menus and screens
 
 On builds with the analyzed `vgui2.dll` (b0.5.17):
@@ -21,6 +64,20 @@ On builds with the analyzed `vgui2.dll` (b0.5.17):
 | `map`, `hotkeys`, `character_creation`, `dialog`, `console`, `loading` | Other screens |
 
 Delivered immediately (menus run outside game logic).
+
+### `blse.menu_opened` and `blse.menu_closed`
+
+(b0.5.17) `blse.menu_opened` fires when a game screen opens, `blse.menu_closed` when it closes (only after it was reported open; tabs close with their screen). Use `menu_opened` to change a screen each time it appears.
+
+Payload, in order: `cls` (the panel's class, `'CVMainMenu'`), `name` (BLSE's name for the screen, `'game_menu'`; see the table above).
+
+```python
+def on_open(topic, data):
+    cls, name = data.split('\0')
+    if name == 'character':
+        blse.log('character screen opened')
+blse.subscribe('blse.menu_opened', on_open)
+```
 
 ### What a screen shows
 
@@ -55,6 +112,118 @@ def on_open(topic, data):
 blse.subscribe('blse.menu_opened', on_open)
 ```
 
+#### `blse.open_menus`
+
+```python
+blse.open_menus()   # -> [name, ...]
+```
+
+The names of the screens open now (`['game_menu']`, `[]` in play). Use it to check whether the player is in a menu.
+
+#### `blse.menu_panels`
+
+```python
+blse.menu_panels(screen)   # -> [(path, class, visible, x, y, w, h, text, kind, image, command), ...] or None
+```
+
+Lists a screen and every panel in it (the screen first, with path `''`). Use it to find the paths of the panels you want to change, and to read the text of text fields.
+
+- `screen` (str): a screen's name or a mod window's name.
+- Returns tuples of: `path` (str), `class` (str, the panel's VGUI class), `visible` (1 or 0), `x`, `y`, `w`, `h` (int, pixels), `text` (str for labels, buttons and text fields, else `None`), `kind` (see [Words used on this page](#words-used-on-this-page)), `image` (an image panel's image, else `None`), `command` (b0.5.32; the command a button sends, else `None`). `None` if the screen is not open. Raises `RuntimeError` if memory runs out.
+
+```python
+for path, cls, visible, x, y, w, h, text, kind, image, command in blse.menu_panels('game_menu') or []:
+    blse.log('%s %s %s' % (path, kind, text))
+```
+
+#### `blse.menu_set_text`, `blse.menu_set_visible` and `blse.menu_move`
+
+```python
+blse.menu_set_text(screen, path, text)        # -> 1 or 0
+blse.menu_set_visible(screen, path, visible)  # -> 1 or 0
+blse.menu_move(screen, path, x, y[, w, h])    # -> 1 or 0
+```
+
+Change one panel of an open screen: its text (labels, buttons, text fields, b0.5.31), whether it is shown (`visible` 1 or 0), or its position and, with `w` and `h`, its size (pixels, relative to its parent). All return `1`, or `0` if the screen is not open, the path names no panel, or the panel cannot take the change (text on an image).
+
+```python
+blse.menu_set_text('game_menu', 'BTN_OPTIONS', 'Settings')
+blse.menu_set_visible('game_menu', 'BTN_QUIT', 0)
+blse.menu_move('game_menu', 'BTN_OPTIONS', 40, 200, 300, 30)
+```
+
+#### `blse.menu_press` and `blse.menu_command`
+
+```python
+blse.menu_press(screen, path)              # -> 1 or 0
+blse.menu_command(screen, path, command)   # -> 1 or 0
+```
+
+(b0.5.31) `menu_press` presses a button as a mouse click does. `menu_command` gives a panel (usually the screen, path `''`) a command, the way its buttons do: Source's standard dialogs take `'Close'`; Bloodlines' own screens do not use commands (press their buttons instead). Both return `1`, or `0` if the screen is not open or the panel cannot take it.
+
+```python
+blse.menu_command('options', '', 'Close')
+```
+
+#### `blse.menu_set_image`
+
+```python
+blse.menu_set_image(screen, path, image)   # -> 1 or 0
+```
+
+(b0.5.31) Shows another picture in an image panel (`kind == 'image'`). `image` is a name below `materials/vgui/` as in the game's `.res` files (`'hud/signs/ventrue'`). Returns `1`, or `0` if the screen is not open or the panel is not an image panel.
+
+#### `blse.menu_add_label`, `blse.menu_add_button`, `blse.menu_add_image` and `blse.menu_add_text_entry`
+
+```python
+blse.menu_add_label(screen, parent_path, name, text, x, y, w, h)                    # -> 1 or 0
+blse.menu_add_button(screen, parent_path, name, text, x, y, w, h)                   # -> 1 or 0
+blse.menu_add_image(screen, parent_path, name, image, x, y, w, h)                   # -> 1 or 0
+blse.menu_add_text_entry(screen, parent_path, name, text, x, y, w, h[, multiline])  # -> 1 or 0
+```
+
+Add a panel of the game's own kind to an open screen or a window: a label (b0.5.31), a button (b0.5.32, clicks send [`blse.menu_button`](#blsemenu_button)), an image (b0.5.32) or a text field (b0.5.36). Called again with the same `name`, they update the panel added before.
+
+- `screen`: an open screen or a window. `parent_path`: the panel to put it in (`''`: the screen).
+- `name` (str): your name for it; not empty, without `/`, not starting with `#`. Its path is then `parent_path + '/' + name` (or just `name` on the screen).
+- `text` (str): the text shown; a `$` text is translated for labels and buttons ([translations](data.md#translated-strings)). For a text field it is real text the player has to delete (for a faint hint use `menu_set_hint`).
+- `image` (str): as for `menu_set_image`; not empty.
+- `x`, `y`, `w`, `h` (int): pixels, relative to the parent.
+- `multiline` (int, optional): `1` for a text field of several lines (Enter starts a new one).
+- Return `1`, or `0` if the screen is not open, the parent cannot hold panels, or the name is not allowed.
+
+```python
+def on_open(topic, data):
+    cls, name = data.split('\0')
+    if name == 'character':
+        blse.menu_add_label('character', '', 'mymod_note', 'Feeding: 3 tonight', 30, 520, 300, 24)
+blse.subscribe('blse.menu_opened', on_open)
+```
+
+Read a text field's text with `menu_panels` (its `text`), change it with `menu_set_text`.
+
+#### `blse.menu_remove`
+
+```python
+blse.menu_remove(screen, path)   # -> 1 or 0
+```
+
+(b0.5.31) Removes a label, button, image, text field or control Python added. Returns `1`, or `0` if Python added no such panel.
+
+#### `blse.menu_button`
+
+(b0.5.32) Fires when a button a mod added is clicked (Python's or a plugin's; also rows of [lists](#controls-lists-and-blocked-screens)). Delivered at the next painted frame, outside the game's click handling, so a handler may remove the button or its window.
+
+Payload, in order: `screen` (the screen or window), `path` (the button's path, `'<list>/<row>'` for a list row).
+
+```python
+def on_button(topic, data):
+    screen, path = data.split('\0')
+    if screen == 'notes' and path == 'save':
+        blse.log('save pressed')
+blse.subscribe('blse.menu_button', on_button)
+```
+
 ### Windows of the game's own kind
 
 | Function / topic | |
@@ -85,6 +254,40 @@ blse.subscribe('blse.menu_closed', on_menu)
 blse.subscribe('blse.level_shutdown', lambda topic, data: blse.window_remove('notes'))
 ```
 
+#### `blse.window_create`
+
+```python
+blse.window_create(name, title, x, y, w, h)   # -> 1 or 0
+```
+
+Makes and shows a window like the game's own dialogs (title bar, close button, moved and resized by the player). Use it for a mod's settings, a shop, a notebook.
+
+- `name` (str): 1 to 63 characters of `A-Z a-z 0-9 _ -`; used as `screen` in every `menu_` function.
+- `title` (str): the title bar's text (a `$` text is translated).
+- `x`, `y`, `w`, `h` (int): position and size in pixels; `w` and `h` must be more than 0.
+- Returns `1`, or `0` for a bad name or size, a window of that name made by another mod, or when the game's interface is not ready. Called again for your window: a new title, position and size, and shown again if the player closed it (b0.5.37).
+
+#### `blse.window_show`, `blse.window_remove` and `blse.windows`
+
+```python
+blse.window_show(name[, visible])   # -> 1 or 0
+blse.window_remove(name)            # -> 1 or 0
+blse.windows()                      # -> [name, ...]
+```
+
+`window_show` shows (`visible` 1, the default) or hides (`0`) one of Python's windows. `window_remove` deletes it with everything in it. Both return `1`, or `0` if Python has no window of that name. `windows()` lists every mod's windows.
+
+#### `blse.window_closed`
+
+Fires when the player closes a window with its close button. The window is hidden, not deleted: `window_show(name, 1)` shows it again. Payload: the window's `name` (one field).
+
+```python
+def on_closed(topic, data):
+    if data == 'notes':
+        blse.log('notes closed')
+blse.subscribe('blse.window_closed', on_closed)
+```
+
 ### Restyling
 
 Colors and fonts of any panel: the game's screens (the Esc menu's buttons, the inventory's and character screen's labels) and mods' own panels and windows. A screen applies its scheme (its colors and fonts) when it is shown, sometimes again later: BLSE keeps the style and sets it again whenever the game changes it, for as long as the panel exists. A screen the game makes anew (some are made each time they open) needs it again: restyle in `blse.menu_opened`. The latest change wins when two mods restyle the same panel.
@@ -101,14 +304,45 @@ A Python restart gives every panel Python restyled its own look back; a plugin's
 
 ```python
 def on_opened(topic, data):
-    if data == 'game_menu':
-        for name in ('BTN_CONTINUE', 'BTN_SAVEGAME'):
-            blse.menu_set_colors('game_menu', name, '#E0C060')
-            blse.menu_set_font('game_menu', name, 'Georgia', 22, 700)
+    cls, name = data.split('\0')
+    if name == 'game_menu':
+        for button in ('BTN_CONTINUE', 'BTN_SAVEGAME'):
+            blse.menu_set_colors('game_menu', button, '#E0C060')
+            blse.menu_set_font('game_menu', button, 'Georgia', 22, 700)
 blse.subscribe('blse.menu_opened', on_opened)
 ```
 
 Round corners and other shapes: VGUI draws rectangles only. A window can still look rounded: make its background transparent (`menu_set_colors(name, '', None, '#00000000')`) and put an image with rounded corners behind its contents (`menu_add_image` with your own material).
+
+#### `blse.menu_set_colors`
+
+```python
+blse.menu_set_colors(screen, path, fg[, bg])   # -> 1 or 0
+```
+
+(b0.5.37) Sets a panel's text colour (`fg`) and background (`bg`), as `'#RRGGBB'` or `'#RRGGBBAA'`; `None` keeps one of them. Giving neither, or a bad colour, raises `ValueError`. Returns `1`, or `0` if the screen is not open or the path names no panel.
+
+#### `blse.menu_set_font`
+
+```python
+blse.menu_set_font(screen, path, face, size[, weight])   # -> 1 or 0
+```
+
+(b0.5.37) A font for a label, button or text field: `face` 1 to 63 characters, `size` 6 to 128 pixels, `weight` 100 to 900 (default 400; 700 bold). Bad values raise `ValueError`. Returns `1`, or `0` if the panel cannot take a font, the screen is not open, or the game has not drawn its first frame yet.
+
+#### `blse.menu_set_border`, `blse.menu_reset_style` and `blse.menu_set_hint`
+
+```python
+blse.menu_set_border(screen, path, visible)   # -> 1 or 0
+blse.menu_reset_style(screen, path)           # -> 1 or 0
+blse.menu_set_hint(screen, path, hint)        # -> 1 or 0
+```
+
+(b0.5.37) `menu_set_border` switches a panel's outline on (`1`) or off (`0`). `menu_reset_style` gives a panel Python restyled the game's own colours, font and outline back (`0` if Python did not restyle it). `menu_set_hint` sets the faint hint of a text field a mod added (`None` or `''` removes it). All return `1` on success, else `0`.
+
+```python
+blse.menu_set_hint('notes', 'text', 'Write here...')
+```
 
 ### Button sounds
 
@@ -149,6 +383,55 @@ blse.set_button_sound('*', '*', 'click', 'interface/bubble_click_off.wav')
 blse.set_button_sound('game_menu', 'BTN_QUIT', 'hover', 'mymod/ui/creak.wav')  # beats the '*' rule
 ```
 
+#### `blse.set_button_sound`
+
+```python
+blse.set_button_sound(screen, button, kind, file[, volume[, pitch]])   # -> 1 or 0
+```
+
+(b0.5.49) Gives buttons a sound. Use it for a mod that makes the menus feel alive, or for your own window's buttons.
+
+- `screen` (str): a screen or window name, or a pattern (`'*'` every screen).
+- `button` (str): a button's path as `menu_panels` shows it, its own name, or a pattern.
+- `kind` (str): `'hover'`, `'leave'`, `'press'` or `'click'` (see the table above).
+- `file` (str or `None`): a sound below `sound/` (`'interface/bubble_click_on.wav'`); `''` or `None` removes your rule for this screen, button and kind.
+- `volume` (float, optional): 0 to 1, default 1. `pitch` (int, optional): 100 is normal (default).
+- Returns `1`, or `0` for bad values.
+
+#### `blse.button_sounds`
+
+```python
+blse.button_sounds([screen])   # -> [(screen, button, kind, file, volume, pitch, mine), ...]
+```
+
+(b0.5.49) Lists every mod's button sound rules, oldest first; with `screen`, only rules whose screen pattern matches it. `mine` is `1` for Python's rules. Use it to find out which mod set a sound.
+
+#### `blse.play_ui_sound`
+
+```python
+blse.play_ui_sound(file[, volume[, pitch]])   # -> 1 or 0
+```
+
+(b0.5.49) Plays an interface sound (below `sound/`) the way the main menu plays its own: also at the main menu with no level loaded, and over the paused Esc menu. `volume` 0 to 1 (default 1), `pitch` 100 normal. Returns `1`, or `0` if it could not be played. For sounds in the world, see [the world page](world.md).
+
+```python
+blse.play_ui_sound('interface/bubble_click_on.wav', 0.8)
+```
+
+#### `blse.menu_hover`
+
+(b0.5.49) Fires when a button of an open screen or window lights up under the pointer. Delivered at the next painted frame. Listening to it attaches BLSE to every button of the open screens, so listen only while needed.
+
+Payload, in order: `screen`, `path` (the button's path).
+
+```python
+def on_hover(topic, data):
+    screen, path = data.split('\0')
+    if screen == 'game_menu':
+        blse.log('pointer on ' + path)
+blse.subscribe('blse.menu_hover', on_hover)
+```
+
 ### Controls, lists and blocked screens
 
 The game's own controls, added like `menu_add_button` (to a game screen or a mod's window; they live as long as it does). Positions and sizes in pixels. Each returns 1 or 0.
@@ -181,3 +464,90 @@ def open_bag(topic, data):
 blse.menu_block('inventory')
 blse.subscribe('blse.menu_blocked', open_bag)
 ```
+
+#### `blse.menu_add_checkbox`, `blse.menu_add_slider`, `blse.menu_add_dropdown` and `blse.menu_add_progress`
+
+```python
+blse.menu_add_checkbox(screen, parent_path, name, text, checked, x, y, w, h)              # -> 1 or 0
+blse.menu_add_slider(screen, parent_path, name, minimum, maximum, value, x, y, w, h)      # -> 1 or 0
+blse.menu_add_dropdown(screen, parent_path, name, items, selected, x, y, w, h)            # -> 1 or 0
+blse.menu_add_progress(screen, parent_path, name, value, x, y, w, h)                      # -> 1 or 0
+```
+
+The game's own controls, for a settings window. `screen`, `parent_path`, `name`, `x`, `y`, `w`, `h` as for [`menu_add_label`](#blsemenu_add_label-blsemenu_add_button-blsemenu_add_image-and-blsemenu_add_text_entry).
+
+- Checkbox: `text` its label, `checked` 1 or 0.
+- Slider: whole numbers from `minimum` to `maximum` (`maximum` must be above `minimum`, else `ValueError`), starting at `value`.
+- Drop-down: `items` a list of 1 to 256 strings (else `ValueError`), `selected` the text chosen at first.
+- Progress bar: `value` from 0 to 1.
+- Return `1`, or `0` if the screen is not open or the parent cannot hold panels.
+
+When the player changes a checkbox, slider or drop-down, [`blse.menu_changed`](#blsemenu_changed) fires.
+
+```python
+blse.window_create('mymod_cfg', 'My mod', 200, 120, 360, 220)
+blse.menu_add_checkbox('mymod_cfg', '', 'hud', 'Show the counter', 1, 20, 40, 300, 24)
+blse.menu_add_slider('mymod_cfg', '', 'speed', 1, 10, 5, 20, 80, 300, 24)
+blse.menu_add_dropdown('mymod_cfg', '', 'mode', ['easy', 'normal', 'hard'], 'normal', 20, 120, 200, 24)
+```
+
+#### `blse.menu_add_list`, `blse.menu_list_add` and `blse.menu_list_clear`
+
+```python
+blse.menu_add_list(screen, parent_path, name, x, y, w, h)    # -> 1 or 0
+blse.menu_list_add(screen, list_path, row, text[, height])   # -> 1 or 0
+blse.menu_list_clear(screen, list_path)                      # -> 1 or 0
+```
+
+A scrolling list of rows; each row is a button. `menu_list_add` adds a row named `row` at the end, or gives an existing row new text; `height` is 8 to 512 pixels (default 24, else `ValueError`). A click on a row fires `blse.menu_button` with the path `'<list>/<row>'`. `menu_list_clear` removes every row. All return `1`, or `0` if the screen is not open or `list_path` is not a list Python added.
+
+#### `blse.menu_value`, `blse.menu_set_value` and `blse.menu_set_items`
+
+```python
+blse.menu_value(screen, path)               # -> str or None
+blse.menu_set_value(screen, path, value)    # -> 1 or 0
+blse.menu_set_items(screen, path, items)    # -> 1 or 0
+```
+
+`menu_value` reads a control's value as text: `'1'`/`'0'` for a checkbox, a slider's number, a progress bar's fraction (`'0.400'`), a drop-down's chosen text; also for the game's own controls (the options screens). `None` for other panels or when the screen is not open.
+
+`menu_set_value` sets a checkbox, slider, progress bar or drop-down (also the game's own); `value` may be text or a number (it is turned into text). It does not fire `blse.menu_changed`. `menu_set_items` gives a drop-down Python added new choices (a list of up to 256 strings, else `ValueError`). Both return `1`, or `0` if the panel is not such a control or the screen is not open.
+
+```python
+if blse.menu_value('mymod_cfg', 'hud') == '1':
+    blse.ini_set('mymod', 'General', 'hud', 1)
+```
+
+#### `blse.menu_changed`
+
+Fires when the player changes a checkbox, slider or drop-down a mod added (not changes made with `menu_set_value`).
+
+Payload, in order: `screen`, `path`, `value` (the new value as text, as `menu_value` gives it).
+
+```python
+def on_changed(topic, data):
+    screen, path, value = data.split('\0')
+    if screen == 'mymod_cfg' and path == 'speed':
+        blse.ini_set('mymod', 'General', 'speed', int(value))
+blse.subscribe('blse.menu_changed', on_changed)
+```
+
+#### `blse.menu_block`
+
+```python
+blse.menu_block(screen[, on])   # -> 1 or 0
+```
+
+(b0.5.46) Keeps a game screen from opening (`on` 1, the default) or lets it open again (`0`), so a mod can show its own instead. `screen` is exactly one of `'inventory'`, `'character'`, `'journal'`, `'map'`, `'hotkeys'`, `'game_menu'` (lower case; another name raises `ValueError`). Returns `1`, or `0` if it could not be set. See the table above for how the keys behave.
+
+#### `blse.menu_blocked`
+
+(b0.5.46) Fires when the player presses the key of a blocked screen: show your own screen now. Payload, in order: `cls`, `name`, as for `blse.menu_opened` (see the `open_bag` example above).
+
+#### `blse.hud_in_menus`
+
+```python
+blse.hud_in_menus(id[, on])   # -> 1 or 0
+```
+
+Lets one of Python's [HUD overlay](interface.md#hud-overlay) elements also be drawn, and clicked, while game screens are open, in the game's menu and in the main menu (`on` 1, the default), or not (`0`). Returns `1` if Python has an element with this `id`, else `0`.

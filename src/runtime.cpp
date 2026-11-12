@@ -56,6 +56,8 @@
 #include "model_anims.h"
 #include "item_classes.h"
 #include "item_classes_python.h"
+#include "outfits.h"
+#include "outfits_python.h"
 #include "draw_callbacks.h"
 #include "menu_sounds.h"
 #include <cstdint>
@@ -251,6 +253,11 @@ void builtin_item_classes(void*, const CommandArgs&) {
     item_classes_console([](const char* text) { if (state && state->console) state->console->print(text); });
 }
 
+// Built-in console command `outfits`: registered player outfits and the worn one.
+void builtin_outfits(void*, const CommandArgs&) {
+    outfits_console([](const char* text) { if (state && state->console) state->console->print(text); });
+}
+
 // Native work at every safe point, before queued Python messages are delivered.
 bool entity_events_ready = false;
 void frame_work() {
@@ -264,6 +271,7 @@ void frame_work() {
     camera_tick();
     models_tick();
     appearance_tick(); // b0.5.47: held flex values, kept looks
+    outfits_tick();    // the player's outfit, after loads and level changes
     chargen_tick();    // b0.5.47: the character creation's finish
     entity_data_tick(); // b0.5.40: a new level's stored values are matched to its entities
     item_tick(state ? &state->bus : nullptr);
@@ -281,16 +289,17 @@ void flush_python() {
     if (state && state->module && state->module_installed) state->module->flush_deferred();
 }
 
-// Python mods from <root>\scripts, after plugins (so they can talk to them) and before post_load.
+// Python scripts from <root>\scripts (the old loose folder, still read but not created; new mods
+// use mod folders), then <mod>\blse\scripts; after plugins (so they can talk to them), before post_load.
 void run_python_scripts(State& s) {
     reload_translations(); // edited translation files and blse.ini are read again with the scripts
     if (!s.module_installed) return;
     if (s.module) s.module->capture_error_output(); // tracebacks also go to blse.log (b0.5.40; always, b0.5.43)
     const std::wstring dir = s.root + L"scripts";
-    CreateDirectoryW(dir.c_str(), nullptr);
     install_mod_files_python(s.python, plugin_log); // mod folders: blse functions, sys.path
     install_animation_python(s.python, plugin_log); // b0.5.49: blse.play_animation and friends
     install_item_classes_python(s.python, plugin_log); // new item classes: blse.add_item_class
+    install_outfits_python(s.python, plugin_log); // blse.add_outfit, blse.wear_outfit
     const ScriptRun r = run_scripts(s.python, dir, plugin_log);
     if (r.run || r.failed || r.skipped)
         log::writef("%u script(s) run, %u failed, %u skipped", r.run, r.failed, r.skipped);
@@ -385,6 +394,9 @@ void hook_game_events(State& s, bool final) {
         log::write(init_item_classes(GetModuleHandleW(L"vampire.dll"), s.info.build_profile, s.main_thread, plugin_log)
                        ? "item classes: available (hooks installed when a mod adds an item class)"
                        : "item classes: unavailable for this build (vampire's CreateEntityByName differs)");
+        log::write(init_outfits(GetModuleHandleW(L"vampire.dll"), s.info.build_profile, s.main_thread, plugin_log)
+                       ? "outfits: available (hook installed when a mod first puts an outfit on the player)"
+                       : "outfits: unavailable for this build (vampire's player model code differs)");
         const InventoryResult inv = install_inventory(GetModuleHandleW(L"vampire.dll"), s.info.build_profile, s.bus, s.main_thread, plugin_log);
         log::writef(inv.installed ? "inventory: %s" : "inventory unavailable: %s", inv.reason);
         if (inv.installed) {
@@ -429,6 +441,7 @@ void on_level_init(const char*, const void* payload, std::size_t size, void* use
     camera_level_changed(); // a camera a mod placed in the last level does not carry over
     models_level_changed(); // scaled eye heights, boxes and hit boxes end with the level
     appearance_level_changed(); // bone modifiers and flex holds end with the level (kept ones come back)
+    outfits_level_changed();    // the outfit slot is read from the save again
     entity_data_level_changed(); // values on entities are looked up again for the new level
     const std::string data(static_cast<const char*>(payload), size);
     std::string fields[4];
@@ -471,6 +484,7 @@ void first_start(State& s) {
     mod_files_mount_search_paths();
     model_anims_read_mod_files(plugin_log); // mods' blse/animations.txt, before plugins and scripts register theirs
     item_classes_read_mod_files(plugin_log); // new item classes: mods' blse/items.txt
+    outfits_read_mod_files(plugin_log);      // mods' blse/outfits.txt
     const char* crash_reason = "";
     if (install_crash_report({runtime_version, s.info.build_profile, s.main_thread}, &crash_reason))
         log::write("crash report: BLSE section added to the game's crash log");
@@ -486,6 +500,9 @@ void first_start(State& s) {
                    builtin_anim_models, &s);
     s.console->add(0, "item_classes", "Lists the new item classes mods added (blse/items.txt, blse.add_item_class, plugins) and their templates.",
                    builtin_item_classes, &s);
+    s.console->add(0, "outfits", "Lists the player outfits mods registered (blse/outfits.txt, blse.add_outfit, plugins), the worn one and the player's model.",
+                   builtin_outfits, &s);
+    set_outfits_bus(&s.bus); // blse.outfit_changed
     if (s.python_bound) {
         s.module = new PythonModule(s.python, s.bus, s.info, plugin_log, s.console);
         if (entity_layout_for(s.info.build_profile)) {
@@ -498,6 +515,7 @@ void first_start(State& s) {
         s.saves = new GameSaveStore(s.python);
         set_models_store(s.saves); // kept model scales (b0.5.39)
         set_appearance_store(s.saves); // kept looks (b0.5.47)
+        set_outfits_store(s.saves);    // the worn outfit
         set_entity_data_store(s.saves); // values on entities (b0.5.40)
         set_companions_store(s.saves); // companions
         set_shared_db_store(s.saves, s.main_thread); // the shared database (b0.5.42)
@@ -521,7 +539,10 @@ void first_start(State& s) {
         s.plugins->set_discipline_filters(&s.discipline_filters);
         s.plugins->set_dialog_control(&s.dialog_control);
     }
-    s.plugins->load_directory(s.root + L"plugins");
+    // The old loose plugins folder (still read, not created) and every loaded mod's blse\plugins.
+    std::vector<PluginManager::PluginFolder> plugin_folders = {{s.root + L"plugins", std::string()}};
+    for (const auto& d : mod_plugin_dirs()) plugin_folders.push_back({d.first, d.second});
+    s.plugins->load_directories(plugin_folders);
     log::writef("%u plugin(s) loaded", static_cast<unsigned>(s.plugins->loaded_count()));
     run_python_scripts(s);
     s.bus.publish(BLSE_MSG_POST_LOAD, nullptr, 0);

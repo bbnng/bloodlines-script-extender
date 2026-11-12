@@ -1,6 +1,6 @@
 # sprint: an example BLSE Python mod (Python 2.1, the game's interpreter).
 #
-# Install: copy this file to <game>\Bin\loader\blse\scripts\sprint.py
+# Install: copy the folder examples\mods\sprint to <game>\Bin\loader\blse\mods\sprint
 # Settings: <game>\Bin\loader\blse\config\sprint.ini (examples/config/sprint.ini, with comments; if
 # it is missing, the mod makes one with the defaults). Edit it with any text editor, then type
 # "sprint reload" in the console.

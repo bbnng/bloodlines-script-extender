@@ -41,6 +41,7 @@
 #include "animation.h"
 #include "model_anims.h"
 #include "item_classes.h"
+#include "outfits.h"
 #include "world.h"
 #include "companions.h"
 #include "translations.h"
@@ -1136,6 +1137,32 @@ static bool has_line(const char* a, const char* b) {
     for (auto& l : plugin_lines) if (l.find(a) != std::string::npos && l.find(b) != std::string::npos) return true;
     return false;
 }
+// The one table that ends a plugin's registrations (declined, crashed, shutdown).
+static void test_cleanup_plan() {
+    SECTION("plugin cleanup table");
+    const auto plan = PluginManager::cleanup_plan();
+    CHECK(plan.size() >= 20);
+    std::vector<std::string> kept_on_crash;
+    bool every_step_on_decline = true, reasons_match = true, named = true;
+    for (const auto& step : plan) {
+        named = named && step.what && *step.what;
+        // Declining unloads the DLL: nothing of the plugin may be left.
+        every_step_on_decline = every_step_on_decline && (step.endings & PluginManager::ending_declined);
+        // A step either runs or says why not, for both other endings.
+        const bool on_crash = (step.endings & PluginManager::ending_crashed) != 0;
+        const bool at_shutdown = (step.endings & PluginManager::ending_shutdown) != 0;
+        reasons_match = reasons_match && (on_crash == (step.kept_on_crash == nullptr)) &&
+                        (at_shutdown == (step.kept_at_shutdown == nullptr));
+        if (step.kept_on_crash && *step.kept_on_crash) kept_on_crash.push_back(step.what);
+        else if (!on_crash) reasons_match = false; // an empty reason
+        if (!at_shutdown && !(step.kept_at_shutdown && *step.kept_at_shutdown)) reasons_match = false;
+    }
+    CHECK(named && every_step_on_decline && reasons_match);
+    // What a crash keeps is a decision: changing this list needs a reason in the table.
+    const std::vector<std::string> expected = {"item classes", "outfits", "trampoline records", "game patches", "queued tasks"};
+    CHECK(kept_on_crash == expected);
+}
+
 static void test_plugin_manager() {
     SECTION("plugin manager");
     const std::wstring d = dir_of_exe();
@@ -1947,6 +1974,20 @@ static void test_plugin_info() {
         CHECK(pm.load(dir_of_exe() + L"meta\\meta_tooold.dll") == LoadResult::refused && pm.last_reason().find("2.0 or newer") != std::string::npos);
     }
     CHECK(!PluginManager::find_plugin("metabase")); // gone with its manager
+    {
+        // Plugins in several folders (the loose folder, then mod folders): one set, dependencies across
+        // folders, and the later folder's DLL wins a file name both have.
+        meta_events.clear();
+        meta_log.clear();
+        PluginManager pm(bus, meta_log_sink, {"b0.5.26", nullptr});
+        const std::wstring root = dir_of_exe() + L"plugin-mods\\";
+        pm.load_directories({{root + L"loose", ""}, {root + L"modA", "modA"}, {root + L"missing", "gone"}});
+        CHECK(meta_events.size() == 3 && meta_events[0] == "meta.loaded=metabase" && meta_events[1] == "meta.loaded=dependent" && meta_events[2] == "meta.sees=1.2.0");
+        CHECK(meta_logged("plugin modA: meta_base.dll: loaded (metabase") && meta_logged("plugin aaa_dependent.dll: loaded (dependent"));
+        CHECK(meta_logged("plugin a_hello.dll: not loaded: modA: a_hello.dll has the same file name and comes later in the load order"));
+        CHECK(meta_logged("plugin modA: a_hello.dll: loaded"));
+        CHECK(pm.loaded_count() == 3);
+    }
 }
 
 // ---------------------------------------------------------------- Cvars, items, input control (b0.5.29)
@@ -4282,8 +4323,15 @@ void test_animation() {
           offsetof(BLSE_HostAPI, model_animations) == offsetof(BLSE_HostAPI, add_model_animations) + sizeof(void*));
     // New item classes follow the model animations.
     CHECK(offsetof(BLSE_HostAPI, add_item_class) == offsetof(BLSE_HostAPI, model_animations) + sizeof(void*) &&
-          offsetof(BLSE_HostAPI, item_classes) == offsetof(BLSE_HostAPI, add_item_class) + sizeof(void*) &&
-          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, item_classes) + sizeof(void*));
+          offsetof(BLSE_HostAPI, item_classes) == offsetof(BLSE_HostAPI, add_item_class) + sizeof(void*));
+    // player outfits follow the item classes, in this order, at the end.
+    CHECK(offsetof(BLSE_HostAPI, add_outfit) == offsetof(BLSE_HostAPI, item_classes) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, wear_outfit) == offsetof(BLSE_HostAPI, add_outfit) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, worn_outfit) == offsetof(BLSE_HostAPI, wear_outfit) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, list_outfits) == offsetof(BLSE_HostAPI, worn_outfit) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, set_player_model) == offsetof(BLSE_HostAPI, list_outfits) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, player_model) == offsetof(BLSE_HostAPI, set_player_model) + sizeof(void*) &&
+          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, player_model) + sizeof(void*));
     {
         // b0.5.49: clan rules while a character is made; the later rule for a clan wins.
         std::vector<ChargenClanRule> rules(3);
@@ -4738,6 +4786,135 @@ void test_model_anims() {
           !sequence_out_of_range(50, 0));
 }
 
+void test_outfits() {
+    // ids and model paths
+    std::string s;
+    CHECK(valid_outfit_id("Leather_Jacket2", s) && s == "leather_jacket2");
+    CHECK(!valid_outfit_id("", s) && !valid_outfit_id("a b", s) && !valid_outfit_id("jacket-1", s) && !valid_outfit_id(nullptr, s) &&
+          !valid_outfit_id(std::string(64, 'a').c_str(), s));
+    CHECK(outfit_model_path(" Models\\Character\\PC\\Male\\Jacket.MDL ", s) && s == "Models/Character/PC/Male/Jacket.MDL");
+    CHECK(outfit_model_path("character/pc/a.mdl", s) && s == "models/character/pc/a.mdl");
+    CHECK(!outfit_model_path("models/a.txt", s) && !outfit_model_path("../a.mdl", s) && !outfit_model_path("c:/a.mdl", s) &&
+          !outfit_model_path("", s) && !outfit_model_path("models/a\tb.mdl", s) && !outfit_model_path("models/" + std::string(130, 'a') + ".mdl", s));
+    CHECK(same_model("models/Character/PC/x.mdl", "character\\pc\\X.MDL") && !same_model("models/a.mdl", "models/b.mdl") && !same_model("", ""));
+    // fields
+    OutfitDef d;
+    std::string why;
+    CHECK(parse_outfit_field(d, "male", "models/m.mdl", why) && d.male == "models/m.mdl");
+    CHECK(parse_outfit_field(d, " Female ", " f.mdl ", why) && d.female == "models/f.mdl");
+    CHECK(parse_outfit_field(d, "male.Nosferatu", "models/nos.mdl", why) && d.clan_male.size() == 1 && d.clan_male[0].first == "Nosferatu");
+    CHECK(parse_outfit_field(d, "male.nosferatu", "models/nos2.mdl", why) && d.clan_male.size() == 1 && d.clan_male[0].second == "models/nos2.mdl");
+    CHECK(parse_outfit_field(d, "skin", "2", why) && d.skin == 2);
+    CHECK(!parse_outfit_field(d, "skin", "-1", why) && !parse_outfit_field(d, "skin", "x", why) && !parse_outfit_field(d, "skin", "1024", why) && d.skin == 2);
+    CHECK(parse_outfit_field(d, "body.Hair", "1", why) && parse_outfit_field(d, "body.hair", "3", why) && d.body.size() == 1 && d.body[0].second == 3);
+    CHECK(!parse_outfit_field(d, "body", "1", why) && !parse_outfit_field(d, "body.x", "256", why));
+    CHECK(parse_outfit_field(d, "material.models/character/pc/male/jacket", "models/mymod/jacket_red", why) && d.materials.size() == 1);
+    CHECK(parse_outfit_field(d, "material.hat", "", why) && d.materials.size() == 2 && d.materials[1].second.empty());
+    CHECK(parse_outfit_field(d, "name", "Leather jacket", why) && d.name == "Leather jacket");
+    CHECK(!parse_outfit_field(d, "colour", "red", why) && why.find("unknown key") != std::string::npos);
+    CHECK(!parse_outfit_field(d, "male", "jacket.txt", why) && d.male == "models/m.mdl");
+    // the model for a clan and gender
+    CHECK(outfit_model_for(d, "Player_Nosferatu", true) == "models/nos2.mdl" && outfit_model_for(d, "Nosferatu", true) == "models/nos2.mdl");
+    CHECK(outfit_model_for(d, "Player_Brujah", true) == "models/m.mdl" && outfit_model_for(d, "Player_Nosferatu", false) == "models/f.mdl");
+    OutfitDef only;
+    only.id = "only";
+    CHECK(!outfit_is_complete(only, why));
+    only.female = "models/f.mdl";
+    CHECK(outfit_is_complete(only, why) && outfit_model_for(only, "Player_Brujah", true).empty());
+    // blse/outfits.txt
+    std::vector<std::string> errors;
+    const auto defs = parse_outfit_file("\xEF\xBB\xBF; a store\r\nstray = 1\r\n[Leather_Jacket]\r\nname = \"Leather jacket\"\r\nmale = models/a/m.mdl\r\n"
+                                        "female = models/a/f.mdl\r\nskin = 1\r\nbody.hair = 2\r\n\r\n[bad id!]\r\nmale = models/x.mdl\r\n"
+                                        "[nomodel]\r\nskin = 1\r\n[partly]\r\nmale = models/p.mdl\r\ncolor = red\r\n", errors);
+    CHECK(defs.size() == 2 && defs[0].id == "leather_jacket" && defs[0].name == "Leather jacket" && defs[0].male == "models/a/m.mdl" &&
+          defs[0].female == "models/a/f.mdl" && defs[0].skin == 1 && defs[0].body.size() == 1 && defs[1].id == "partly");
+    CHECK(errors.size() == 5); // stray key, bad id, no model, unknown key, "registered without the bad keys"
+    // clan models
+    std::vector<ClanModels> clans(2);
+    clans[0].clan = "Player_Brujah";
+    clans[0].male[0] = "models/character/pc/male/brujah/armor0/brujah_male_armor_0.mdl";
+    clans[0].female[3] = "models/character/pc/female/brujah/armor3/brujah_female_armor_3.mdl";
+    clans[1].clan = "Player_Nosferatu";
+    clans[1].male[5] = "models/character/pc/male/nosferatu/armor5/nos.mdl";
+    bool male = false;
+    CHECK(match_clan_model(clans, "Models\\Character\\PC\\Male\\Brujah\\Armor0\\Brujah_Male_Armor_0.mdl", male) == 0 && male);
+    CHECK(match_clan_model(clans, "character/pc/female/brujah/armor3/brujah_female_armor_3.mdl", male) == 0 && !male);
+    CHECK(match_clan_model(clans, "models/character/pc/male/nosferatu/armor5/nos.mdl", male) == 1 && male);
+    CHECK(match_clan_model(clans, "models/character/npc/other.mdl", male) == -1 && match_clan_model(clans, "", male) == -1);
+    // the player's own clan first when several clans list the model
+    std::vector<ClanModels> shared(3);
+    shared[0].clan = "NPC_Brujah";
+    shared[0].male[0] = "models/character/pc/male/brujah/armor0/brujah_male_armor_0.mdl";
+    shared[1].clan = "Player_Brujah";
+    shared[1].male[0] = "models/character/pc/male/brujah/armor0/brujah_male_armor_0.mdl";
+    shared[2].clan = "Player_Gangrel";
+    shared[2].female[1] = "models/character/pc/female/gangrel/armor1/gangrel_female_armor_1.mdl";
+    male = false;
+    CHECK(match_clan_model_for(shared, "models/character/pc/male/brujah/armor0/brujah_male_armor_0.mdl", "player_brujah", male) == 1 && male);
+    CHECK(match_clan_model_for(shared, "models/character/pc/male/brujah/armor0/brujah_male_armor_0.mdl", "", male) == 0);
+    CHECK(match_clan_model_for(shared, "models/character/pc/male/brujah/armor0/brujah_male_armor_0.mdl", "Player_Gangrel", male) == 0); // ChangeClan: not the player's clan yet
+    CHECK(match_clan_model_for(shared, "models/character/pc/female/gangrel/armor1/gangrel_female_armor_1.mdl", "Player_Gangrel", male) == 2 && !male);
+    CHECK(match_clan_model_for(shared, "models/character/npc/other.mdl", "Player_Brujah", male) == -1 && match_clan_model_for(shared, "", "Player_Brujah", male) == -1);
+    // the model a save names
+    std::string armor[6];
+    CHECK(clan_model_for_save(armor, "") == "" && clan_model_for_save(armor, "models/x.mdl") == "");
+    armor[0] = "models/character/pc/male/brujah/armor0/brujah_male_armor_0.mdl";
+    armor[2] = "models/character/pc/male/brujah/armor2/brujah_male_armor_2.mdl";
+    CHECK(clan_model_for_save(armor, "Models/Character/PC/Male/Brujah/Armor2/Brujah_Male_Armor_2.mdl") == "Models/Character/PC/Male/Brujah/Armor2/Brujah_Male_Armor_2.mdl");
+    CHECK(clan_model_for_save(armor, "") == armor[0]);
+    CHECK(clan_model_for_save(armor, "models/character/pc/male/gangrel/armor0/gangrel_male_armor_0.mdl") == armor[0]); // another character's
+    CHECK(clan_model_for_save(armor, "models/character/npc/unique/stalker.mdl") == armor[0]);
+    // save records
+    OutfitRecord r, back;
+    r.kind = "outfit"; r.value = "leather_jacket"; r.skin_before = 0; r.body_before = 4;
+    CHECK(format_outfit_record(r) == "outfit\tleather_jacket\t0\t4");
+    CHECK(parse_outfit_record(format_outfit_record(r), back) && back.kind == "outfit" && back.value == "leather_jacket" && back.skin_before == 0 && back.body_before == 4);
+    CHECK(parse_outfit_record("model\tmodels/x.mdl", back) && back.kind == "model" && back.skin_before == -1);
+    CHECK(!parse_outfit_record("", back) && !parse_outfit_record("hat\tx", back) && !parse_outfit_record("outfit\t", back));
+    CHECK(format_outfit_record(OutfitRecord()).empty());
+    // options
+    bool ok = false;
+    CHECK(parse_outfit_options("keep", ok) == outfit_keep && ok && parse_outfit_options("", ok) == 0 && ok && parse_outfit_options(nullptr, ok) == 0 && ok);
+    parse_outfit_options("keep forever", ok);
+    CHECK(!ok);
+    // the registry before vampire.dll is known (tests): later registrations win; owners
+    const std::size_t before = outfit_registrations().size();
+    OutfitDef a;
+    a.id = "Test_Coat"; a.male = "models/c/m.mdl"; a.who = "test";
+    CHECK(register_outfit(77, a, &why) == 1);
+    a.female = "models/c/f.mdl"; a.who = "test2";
+    CHECK(register_outfit(77, a, &why) == 1 && outfit_registrations().size() == before + 1);
+    OutfitDef found;
+    CHECK(find_outfit("TEST_COAT", found) && found.female == "models/c/f.mdl" && found.who == "test2" && !find_outfit("nothing", found));
+    OutfitDef bad;
+    bad.id = "no_model";
+    CHECK(register_outfit(77, bad, &why) == 0 && why.find("no model") != std::string::npos);
+    CHECK(register_outfit_text(78, "text_coat", "male=models/t/m.mdl\r\nskin = 3\n\nbody.hood=1", "plugin", &why) == 1 && find_outfit("text_coat", found) &&
+          found.skin == 3 && found.body.size() == 1 && found.who == "plugin");
+    CHECK(register_outfit_text(78, "text_bad", "male models/t/m.mdl", "plugin", &why) == 0 && register_outfit_text(78, "text_bad", "hat=1", "plugin", &why) == 0);
+    CHECK(outfits_report().find("test_coat\ttest2\t\tmodels/c/m.mdl\tmodels/c/f.mdl\n") != std::string::npos);
+    std::string printed;
+    static std::string* sink = nullptr;
+    sink = &printed;
+    outfits_console([](const char* t) { *sink += t; });
+    CHECK(printed.find("test_coat (test2)") != std::string::npos && printed.find("player model override: none") != std::string::npos);
+    // a mod folder's outfit stays BLSE's when a script registers it again
+    OutfitDef m;
+    m.id = "mod_coat"; m.male = "models/m/m.mdl"; m.who = "mod test";
+    CHECK(register_outfit(internal_owner, m, &why) == 1);
+    m.who = "python";
+    CHECK(register_outfit(python_owner, m, &why) == 1);
+    outfits_forget_owner(python_owner);
+    CHECK(find_outfit("mod_coat", found) && found.who == "python");
+    outfits_remove_owner(77);
+    outfits_remove_owner(78);
+    outfits_remove_owner(internal_owner);
+    CHECK(outfit_registrations().size() == before && worn_outfit().empty() && player_model_override().empty());
+    // without the game nothing can be worn
+    CHECK(wear_outfit("nothing", &why) == 0 && !take_off_outfit() && set_player_model(nullptr, 0, &why) == 1);
+    CHECK(wear_outfit("nothing", &why) == 0);
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0); // a crash must not swallow the output
     test_message_bus();
@@ -4753,6 +4930,7 @@ int main() {
     test_damage();
     test_stats();
     test_python_commands();
+    test_cleanup_plan();
     test_plugin_manager();
     test_function_recognition();
     test_dialog();
@@ -4784,6 +4962,7 @@ int main() {
     test_menu_sounds();
     test_model_anims();
     test_item_classes();
+    test_outfits();
     test_json_limits();
     test_menus_camera_sound();
     test_input();

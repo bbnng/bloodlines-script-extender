@@ -24,6 +24,7 @@
 #include "mod_paths.h"
 #include <cstddef>
 #include <string>
+#include <utility>
 #include <vector>
 namespace blse {
 struct ModInfo { std::string name; std::wstring dir; std::string dir_ansi; ModManifest manifest; };
@@ -58,6 +59,8 @@ std::string mod_file_owner(const char* path);
 std::vector<std::string> mod_conflicts();
 std::vector<std::wstring> mod_python_dirs(); // <mod>\python and its subfolders, highest priority first
 std::vector<std::wstring> mod_script_dirs(); // <mod>\blse\scripts that exist, in load order
+// <mod>\blse\plugins that exist, in load order, with the mod's folder name.
+std::vector<std::pair<std::wstring, std::string>> mod_plugin_dirs();
 
 // vdata/system/stats.txt as mods changed it (merge, replacement, provided file or filter): the
 // game's DLLs keep each stat group in a fixed array per character (Attributes 35, Abilities 13,
