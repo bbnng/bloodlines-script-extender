@@ -326,11 +326,12 @@ static void test_layer() {
     CHECK(write_file(root + L"mods\\Beta\\blse\\merge\\dlg\\a.dlg.append", "{2}{World}\r\n"));
     CHECK(write_file(root + L"mods\\Beta\\blse\\maps\\TestMap.txt", "filter:\n{\n\"targetname\" \"bum1\"\n}\nadd:\n{\n\"classname\" \"info_target\"\n}\n"));
     CHECK(write_file(root + L"mods\\Off\\vdata\\items\\x.txt", "off"));
-    CHECK(write_file(root + L"config\\loadorder.txt", "-Off\n"));
+    CHECK(write_file(root + L"config\\loadorder.txt", "-Off\n")); // where 0.6 kept it: moved to mods\ (0.7)
     mod_files_test_start(root, &fakefs::functions);
     CHECK(mod_list().size() == 2 && mod_list()[0].name == "Alpha" && mod_list()[1].name == "Beta");
     std::string order;
-    CHECK(read_file(std::string(temp, temp + wcslen(temp)) + "blse_mod_files_test_" + std::to_string(GetCurrentProcessId()) + "\\config\\loadorder.txt", order) && order == "-Off\nAlpha\r\nBeta\r\n"); // the player's lines stay as written
+    CHECK(read_file(std::string(temp, temp + wcslen(temp)) + "blse_mod_files_test_" + std::to_string(GetCurrentProcessId()) + "\\mods\\loadorder.txt", order) && order == "-Off\nAlpha\r\nBeta\r\n"); // the player's lines stay as written
+    CHECK(GetFileAttributesW((root + L"config\\loadorder.txt").c_str()) == INVALID_FILE_ATTRIBUTES);
     CHECK(mod_conflict_count() == 1 && mod_conflicts().size() == 1 && mod_conflicts()[0] == "vdata/items/x.txt: Alpha < Beta");
     CHECK(mod_file_owner("VDATA\\items\\x.TXT") == "Beta" && mod_file_owner("vdata/system/list.txt") == "(merged)" && mod_file_owner("nothing").empty());
     CHECK(mod_file_owner("readme.txt").empty() && mod_file_owner("save/quick.sav").empty());
@@ -531,7 +532,7 @@ static void test_merge_details() {
     CHECK(write_file(root + L"mods\\A\\blse\\merge\\vdata\\system\\list.txt", "List { \"b\" \"2\" }"));
     CHECK(write_file(root + L"mods\\B\\mod.ini", "[mod]\r\nname = Bee Mod\r\nversion = 2.1\r\n"));
     CHECK(write_file(root + L"mods\\B\\vdata\\items\\b.txt", "b"));
-    CHECK(write_file(root + L"config\\loadorder.txt", "A\r\n-B\r\n"));
+    CHECK(write_file(root + L"mods\\loadorder.txt", "A\r\n-B\r\n"));
     mod_files_test_start(root, &fakefs::functions);
     // Merges never reach the player's settings or saves (as full files).
     CHECK(mod_file_owner("cfg/config.cfg").empty() && mod_file_owner("save/quick.sav").empty());

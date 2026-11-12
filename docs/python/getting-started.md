@@ -71,7 +71,7 @@ blse.add_command('hello', hello, 'hello <text>: prints text')
 
 Start the game, open the console (`~`) and type `hello world`. The mod's lines in `Bin/loader/blse/blse.log` are marked `[python]`: walk into another area and the log gets a line `entered <map name>`.
 
-The folder `hello` is your mod. BLSE adds it to the load order, `Bin/loader/blse/config/loadorder.txt`, the first time it sees it. A `mod.ini` with its name and version is optional (see [mod.ini](mod-folders.md#modini)).
+The folder `hello` is your mod. BLSE adds it to the load order, `Bin/loader/blse/mods/loadorder.txt`, the first time it sees it. A `mod.ini` with its name and version is optional (see [mod.ini](mod-folders.md#modini)).
 
 What each part does:
 
@@ -93,11 +93,11 @@ Things to know:
 - Mods are loaded before the main menu. The game's own objects (`__main__.G`, entities) do not exist yet, so do that work in a handler such as `blse.level_init` or `blse.game_loaded`.
 - Keep a mod's state in `G` (the game's saved globals) when it should be saved with the game, or use [values on entities](data.md#values-on-entities) and the [shared database](data.md#the-shared-database).
 - Start the names of your topics, entity values, files and console commands with your mod's name so mods do not collide.
-- Working examples: the mod folders `examples/mods/killcount`, `whereami`, `companion`, `sprint` (with `examples/config/sprint.ini`), `blse_sample` and `guardtalk` (the release zip has them under `SDK/examples`).
+- Working examples: the mod folders `examples/mods/killcount`, `whereami`, `companion`, `sprint` (with its settings file `examples/mods/sprint/sprint.ini`), `blse_sample` and `guardtalk` (the release zip has them under `SDK/examples`).
 
 ## How scripts are loaded
 
-Put a mod's `.py` files in its mod folder's `blse/scripts/` (`Bin/loader/blse/mods/<your mod>/blse/scripts/`). BLSE runs the scripts at game start, mod by mod in the load order (`Bin/loader/blse/config/loadorder.txt`) and in alphabetical order inside one mod, after native plugins have loaded and before `blse.post_load` is published. No changes to the game's own scripts are needed.
+Put a mod's `.py` files in its mod folder's `blse/scripts/` (`Bin/loader/blse/mods/<your mod>/blse/scripts/`). BLSE runs the scripts at game start, mod by mod in the load order (`Bin/loader/blse/mods/loadorder.txt`) and in alphabetical order inside one mod, after native plugins have loaded and before `blse.post_load` is published. No changes to the game's own scripts are needed.
 
 - Each file runs once as its own module, `blsemod_<name>` in `sys.modules` (so `whereami.py` becomes `blsemod_whereami`, and other scripts can `import blsemod_whereami`). Script names share one namespace across all mods: name yours after your mod.
 - A mod that is switched off in `loadorder.txt` (`-name`), or whose `mod.ini` requirements are not met, runs none of its scripts.

@@ -133,7 +133,7 @@ py::MethodDef methods[] = {
     {"menu_reset_style", nullptr, py::meth_varargs, "menu_reset_style(screen, path) -> 1 or 0. The game's own colors and font again for a panel restyled from Python."},
     {"menu_set_hint", nullptr, py::meth_varargs, "menu_set_hint(screen, path, hint) -> 1 or 0. A hint shown faintly while a text field added from Python is empty ('' for none)."},
     {"menu_set_border", nullptr, py::meth_varargs, "menu_set_border(screen, path, visible) -> 1 or 0. Whether a panel draws its outline (a window's frame lines)."},
-    {"ini_get", nullptr, py::meth_varargs, "ini_get(mod, section, key[, default]) -> the value from Bin/loader/blse/config/<mod>.ini, or default (None). With a number as default, the value is converted to its type (default if it is not a number)."},
+    {"ini_get", nullptr, py::meth_varargs, "ini_get(mod, section, key[, default]) -> the value from <mod>.ini (in the mod folder of that name, else Bin/loader/blse/config/), or default (None). With a number as default, the value is converted to its type (default if it is not a number)."},
     {"ini_set", nullptr, py::meth_varargs, "ini_set(mod, section, key, value) -> 1 or 0. Writes the value (a string or a number; None removes the key) into <mod>.ini, keeping the rest of the file."},
     {"ini_sections", nullptr, py::meth_varargs, "ini_sections(mod) -> list of the sections in <mod>.ini, or None if there is no such file."},
     {"ini_keys", nullptr, py::meth_varargs, "ini_keys(mod, section) -> list of the keys of a section in <mod>.ini, or None if there is no such file."},

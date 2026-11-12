@@ -431,7 +431,8 @@ typedef int (BLSE_CALL *BLSE_HudHintFn)(void *context, const char *id, const cha
  * through the game's surface, so only after it has drawn a frame. menu_reset_style: the game's own
  * look again for a panel this plugin restyled. menu_set_hint: a hint shown faintly while a text field
  * this plugin added is empty ("" none). A plugin's styles are undone when it is disabled or unloaded.
- * ini_get copies the value of `key` in [section] of Bin\loader\blse\config\<mod>.ini (like
+ * ini_get copies the value of `key` in [section] of <mod>.ini: Bin\loader\blse\mods\<mod>\<mod>.ini when a
+ * mod folder of that name exists (0.6.1), else Bin\loader\blse\config\<mod>.ini (like
  * key_binding; 0 if the file or key is missing); ini_set writes it (NULL removes the key), keeping the
  * rest of the file. mod: 1-63 of A-Z a-z 0-9 _ - . */
 typedef int (BLSE_CALL *BLSE_MenuSetColorsFn)(void *context, const char *screen, const char *path, const char *fg, const char *bg);

@@ -2991,6 +2991,7 @@ static void test_b0543() {
     RemoveDirectoryW(folder.c_str());
 }
 
+static std::wstring ini_test_mod_dir; // the mod folder of the settings locator test
 static void test_b0537() {
     SECTION("settings files, restyling helpers, crash reports, stat order");
     // INI text.
@@ -3075,6 +3076,28 @@ static void test_b0537() {
         fake::ErrClear();
         x = fake::call("menu_set_colors", {fake::str("x"), fake::str(""), fake::str("#FF0000")}); CHECK(as_int(x) == 0); py::decref(x);
     }
+    // 0.7: a mod's settings in its own folder. The locator says where a name lives; a 0.6 file in the
+    // settings folder moves there once, and a name without a folder stays in the settings folder.
+    ini_test_mod_dir = std::wstring(temp) + L"blse_ini_mod_" + std::to_wstring(GetCurrentProcessId()) + L"\\";
+    CHECK(ini_set("modx", "S", "k", "old")); // written by "0.6" (no locator): the settings folder
+    set_ini_locator([](const char* name) { return std::string(name) == "modx" ? ini_test_mod_dir : std::wstring(); });
+    CHECK(ini_path("modx") == ini_test_mod_dir + L"modx.ini" && ini_path("sprint") == folder + L"sprint.ini" && ini_path("../x").empty());
+    CreateDirectoryW(ini_test_mod_dir.c_str(), nullptr);
+    const auto moved = ini_move_old_files();
+    CHECK(moved.size() == 1 && moved[0].find("modx.ini moved") != std::string::npos);
+    CHECK(GetFileAttributesW((folder + L"modx.ini").c_str()) == INVALID_FILE_ATTRIBUTES && ini_get("modx", "S", "k", v) && v == "old");
+    CHECK(GetFileAttributesW((folder + L"sprint.ini").c_str()) != INVALID_FILE_ATTRIBUTES); // no mod folder: stays
+    CHECK(ini_set("modx", "S", "k", "new") && ini_get("modx", "S", "k", v) && v == "new");
+    // Both places hold one: the new one is used, the old one is left and named in the log.
+    set_ini_locator(nullptr);
+    CHECK(ini_set("modx", "S", "k", "stale"));
+    set_ini_locator([](const char* name) { return std::string(name) == "modx" ? ini_test_mod_dir : std::wstring(); });
+    const auto both = ini_move_old_files();
+    CHECK(both.size() == 1 && both[0].find("is not used") != std::string::npos && ini_get("modx", "S", "k", v) && v == "new");
+    set_ini_locator(nullptr);
+    DeleteFileW((folder + L"modx.ini").c_str());
+    DeleteFileW((ini_test_mod_dir + L"modx.ini").c_str());
+    RemoveDirectoryW(ini_test_mod_dir.substr(0, ini_test_mod_dir.size() - 1).c_str());
     DeleteFileW((folder + L"sprint.ini").c_str());
     RemoveDirectoryW(folder.c_str());
     set_ini_folder(L"");

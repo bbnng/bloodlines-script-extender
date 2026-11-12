@@ -103,6 +103,18 @@ std::wstring module_path(HMODULE module) {
     return buffer;
 }
 
+// Where a settings file lives (0.6.1): blse.ini beside blse.log; a mod's <name>.ini in its folder when
+// Bin\loader\blse\mods\<name>\ exists (switched off or not); "" for the settings folder (config\).
+std::wstring settings_root;
+std::wstring locate_settings(const char* name) {
+    if (!_stricmp(name, "blse")) return settings_root;
+    if (!_stricmp(name, "mod")) return std::wstring(); // mod.ini is a mod folder's own description
+    std::wstring dir = settings_root + L"mods\\";
+    for (const char* c = name; *c; ++c) dir.push_back(static_cast<wchar_t>(*c)); // ini names are ASCII
+    const DWORD a = GetFileAttributesW(dir.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? dir + L"\\" : std::wstring();
+}
+
 std::wstring self_directory() {
     HMODULE self = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -471,7 +483,9 @@ void on_game_loaded(const char*, const void*, std::size_t, void* user) {
 void first_start(State& s) {
     s.main_thread = GetCurrentThreadId();
     s.root = self_directory() + L"blse\\";
-    set_ini_folder(s.root + L"config\\"); // mods' settings files (b0.5.37)
+    set_ini_folder(s.root + L"config\\"); // settings files without a mod folder of their name (b0.5.37)
+    settings_root = s.root;
+    set_ini_locator(locate_settings); // 0.6.1: blse.ini beside blse.log, a mod's settings in its folder
     set_translations_folder(s.root + L"translations\\"); // mods' translated strings (b0.5.38)
     set_json_folder(s.root + L"data\\");                  // mods' JSON files (b0.5.40)
     set_entity_data_thread(s.main_thread);
@@ -481,6 +495,7 @@ void first_start(State& s) {
     identify(s);
     mod_files_start(s.root); // normally already done at loaded_filesystem_stdio
     mod_files_report(plugin_log);
+    for (const auto& line : ini_move_old_files()) log::write(line.c_str()); // a 0.6 install's config\*.ini
     mod_files_mount_search_paths();
     model_anims_read_mod_files(plugin_log); // mods' blse/animations.txt, before plugins and scripts register theirs
     item_classes_read_mod_files(plugin_log); // new item classes: mods' blse/items.txt

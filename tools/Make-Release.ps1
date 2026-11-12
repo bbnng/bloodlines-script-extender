@@ -37,7 +37,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stage 'Bin\loader\blse\mod
 Set-Content -LiteralPath (Join-Path $stage 'Bin\loader\blse\mods\put mod folders here.txt') -Encoding ascii -Value @(
     'Place mod folders here, one folder per mod. A mod folder holds game files (materials, models, sound,',
     'vdata, ...) the game finds as if they were its own, without replacing anything, and what BLSE runs:',
-    'Python scripts in <mod>\blse\scripts and plugin DLLs in <mod>\blse\plugins. config\loadorder.txt sets',
+    'Python scripts in <mod>\blse\scripts and plugin DLLs in <mod>\blse\plugins. mods\loadorder.txt sets',
     'the order (a later line wins). Delete a folder to remove that mod.',
     'Only install plugins you trust: they run with the same rights as the game.')
 
@@ -52,7 +52,6 @@ foreach ($file in Get-ChildItem -Recurse -File examples\mods) {
 # SDK
 Put 'include\blse_api.h' 'SDK\include\blse_api.h'
 foreach ($example in Get-ChildItem examples\*.cpp) { Put "examples\$($example.Name)" "SDK\examples\$($example.Name)" }
-Put 'examples\config\sprint.ini' 'SDK\examples\config\sprint.ini'
 Set-Content -LiteralPath (Join-Path $stage 'SDK\README.txt') -Encoding ascii -Value @(
     'BLSE SDK',
     '',
@@ -64,7 +63,7 @@ Set-Content -LiteralPath (Join-Path $stage 'SDK\README.txt') -Encoding ascii -Va
     '                     and sprint: Python mods (blse\scripts). blse_sample: a new file, a merge, a map',
     '                     entity patch, a BLSE script and a game Python module. guardtalk: a',
     '                     conversation, a reply in an existing one and a journal quest.',
-    'examples\config\     The settings file of sprint (Bin\loader\blse\config\sprint.ini), with comments.',
+
     '',
     'Documentation is in the docs folder of this package: docs\README.md is the index.')
 

@@ -585,6 +585,15 @@ void start(State& s, const std::wstring& root) {
     s.root = root;
     s.main_thread = GetCurrentThreadId();
     const std::wstring mods_dir = root + L"mods";
+    // The load order lives with the mods (0.6.1): mods\loadorder.txt. One written by 0.6 in config\ is
+    // moved there once (its order and switched-off mods are kept).
+    const std::wstring order_file = mods_dir + L"\\loadorder.txt";
+    const std::wstring old_order_file = root + L"config\\loadorder.txt";
+    if (is_dir(mods_dir) && GetFileAttributesW(order_file.c_str()) == INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW(old_order_file.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (MoveFileExW(old_order_file.c_str(), order_file.c_str(), MOVEFILE_WRITE_THROUGH)) note("mods: config\\loadorder.txt moved to mods\\loadorder.txt");
+        else note("mods: config\\loadorder.txt could not be moved to mods\\loadorder.txt (Windows error %lu); it is still read", GetLastError());
+    }
     std::vector<std::string> present;
     std::vector<std::wstring> present_dirs;
     WIN32_FIND_DATAW d;
@@ -609,8 +618,9 @@ void start(State& s, const std::wstring& root) {
         else bad_manifest[lower(name)] = "mod.ini: " + error;
     }
     std::string order_text;
-    const std::wstring order_file = root + L"config\\loadorder.txt";
-    const bool had_file = read_disk(order_file, order_text, 1u << 20);
+    // the old file only when it could not be moved
+    const bool have_new = GetFileAttributesW(order_file.c_str()) != INVALID_FILE_ATTRIBUTES;
+    const bool had_file = read_disk(have_new ? order_file : old_order_file, order_text, 1u << 20);
     ModOrder order = resolve_mod_order(present, order_text);
     // New folders go to the end of the order (they win over the ones the player placed), the
     // folders they need first.
@@ -651,8 +661,7 @@ void start(State& s, const std::wstring& root) {
                               "# Put a '-' before a name to switch that mod off.\r\n";
         else if (!text.empty() && text.back() != '\n') text += "\r\n";
         for (const auto& name : order.unlisted) text += name + "\r\n";
-        CreateDirectoryW((root + L"config").c_str(), nullptr);
-        if (!write_disk(order_file, text)) note("mods: config\\loadorder.txt cannot be written");
+        if (!write_disk(order_file, text)) note("mods: mods\\loadorder.txt cannot be written");
     }
     scanned = 0;
     for (int i = 0; i < static_cast<int>(s.mods.size()); ++i) scan_mod(s, i);
@@ -696,8 +705,8 @@ void mod_files_report(void (*logfn)(const char*)) {
                   m.version.empty() ? "" : " ", m.version.c_str(), m.name.empty() ? "" : " (", m.name.c_str(), m.name.empty() ? "" : ")");
         logfn(line);
     }
-    for (const auto& n : s.unlisted) { sprintf_s(line, "mods: %.200s was not in config\\loadorder.txt: added at the end", n.c_str()); logfn(line); }
-    for (const auto& n : s.disabled) { sprintf_s(line, "mods: %.200s is switched off in config\\loadorder.txt", n.c_str()); logfn(line); }
+    for (const auto& n : s.unlisted) { sprintf_s(line, "mods: %.200s was not in mods\\loadorder.txt: added at the end", n.c_str()); logfn(line); }
+    for (const auto& n : s.disabled) { sprintf_s(line, "mods: %.200s is switched off in mods\\loadorder.txt", n.c_str()); logfn(line); }
     std::size_t shown = 0;
     const std::vector<std::string> conflicts = mod_conflicts(); // files, then merged lines and keys
     for (const auto& c : conflicts) {
@@ -812,7 +821,7 @@ bool mod_info(const char* folder, std::vector<std::pair<std::string, std::string
 std::vector<ModOff> mods_off() {
     State& s = state();
     std::vector<ModOff> out = s.refused;
-    for (const auto& n : s.disabled) out.push_back({n, "switched off in config\\loadorder.txt"});
+    for (const auto& n : s.disabled) out.push_back({n, "switched off in mods\\loadorder.txt"});
     return out;
 }
 

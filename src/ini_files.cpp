@@ -71,8 +71,10 @@ bool valid_text(const char* s, std::size_t max, bool allow_empty, const char* fo
         if (*p == '\r' || *p == '\n' || std::strchr(forbidden, *p)) return false;
     return true;
 }
+IniLocator locator = nullptr;
 std::wstring path_of(const char* mod) {
-    std::wstring p = folder;
+    std::wstring p = locator ? locator(mod) : std::wstring();
+    if (p.empty()) p = folder;
     for (const char* c = mod; *c; ++c) p.push_back(static_cast<wchar_t>(*c));
     return p + L".ini";
 }
@@ -98,7 +100,8 @@ bool read_all(const std::wstring& path, std::string& out) {
     return ok;
 }
 bool write_all(const std::wstring& path, const std::string& text) {
-    CreateDirectoryW(folder.c_str(), nullptr);
+    const std::size_t slash = path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) CreateDirectoryW(path.substr(0, slash).c_str(), nullptr); // the settings folder
     const std::wstring temp = path + L".tmp";
     HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -116,6 +119,45 @@ bool write_all(const std::wstring& path, const std::string& text) {
 void set_ini_folder(const std::wstring& f) {
     folder = f;
     if (!folder.empty() && folder.back() != L'\\' && folder.back() != L'/') folder.push_back(L'\\');
+}
+
+void set_ini_locator(IniLocator locate) { locator = locate; }
+
+std::wstring ini_path(const char* name) { return valid_ini_name(name) ? path_of(name) : std::wstring(); }
+
+std::vector<std::string> ini_move_old_files() {
+    std::vector<std::string> lines;
+    if (folder.empty() || !locator) return lines;
+    std::vector<std::string> names;
+    WIN32_FIND_DATAW d;
+    HANDLE h = FindFirstFileW((folder + L"*.ini").c_str(), &d);
+    if (h == INVALID_HANDLE_VALUE) return lines;
+    do {
+        if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring w = d.cFileName;
+        if (w.size() <= 4 || _wcsicmp(w.c_str() + w.size() - 4, L".ini")) continue;
+        std::string name;
+        bool ascii = true;
+        for (std::size_t i = 0; i + 4 < w.size(); ++i) { if (w[i] > 127) ascii = false; name.push_back(static_cast<char>(w[i])); }
+        if (ascii && valid_ini_name(name.c_str())) names.push_back(name);
+    } while (FindNextFileW(h, &d));
+    FindClose(h);
+    for (const auto& name : names) {
+        const std::wstring there = locator(name.c_str());
+        if (there.empty()) continue; // stays in the settings folder
+        const std::wstring from = folder + std::wstring(name.begin(), name.end()) + L".ini";
+        const std::wstring to = there + std::wstring(name.begin(), name.end()) + L".ini";
+        if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            lines.push_back("settings: config\\" + name + ".ini is not used: " + name + ".ini in its new place is (delete one of them)");
+            continue;
+        }
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) lines.push_back("settings: config\\" + name + ".ini moved to " + name + ".ini in its new place");
+        else lines.push_back("settings: config\\" + name + ".ini could not be moved (Windows error " + std::to_string(GetLastError()) + ")");
+    }
+    std::wstring dir = folder;
+    if (!dir.empty()) dir.pop_back();
+    RemoveDirectoryW(dir.c_str()); // only when empty
+    return lines;
 }
 
 std::string lower_name(const std::string& s) {

@@ -4,7 +4,7 @@ Where a mod keeps its data, and how it talks to players in their language. Pick 
 
 | You want to keep... | Use | Kept in |
 |---|---|---|
-| Settings the player edits (keys, speeds, on/off) | [Settings files](#settings-files) (`ini_get`, `ini_set`) | `Bin\loader\blse\config\<mod>.ini`, for every save |
+| Settings the player edits (keys, speeds, on/off) | [Settings files](#settings-files) (`ini_get`, `ini_set`) | `Bin\loader\blse\mods\<mod>\<mod>.ini` (in the mod's folder), for every save |
 | Text in the player's language | [Translated strings](#translated-strings) (`translate`) | `Bin\loader\blse\translations\<mod>_<language>.txt` |
 | A mark on one NPC or object ("already fed on") | [Values on entities](#values-on-entities) (`entity_set`, `entity_get`) | the save |
 | Structured data other mods or plugins should read | [The shared database](#the-shared-database) (`db_get`, `db_set`) | the save |
@@ -16,7 +16,7 @@ A first example: a setting the player can change, a count kept in the save, and 
 ```python
 import blse
 
-# Bin\loader\blse\config\mymod.ini: [General] bonus = 5   (written with the default the first time)
+# Bin\loader\blse\mods\mymod\mymod.ini: [General] bonus = 5   (written with the default the first time)
 bonus = blse.ini_get('mymod', 'General', 'bonus', 5)
 if blse.ini_get('mymod', 'General', 'bonus') is None:
     blse.ini_set('mymod', 'General', 'bonus', bonus)
@@ -51,7 +51,15 @@ def count_kill():
 
 ## Settings files
 
-Mods' settings in `.ini` files: `Bin\loader\blse\config\<mod>.ini`, which players edit with any text editor.
+Mods' settings in `.ini` files, which players edit with any text editor. Where the file `<name>.ini` is (0.6.1):
+
+- **A mod folder of that name exists** (switched on or off; case does not matter): in that folder, beside `mod.ini`. `blse.ini_get('sprint', ...)` reads `Bin\loader\blse\mods\sprint\sprint.ini`.
+- **No mod folder of that name**: `Bin\loader\blse\config\<name>.ini`, where every settings file was before 0.6.1. `blse.ini_get('mymod_shops', ...)` reads `config\mymod_shops.ini` unless there is a folder `mods\mymod_shops`.
+- **`blse`** is BLSE's own settings, `Bin\loader\blse\blse.ini`, next to `blse.log`. The name `mod` is never looked for in a mod folder: `mod.ini` there is the folder's description.
+
+So name your settings after your mod folder. Deleting a mod folder deletes its settings too.
+
+A 0.6 install is moved once at game start: `config\<name>.ini` into `mods\<name>\` when that folder exists, `config\blse.ini` to `blse.ini`. `blse.log` names each file moved. If a file is already in the new place, that one is used, and the old one stays in `config\` and is named in the log. `config\` is removed when it ends up empty.
 
 ```ini
 ; a comment (also # at the start of a line)
@@ -66,7 +74,7 @@ speed_factor = 1.6
 | `blse.ini_set(mod, section, key, value)` | Writes the value (a string or a number; `None` removes the key, every copy of it in the section) and keeps the rest of the file as it was, comments included; makes the folder and file if needed. Returns 1 or 0 |
 | `blse.ini_sections(mod)` / `blse.ini_keys(mod, section)` | The sections, or a section's keys, in the file's order; `None` if there is no such file |
 
-`mod` is 1-63 of `A-Z a-z 0-9 _ - .`. Sections and keys are matched without regard to case; spaces around keys and values are ignored, and a value in double quotes keeps its own. Nothing after a value is a comment (`color = #FF0000` is a color). Files are UTF-8, up to 1 MB. Ship the file with comments explaining each setting (examples/config/sprint.ini), and write missing keys with their defaults so players can find them.
+`mod` is 1-63 of `A-Z a-z 0-9 _ - .`. Sections and keys are matched without regard to case; spaces around keys and values are ignored, and a value in double quotes keeps its own. Nothing after a value is a comment (`color = #FF0000` is a color). Files are UTF-8, up to 1 MB. Write missing keys with their defaults so players can find them, and explain each setting in a comment (see `examples/mods/sprint/sprint.ini`). A settings file in your download replaces the player's edited one when they update your mod; to keep their edits, leave it out and let your script write it.
 
 Names, in detail: a section is up to 127 characters without `]` (`''` means the keys before the first `[section]`); a key is 1 to 127 characters without `=` or `[`, not starting with `;` or `#`. Neither may start or end with a space or tab, and neither may hold a line break. A bad name raises `ValueError`. The settings files work at any time, also at the main menu.
 
@@ -78,7 +86,7 @@ blse.ini_get(mod, section, key[, default])   # -> str, int, float, or default
 
 Reads one setting. Use it at the top of your script to load your mod's options.
 
-- `mod` (str): the file's name without `.ini` (`'sprint'` reads `config\sprint.ini`).
+- `mod` (str): the file's name without `.ini` (`'sprint'` reads `mods\sprint\sprint.ini`; see above for names without a mod folder).
 - `section`, `key` (str): where the value is; case is ignored.
 - `default` (any, optional): what you get when the file or key is missing (`None` if left out). Its type also decides the result's type:
   - an int: the value is read as a whole number (`'010'` is 10); if it is not one (`'1.6'`, `'fast'`), you get `default`;
@@ -142,7 +150,7 @@ $READY = Ready to sprint\nagain
 | `blse.language()` | The language: `'english'`, `'german'`, `'russian'`, ... |
 | `blse.translate_text(text)` | A `'$KEY'` text translated from any mod's files (b0.5.43), or the text as given if no file has the key |
 
-Files are UTF-8 (a BOM is fine) or UTF-16 LE with a BOM. Lines starting with `;`, `#` or `//` are comments; `\n`, `\t`, `\\` in the text are a line break, a tab and a backslash. Bloodlines has no language setting (each translation of the game replaces its files), so BLSE uses Windows' display language; players choose another one with `language = german` in `[Translations]` of `config\blse.ini` (BLSE writes `language = auto` there the first time). Files and the setting are read again when the scripts run again (an engine restart). The game's fonts lack some characters: in the HUD, an em dash (`—`) shows as a box, while letters like `é à ô` show.
+Files are UTF-8 (a BOM is fine) or UTF-16 LE with a BOM. Lines starting with `;`, `#` or `//` are comments; `\n`, `\t`, `\\` in the text are a line break, a tab and a backslash. Bloodlines has no language setting (each translation of the game replaces its files), so BLSE uses Windows' display language; players choose another one with `language = german` in `[Translations]` of `Bin\loader\blse\blse.ini` (BLSE writes `language = auto` there the first time). Files and the setting are read again when the scripts run again (an engine restart). The game's fonts lack some characters: in the HUD, an em dash (`—`) shows as a box, while letters like `é à ô` show.
 
 Keys, in detail: 1 to 255 characters after the optional `$`, without spaces, tabs or `=`; lines with another key are skipped. When a line has both a tab and `=`, the first of them separates the key from the text. Files may be up to 4 MB.
 
@@ -193,7 +201,7 @@ english_only = blse.translation_keys('mymod')
 blse.language()   # -> str
 ```
 
-The language BLSE uses: the `language` setting in `[Translations]` of `config\blse.ini` if it is set (letters, digits, `_` and `-`, up to 32 characters, in lower case), else Windows' display language. Windows' languages BLSE knows are `english`, `german`, `french`, `spanish`, `italian`, `russian`, `ukrainian`, `polish`, `czech`, `hungarian`, `portuguese`, `dutch`, `swedish`, `turkish`, `japanese`, `korean` and `chinese`; any other is `english`.
+The language BLSE uses: the `language` setting in `[Translations]` of `blse.ini` (in `Bin\loader\blse\`) if it is set (letters, digits, `_` and `-`, up to 32 characters, in lower case), else Windows' display language. Windows' languages BLSE knows are `english`, `german`, `french`, `spanish`, `italian`, `russian`, `ukrainian`, `polish`, `czech`, `hungarian`, `portuguese`, `dutch`, `swedish`, `turkish`, `japanese`, `korean` and `chinese`; any other is `english`.
 
 ```python
 if blse.language() == 'russian':

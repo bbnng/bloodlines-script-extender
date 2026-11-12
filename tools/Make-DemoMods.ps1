@@ -56,7 +56,7 @@ New-Package "BLSE-Sprint-$SprintVersion" {
     Write-Text $stage "$mod\mod.ini" (Mod-Ini 'Sprint' $SprintVersion 'Hold a key while running forward to sprint, with stamina.')
     Put $stage 'examples\sprint_plugin.cpp' 'Source\sprint_plugin.cpp'
     Put $stage 'examples\mods\sprint\blse\scripts\sprint.py' 'Source\python\sprint.py'
-    Put $stage 'examples\config\sprint.ini' 'Source\sprint.ini'
+    Put $stage 'examples\mods\sprint\sprint.ini' 'Source\sprint.ini'
     Write-Text $stage 'README.txt' @(
         "Sprint for BLSE $SprintVersion",
         '',
@@ -71,7 +71,7 @@ New-Package "BLSE-Sprint-$SprintVersion" {
         'Upgrading from 1.0.0: delete Bin\loader\blse\plugins\sprint.dll (the old place). BLSE loads',
         'only the mod folder''s copy and logs the old one as not loaded, but it is no longer needed.',
         '',
-        'Settings: Bin\loader\blse\config\sprint.ini (key, speed, stamina), made with the defaults at the',
+        'Settings: Bin\loader\blse\mods\sprint\sprint.ini (key, speed, stamina), made with the defaults at the',
         'first start; Source\sprint.ini explains each setting. After editing it, type "sprint reload"',
         'in the console. Console: "sprint" shows the settings, "sprint on|off" switches it,',
         '"sprint_key <key>" sets the key.',

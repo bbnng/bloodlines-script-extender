@@ -8,7 +8,7 @@
 // break, a tab and a backslash; lines starting with ';', '#' or "//" are comments.
 // A key missing from the language's file is looked up in <mod>_english.txt, then the key itself is
 // returned, so a mod shows something readable without files.
-// The language: "language" in [Translations] of config\blse.ini; "auto" or missing = Windows' display
+// The language: "language" in [Translations] of Bin\loader\blse\blse.ini; "auto" or missing = Windows' display
 // language (english, german, french, russian, ...). Bloodlines itself has no language setting (each
 // translation of the game replaces its files).
 #include <string>

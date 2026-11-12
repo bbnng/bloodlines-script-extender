@@ -3,7 +3,7 @@
 //
 // Build as a 32-bit DLL (build.cmd does) and copy it to <game>\Bin\loader\blse\mods\sprint\blse\plugins\sprint.dll
 // (instead of the folder's blse\scripts\sprint.py: install one of the two).
-// Settings: <game>\Bin\loader\blse\config\sprint.ini (examples/config/sprint.ini; made with the
+// Settings: <game>\Bin\loader\blse\mods\sprint\sprint.ini (examples/mods/sprint/sprint.ini; made with the
 // defaults if it is missing). After editing it, type "sprint reload" in the console.
 //
 // Hold the sprint key (Alt by default) while running forward: the player runs faster while stamina

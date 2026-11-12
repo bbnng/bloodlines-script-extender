@@ -38,7 +38,7 @@ WeaponData
 
 - **Game path**: a file's path inside the game, with `/`, as the game asks for it (`vdata/items/item_w_katana.txt`, `models/character/...mdl`).
 - **Mod folder**: one folder under `Bin/loader/blse/mods/`, holding the mod's files in the game's layout.
-- **Load order**: the order of the mod folders in `Bin/loader/blse/config/loadorder.txt`; a later mod wins.
+- **Load order**: the order of the mod folders in `Bin/loader/blse/mods/loadorder.txt`, beside them; a later mod wins.
 - **Merge**: a small file with only your changes to one of the game's data files; BLSE combines it with the game's file.
 - **KeyValues**: the game's text format for data: `"key" "value"` pairs in named `{ }` blocks.
 - **`.dlg` row**: one line of a conversation file, in `{ }` columns; the first column is the line's number.
@@ -64,6 +64,7 @@ Bin/loader/blse/mods/my_mod/
     blse/items.txt             new item classes (see [Items](items.md#new-items-and-weapons))
     blse/outfits.txt           outfits for the player (see [Outfits](appearance.md#outfits-clothes-for-the-player))
     mod.ini                    its name, version and what it needs (optional)
+    my_mod.ini                 its settings, written by the mod (see [Settings files](data.md#settings-files))
     readme.txt                 files at the top of the folder are ignored
 ```
 
@@ -76,7 +77,7 @@ Bin/loader/blse/mods/my_mod/
 
 ## Load order: the later mod wins
 
-`Bin/loader/blse/config/loadorder.txt` lists the folders, one per line. `#` starts a comment, `-name` switches a mod off. BLSE adds new folders to the end of the file (alphabetically, but after the folders they need), so players can see and change the order.
+`Bin/loader/blse/mods/loadorder.txt` lists the folders, one per line. `#` starts a comment, `-name` switches a mod off. BLSE adds new folders to the end of the file (alphabetically, but after the folders they need), so players can see and change the order.
 
 One rule decides every conflict: **the mod further down in `loadorder.txt` wins**. Everything that can be combined is combined; only what two mods change in the same place is decided by the order:
 

@@ -19,7 +19,7 @@ constexpr std::size_t max_game_path = 259;
 std::size_t normalize_game_path(const char* path, char* out);
 bool normalize_game_path(const std::string& path, std::string& out);
 
-// The load order of the mod folders present. `order_text` is config/loadorder.txt: one folder name per
+// The load order of the mod folders present. `order_text` is mods/loadorder.txt: one folder name per
 // line, later lines win over earlier ones; "#" starts a comment, "-name" disables a folder.
 // Folders not listed come after the listed ones, alphabetically (case-insensitive), and are put in
 // `unlisted`. Names compare case-insensitively; listed names without a folder are ignored.

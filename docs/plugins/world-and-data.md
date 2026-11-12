@@ -182,7 +182,7 @@ host->save_set_versioned(host->context, "mymod.stats", 2, &s, sizeof s);
 
 ## Settings files
 
-`ini_get(context, mod, section, key, buffer, capacity, &size)` copies a value from `Bin\loader\blse\config\<mod>.ini` (like `key_binding`; 0 if the file or key is missing); `ini_set(context, mod, section, key, value)` writes it (NULL removes the key) and keeps the rest of the file. Format and rules as in [the Python reference](../python/data.md#settings-files). The example plugin `examples/sprint_plugin.cpp` reads its settings this way.
+`ini_get(context, mod, section, key, buffer, capacity, &size)` copies a value from `<mod>.ini`: `Bin\loader\blse\mods\<mod>\<mod>.ini` when a mod folder of that name exists, else `Bin\loader\blse\config\<mod>.ini` (like `key_binding`; 0 if the file or key is missing); `ini_set(context, mod, section, key, value)` writes it (NULL removes the key) and keeps the rest of the file. Format and rules as in [the Python reference](../python/data.md#settings-files). The example plugin `examples/sprint_plugin.cpp` reads its settings this way.
 
 A settings file is a plain text file players can edit:
 
@@ -204,12 +204,12 @@ Read and write one setting in your mod's settings file. (b0.5.37)
 
 When to use them: options players change by hand (a key, a speed, a colour) without recompiling your plugin.
 
-- `mod`: the file's name without `.ini`, 1-63 characters of `A-Z a-z 0-9 _ - .`. The file is `Bin\loader\blse\config\<mod>.ini`.
+- `mod`: the file's name without `.ini`, 1-63 characters of `A-Z a-z 0-9 _ - .`. The file is in the mod folder of that name, beside `mod.ini`, whether the mod is on or off (case does not matter): `"sprint"` is `Bin\loader\blse\mods\sprint\sprint.ini` (0.6.1). A name with no mod folder uses `Bin\loader\blse\config\<mod>.ini`, where every settings file was before 0.6.1. Name your settings after your mod folder.
 - `section`, `key`: matched without regard to case. Spaces around keys and values are ignored; a value in double quotes keeps its spaces. Nothing after a value is a comment (`color = #FF0000` is a colour).
 - `ini_get` copies the value as text (always text: convert numbers with `atoi`/`atof`). Returns 1, or 0 if the file or the key is missing.
 - `ini_set` writes `value`, keeping the rest of the file as it was (comments too), and makes the folder and file if needed. `value` `NULL` removes the key (every copy of it in the section). Returns 1 or 0.
 - Files are UTF-8, up to 1 MB. Main thread.
-- Ship the file with comments explaining each setting, and write missing keys with their defaults so players can find them.
+- Write missing keys with their defaults so players can find them, and explain each setting in a comment. A settings file in your download replaces the player's edited one when they update your mod; to keep their edits, leave it out and let your plugin write it.
 
 ```c
 char text[32];

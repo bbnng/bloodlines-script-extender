@@ -15,6 +15,7 @@ Vampire The Masquerade - Bloodlines/   The game folder: the one with Vampire.exe
             blse.vtm                    BLSE itself
             blse/                       Everything mods install goes in here
                 mods/                   Mod folders: one folder per mod
+                    loadorder.txt       The order of the mod folders (BLSE writes it)
                     my_mod/             A mod with game files and a script (more under "Inside a mod folder")
                         mod.ini         Its name, version and what it needs (optional)
                         models/         Game files, in the same folders as the game's own
@@ -28,22 +29,20 @@ Vampire The Masquerade - Bloodlines/   The game folder: the one with Vampire.exe
                                 my_mod.py
                     sprint/             The Sprint download: a mod that is one plugin
                         mod.ini         Its name and version
+                        sprint.ini      Its settings, which you can edit (the mod writes it)
                         blse/
                             plugins/    The mod's native plugins (.dll)
                                 sprint.dll
-                config/                 Settings
-                    loadorder.txt       The order of the mod folders (BLSE writes it)
-                    blse.ini            BLSE's own settings (BLSE writes it)
-                    sprint.ini          A mod's settings, which you can edit
                 translations/           Mods' texts in other languages
                     sprint_english.txt
                     sprint_german.txt
                 data/                   Files mods write while you play (.json)
                 cache/                  Made by BLSE; safe to delete
+                blse.ini                BLSE's own settings (BLSE writes it)
                 blse.log                What BLSE did: look here first when a mod does not work
 ```
 
-Only `mods/` comes with BLSE. The other folders appear when something needs them.
+Only `mods/` comes with BLSE. The other files and folders appear when something needs them.
 
 ## What did I download?
 
@@ -53,10 +52,10 @@ Only `mods/` comes with BLSE. The other folders appear when something needs them
 | A folder with `mod.ini`, or folders such as `models`, `materials`, `sound`, `vdata`, `dlg`, `python`, `blse` inside | A mod folder | `Bin/loader/blse/mods/` (the whole folder) |
 | Only a `.py` file | A Python script without its mod folder | Make a folder for the mod and put the file in its `blse/scripts/`: `Bin/loader/blse/mods/<mod>/blse/scripts/` |
 | Only a `.dll` file | A native plugin without its mod folder. Only install plugins from people you trust: they can do anything a program can | Make a folder for the mod and put the file in its `blse/plugins/`: `Bin/loader/blse/mods/<mod>/blse/plugins/` |
-| An `.ini` file next to a mod | The mod's settings | `Bin/loader/blse/config/` |
+| An `.ini` file next to a mod | The mod's settings | The mod's folder, `Bin/loader/blse/mods/<mod>/`, when the file has the folder's name (`<mod>.ini`); otherwise `Bin/loader/blse/config/` |
 | Files named `<mod>_english.txt`, `<mod>_german.txt`, ... | The mod's texts for each language | `Bin/loader/blse/translations/` |
 
-A mod can contain several of these (a mod folder plus its `.ini`, for example). Its own page or readme says which.
+A mod can contain several of these (a mod folder plus its translations, for example). Its own page or readme says which.
 
 ## Inside a mod folder
 
@@ -67,6 +66,7 @@ Why `blse` appears twice in a path like `Bin/loader/blse/mods/sprint/blse/plugin
 ```tree
 my_mod/
     mod.ini                             Name, version, author and what it needs (optional)
+    my_mod.ini                          Its settings, which players edit (the mod writes it)
     readme.txt                          Files at the top of the folder are ignored by the game
     models/                             Models
         my_mod/
@@ -165,7 +165,7 @@ my_mod/
 
 Start the game, open the console (`~`) and type `blse`. It shows BLSE's status, the mods' console commands and the mod folders in their order; a mod folder that is switched off is shown with the reason (a missing mod it needs, a BLSE that is too old). `Bin/loader/blse/blse.log` lists everything that was loaded: every script, plugin and mod folder, and any problem with them.
 
-When two mod folders change the same thing, the one further down in `config/loadorder.txt` wins. Move a line to change the order, or put `-` in front of a name to switch that mod off. See [Installing](installing.md#mod-folders).
+When two mod folders change the same thing, the one further down in `mods/loadorder.txt` wins. Move a line to change the order, or put `-` in front of a name to switch that mod off. See [Installing](installing.md#mod-folders).
 
 ## For modders: packing your mod
 
@@ -180,8 +180,6 @@ my_mod_1.0.zip
                     my_mod/
                         mod.ini
                         ...
-                config/
-                    my_mod.ini          Only if your mod has settings
                 translations/
                     my_mod_english.txt  Only if your mod has translated texts
 ```
@@ -189,4 +187,4 @@ my_mod_1.0.zip
 - Name every file and folder of yours after your mod (`my_mod`, `my_mod.ini`, `item_w_my_mod_sword`), so it never meets another mod's.
 - Write in your mod's description: "Extract into the game folder (the folder with Vampire.exe)". Also name what it needs (BLSE's version, other mods), and put the same in `mod.ini` so BLSE can check it.
 - If your mod adds items, warn players: a save that holds them cannot be loaded without the mod.
-- A settings `.ini` in the zip replaces the player's own when they update your mod. To keep their settings, let your script write missing settings with their defaults instead (see [Settings](python/data.md)).
+- Leave your settings `.ini` out of the zip: it would replace the player's own when they update your mod. Let your script or plugin write missing settings with their defaults instead; the file then appears in your mod folder as `mods/my_mod/my_mod.ini` (see [Settings](python/data.md#settings-files)). Deleting the mod folder deletes its settings too.

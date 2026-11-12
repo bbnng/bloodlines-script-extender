@@ -56,7 +56,7 @@ author = Your name
 description = A cheaper katana and a new sword at Mercurio's.
 ```
 
-Start the game once. BLSE adds your folder to the list of mods in `Bin/loader/blse/config/loadorder.txt`. Type `blse` in the console: your mod is in the list.
+Start the game once. BLSE adds your folder to the list of mods in `Bin/loader/blse/mods/loadorder.txt`. Type `blse` in the console: your mod is in the list.
 
 ## Step 2: change an existing item (a cheaper katana)
 

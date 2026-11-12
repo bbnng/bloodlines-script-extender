@@ -39,7 +39,7 @@ Python mods are `.py` files (the game's Python 2.1) in a mod folder's `blse/scri
 | [Interface: text and the HUD overlay](python/interface.md) | On-screen text; text, boxes, images, shapes and text fields drawn over the game |
 | [Screens and windows](python/screens.md) | The game's own screens: reading, restyling and adding to them; mods' windows, button sounds, blocked screens |
 | [Keys and the mouse](python/input.md) | Key and control state, blocking and pressing keys, the mouse cursor in play |
-| [Mod folders](python/mod-folders.md) | Mods as folders of game files, the load order (`config/loadorder.txt`), merging data files, changing a map's entities, new items and animations without code |
+| [Mod folders](python/mod-folders.md) | Mods as folders of game files, the load order (`mods/loadorder.txt`), merging data files, changing a map's entities, new items and animations without code |
 
 ## Native plugins
 

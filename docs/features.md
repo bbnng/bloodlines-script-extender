@@ -12,7 +12,7 @@ Everything BLSE gives mods, by area. How to use each part: [Python mods](python/
 - **Merge files** add to the game's data files (quests, items, merchants' stock, character creation, stats) instead of replacing them, key by key.
 - **Dialogue lines** can be merged line by line, and plain text files can be extended at the start or end.
 - **Map patches** add, remove or change a map's entities when it loads.
-- `config/loadorder.txt` sets the load order (a later mod wins), `mod.ini` gives a mod its name and version, and a mod folder can also carry its own Python modules, BLSE scripts and native plugins.
+- `mods/loadorder.txt` sets the load order (a later mod wins), `mod.ini` gives a mod its name and version, and a mod folder can also carry its own Python modules, BLSE scripts and native plugins.
 - BLSE refuses changes that would break the game, such as a `stats.txt` with a different number of Disciplines, and says why in the log.
 
 **Cooperation between mods.** Python mods and plugins publish and subscribe to the same messages. Rules from several mods (damage, Disciplines, dialogue, animation) are combined in a fixed, documented order, and conflicts between mod folders are listed in the log.
@@ -70,7 +70,7 @@ Everything BLSE gives mods, by area. How to use each part: [Python mods](python/
 - **Save-game data** – values mods keep inside the save game.
 - **Values on entities** – named values attached to any NPC or object, saved with the game and shared between mods.
 - **Shared database** – one structured document, saved with the game, that Python mods and plugins both read and write.
-- **Settings files** – `.ini` files in `Bin/loader/blse/config` that players can edit.
+- **Settings files** – `.ini` files that players can edit, in each mod's folder (`Bin/loader/blse/mods/<mod>/<mod>.ini`).
 - **JSON files** – structured data files shared by every save.
 - **Translations** – text for each language, chosen from the player's Windows language.
 

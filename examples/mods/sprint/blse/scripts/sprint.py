@@ -1,7 +1,7 @@
 # sprint: an example BLSE Python mod (Python 2.1, the game's interpreter).
 #
 # Install: copy the folder examples\mods\sprint to <game>\Bin\loader\blse\mods\sprint
-# Settings: <game>\Bin\loader\blse\config\sprint.ini (examples/config/sprint.ini, with comments; if
+# Settings: <game>\Bin\loader\blse\mods\sprint\sprint.ini (this mod folder\'s sprint.ini, with comments; if
 # it is missing, the mod makes one with the defaults). Edit it with any text editor, then type
 # "sprint reload" in the console.
 # The same mod as a DLL plugin: examples/sprint_plugin.cpp (install one of the two, not both).
@@ -28,11 +28,11 @@ try:
 except:
     clock = None
 
-MOD = 'sprint'      # config\sprint.ini
+MOD = 'sprint'      # sprint.ini in the mod folder named sprint
 SECTION = 'Sprint'
 SPEED_SETTING = 'sv_runscale'  # the game's running speed scale (1.0; vampire.dll builds the run speeds from it)
 
-# The settings and their defaults (examples/config/sprint.ini explains each one).
+# The settings and their defaults (sprint.ini in this mod folder explains each one).
 DEFAULTS = [
     ('enabled', 1),
     ('key', 'ALT'),

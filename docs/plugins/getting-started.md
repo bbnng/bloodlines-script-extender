@@ -95,7 +95,7 @@ Return nonzero to stay loaded, or zero to be unloaded. Plugins are loaded once, 
 In more detail:
 
 - **When.** BLSE loads all plugins once, at game startup, before the main menu and before any [Python mod](../python/getting-started.md) runs. Plugins with [declared dependencies](#plugin-information-and-dependencies) are loaded after the plugins they need; the rest load in alphabetical order of their file names (case is ignored). When every plugin and Python mod has loaded, BLSE publishes `blse.post_load`.
-- **Which plugins.** BLSE reads the `blse/plugins/` folder of every loaded [mod folder](../python/mod-folders.md) and loads all their DLLs as one set: which mod a plugin comes from does not change its place in the order. A mod switched off in `config/loadorder.txt` (`-name`), or whose `mod.ini` requirements are not met, loads none of its plugins. If two mods ship a DLL with the same file name, the one from the mod later in `loadorder.txt` is loaded and the other is logged as not loaded.
+- **Which plugins.** BLSE reads the `blse/plugins/` folder of every loaded [mod folder](../python/mod-folders.md) and loads all their DLLs as one set: which mod a plugin comes from does not change its place in the order. A mod switched off in `mods/loadorder.txt` (`-name`), or whose `mod.ini` requirements are not met, loads none of its plugins. If two mods ship a DLL with the same file name, the one from the mod later in `loadorder.txt` is loaded and the other is logged as not loaded.
 - **Return value.** Return nonzero (normally 1) to stay loaded. Return 0 to decline: BLSE then removes everything the plugin set up (subscriptions, console commands, filters, Python functions, HUD elements, queued tasks, outfits, item classes, conversations), undoes its game patches, and unloads the DLL. A declining plugin must stop any threads it started and leave nothing else behind.
 - **Exceptions and crashes.** A C++ exception that leaves `BLSE_PluginLoad` counts as declining (return 0). A crash (an access violation or another hardware fault) disables the plugin instead: the DLL stays in memory, BLSE never calls it again and does not try to load it again. See [When a plugin crashes](hooks-and-crashes.md#when-a-plugin-crashes).
 - **No unload call.** There is no "unload" function: a loaded plugin stays loaded until the game process exits. The game's in-process engine restart (the console command `_restart`) does not reload plugins; they keep their subscriptions and receive `blse.engine_restart`.
@@ -472,7 +472,7 @@ Every field, grouped by subject, with the page where it is described in full. "S
 | `camera_get`, `camera_set`, `play_sound`, `stop_sound` | b0.5.30 | First or third person and field of view; sounds |
 | `camera_view`, `play_sound_at`, `play_sound_on`, `stop_sound_on`, `sound_length` | b0.5.31 | Where the view is; positional sounds; a sound's length |
 | `camera_override` | b0.5.32 | Renders the game from another place |
-| `ini_get`, `ini_set` | b0.5.37 | Settings files in `config/` |
+| `ini_get`, `ini_set` | b0.5.37 | Settings files, in the mod's folder since 0.6.1 (`mods/<mod>/<mod>.ini`) |
 | `bone_names`, `bone_position`, `model_scale`, `set_model_scale` | b0.5.38 | A model's bones; scaling a model |
 | `translate`, `translation_language`, `frame_stats` | b0.5.38 | Translated strings; the language; frame rate |
 | `entity_data_set`, `entity_data_get`, `entity_data_keys`, `entity_data_find` | b0.5.40 | Values stored on entities, saved with the game |

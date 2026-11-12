@@ -19,7 +19,7 @@
 //   <mod>/blse/merge/<path>     KeyValues merged into the game file <path>; <path>.append, .prepend
 //   <mod>/blse/maps/<map>.txt   entity patches for <map> (Stripper:Source format, entity_lump.h)
 //   <mod>/blse/animations.txt   animation files added to models (model_anims.h, read there)
-// Load order: config/loadorder.txt (later lines win); folders not listed come last, alphabetically.
+// Load order: mods/loadorder.txt (later lines win); folders not listed come last, alphabetically.
 #include "message_bus.h"
 #include "mod_paths.h"
 #include <cstddef>
@@ -32,7 +32,7 @@ struct ModInfo { std::string name; std::wstring dir; std::string dir_ansi; ModMa
 // requirements are not met (the reason).
 struct ModOff { std::string name, reason; };
 
-// Scans <root>mods\, reads <root>config\loadorder.txt, builds the index and hooks the file system.
+// Scans <root>mods\, reads <root>mods\loadorder.txt, builds the index and hooks the file system.
 // Once per process; later calls do nothing. `root` is Bin\loader\blse\ (with the backslash).
 void mod_files_start(const std::wstring& root);
 // Writes what happened before the log was open, and a summary. Call once the log is open.
