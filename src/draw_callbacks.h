@@ -33,7 +33,8 @@ typedef void (*DrawCallback)(void* user, const DrawFrame& frame);
 typedef void (*DeviceCallback)(void* user, int event, void* device);
 
 // Registry (main thread). Callbacks run in the order added. Removing one while callbacks run is safe
-// (it is skipped and erased afterwards). add_* also starts watching the device (once).
+// (it is skipped and erased afterwards). Additions wait for the next dispatch.
+// add_* also starts watching the device (once).
 bool add_draw_callback(Owner owner, int when, DrawCallback fn, void* user);
 bool remove_draw_callback(Owner owner, int when, DrawCallback fn, void* user);
 bool add_device_callback(Owner owner, DeviceCallback fn, void* user);

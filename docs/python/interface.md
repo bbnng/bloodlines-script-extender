@@ -60,7 +60,7 @@ blse.show_text('Your sire would be proud.')
 blse.show_text('Blood: 100% restored', 'top')
 ```
 
-Any characters are safe (`%` is escaped for the game's formatting); text longer than about 190 bytes is cut. A word starting with `#` is replaced if the game has a localization entry with that name. Raises `RuntimeError` if no level is running.
+Any characters are safe, `%` included, and `50% done` or `100%!` look exactly as written. On screen (`center`, `top`) the game runs the shown text through its text formatting once more, so a literal `%s` or `%n` (also `% s`, `%5s`) gets a separator after the `%`, which the game's font shows as a dot (`%.s`). The game shows text in the Windows code page: UTF-8 text (what most editors save) is converted to it, and a character the code page does not have is shown as `?`; text longer than about 190 bytes is cut. A word starting with `#` is replaced if the game has a localization entry with that name. Raises `RuntimeError` if no level is running.
 
 ### `blse.show_text`
 

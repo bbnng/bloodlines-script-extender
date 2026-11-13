@@ -44,7 +44,7 @@ namespace {
 // Owners are unique across all managers so log lines can be attributed unambiguously. The last
 // value before the Python owner (~0) is never reached in practice.
 Owner next_owner = 1;
-struct Named { Owner owner; const std::string* name; BLSE_LogFn sink; const bool* crashed; const PluginMeta* meta; };
+struct Named { Owner owner; const std::string* name; BLSE_LogFn sink; const std::atomic<bool>* crashed; const PluginMeta* meta; };
 std::vector<Named>& named() { static std::vector<Named> v; return v; } // live sessions
 BLSE_LogFn fallback_sink = nullptr;
 }
@@ -784,7 +784,10 @@ LoadResult PluginManager::load(const std::wstring& path, DWORD* system_error) {
     if (stem.size() > 4 && !_wcsicmp(stem.c_str() + stem.size() - 4, L".dll")) stem.resize(stem.size() - 4);
     char name[256];
     if (!WideCharToMultiByte(CP_UTF8, 0, stem.c_str(), -1, name, sizeof(name), nullptr, nullptr)) strcpy_s(name, "plugin");
-    auto s = std::make_unique<Session>(Session{this, next_owner++, name});
+    auto s = std::make_unique<Session>();
+    s->manager = this;
+    s->owner = next_owner++;
+    s->name = name;
     HMODULE module = LoadLibraryExW(normalized.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!module) { if (system_error) *system_error = GetLastError(); return LoadResult::open_failed; }
     auto entry = reinterpret_cast<BLSE_PluginLoadFn>(GetProcAddress(module, "BLSE_PluginLoad"));
@@ -1164,6 +1167,7 @@ int BLSE_CALL PluginManager::hook_function(void* ctx, void* target, const unsign
             m.hooks_.erase(it);
             break;
         }
+        m.hooks_.reserve(m.hooks_.size() + 1); // no allocation after the code is patched
         auto hook = std::make_unique<InlineHook>();
         const HookResult r = hook->install(target, expected, size, detour, s->owner, s->meta.name.c_str());
         if (r == HookResult::installed) {
@@ -1192,13 +1196,19 @@ int BLSE_CALL PluginManager::hook_call(void* ctx, void* call_site, void* detour,
     auto* site = static_cast<unsigned char*>(call_site);
     unsigned char code[5];
     if (!read_bytes(site, code, 5)) return BLSE_HOOK_INVALID;
+    if (code[0] != 0xE8) { s->manager->log_patch(*s, "call hook", site, "not a call instruction"); return BLSE_HOOK_BYTES_DIFFER; }
+    if (const Patch* p = patch_registry().overlapping(reinterpret_cast<std::uintptr_t>(site), 5)) {
+        if (p->owner != s->owner || p->address != reinterpret_cast<std::uintptr_t>(site) ||
+            p->size != 5 || p->kind != PatchKind::call || p->original.size() != 5 ||
+            (!still_written(*p) && std::memcmp(code, p->original.data(), 5) != 0))
+            return BLSE_HOOK_CONFLICT;
+    }
     // Its own call hook here already: the call now goes to its earlier detour, so the original is
     // the target recorded when it first hooked (else the new detour would call itself).
     if (const Patch* mine = patch_registry().overlapping(reinterpret_cast<std::uintptr_t>(site), 5))
         if (mine->owner == s->owner && mine->address == reinterpret_cast<std::uintptr_t>(site) && mine->kind == PatchKind::call &&
             mine->original.size() == 5)
             std::memcpy(code, mine->original.data(), 5);
-    if (code[0] != 0xE8) { s->manager->log_patch(*s, "call hook", site, "not a call instruction"); return BLSE_HOOK_BYTES_DIFFER; }
     std::int32_t rel = 0;
     std::memcpy(&rel, code + 1, 4);
     try {
@@ -1237,6 +1247,12 @@ int BLSE_CALL PluginManager::hook_pointer(void* ctx, void** slot, void* detour, 
     if (!s || s->crashed || !slot || !detour || !original) return BLSE_HOOK_INVALID;
     void* old = nullptr;
     if (!read_bytes(slot, &old, sizeof(old))) return BLSE_HOOK_INVALID;
+    if (const Patch* p = patch_registry().overlapping(reinterpret_cast<std::uintptr_t>(slot), sizeof(old))) {
+        if (p->owner != s->owner || p->address != reinterpret_cast<std::uintptr_t>(slot) ||
+            p->size != sizeof(old) || p->kind != PatchKind::pointer || p->original.size() != sizeof(old) ||
+            (!still_written(*p) && std::memcmp(&old, p->original.data(), sizeof(old)) != 0))
+            return BLSE_HOOK_CONFLICT;
+    }
     // Its own pointer hook here already: the original is the pointer recorded the first time.
     if (const Patch* mine = patch_registry().overlapping(reinterpret_cast<std::uintptr_t>(slot), sizeof(void*)))
         if (mine->owner == s->owner && mine->address == reinterpret_cast<std::uintptr_t>(slot) && mine->kind == PatchKind::pointer &&

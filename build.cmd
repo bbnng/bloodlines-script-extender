@@ -36,7 +36,8 @@ copy /y build\hello_plugin.dll build\plugin-mods\modA\a_hello.dll >nul
 copy /y build\meta\meta_base.dll build\plugin-mods\modA\meta_base.dll >nul
 
 echo == tests
-%CXX% /MP tests\unit_tests.cpp %CORE% /Febuild\unit_tests.exe >build\obj\unit_tests.txt || (type build\obj\unit_tests.txt & exit /b 1)
+%CXX% /MP tests\companion_arrivals_test.cpp %CORE:src\companions.cpp=% /Febuild\companion_arrivals_test.exe >build\obj\companion_arrivals_test.txt || (type build\obj\companion_arrivals_test.txt & exit /b 1)
+%CXX% /DBLSE_OFFLINE_TESTS /MP tests\unit_tests.cpp %CORE% /Febuild\unit_tests.exe >build\obj\unit_tests.txt || (type build\obj\unit_tests.txt & exit /b 1)
 %CXX% tests\runtime_smoke.cpp /Febuild\runtime_smoke.exe >build\obj\runtime_smoke.txt || (type build\obj\runtime_smoke.txt & exit /b 1)
 %CXX% /MP src\signature.cpp tests\signature_test.cpp /Febuild\signature_test.exe >nul || exit /b 1
 %CXX% /MP src\mod_paths.cpp src\keyvalues_merge.cpp src\entity_lump.cpp src\mod_files.cpp src\inline_hook.cpp src\patch_registry.cpp src\module_check.cpp src\log.cpp src\ini_files.cpp src\plugin_info.cpp tests\mod_files_test.cpp /Febuild\mod_files_test.exe >build\obj\mod_files_test.txt || (type build\obj\mod_files_test.txt & exit /b 1)
@@ -45,11 +46,13 @@ echo == tests
 %CXX% /MP src\research_profile.cpp src\address_catalog.cpp src\address_resolver.cpp src\signature.cpp tests\research_profile_test.cpp /Febuild\research_profile_test.exe >nul || exit /b 1
 
 if /i "%~1"=="notest" goto :done
+build\companion_arrivals_test.exe || exit /b 1
 if exist build\blse rmdir /s /q build\blse
 build\unit_tests.exe || exit /b 1
 build\runtime_smoke.exe build\blse.vtm || exit /b 1
 build\signature_test.exe || exit /b 1
 build\mod_files_test.exe || exit /b 1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\mod_scan_test.ps1 || exit /b 1
 build\address_resolver_test.exe || exit /b 1
 build\address_catalog_test.exe || exit /b 1
 build\research_profile_test.exe || exit /b 1

@@ -57,7 +57,9 @@ void* companions_keep_trampoline = nullptr;
 }
 
 // --- the registry: the store's text, parsed when needed, and this level's companions ---
-struct Active { std::uint32_t handle; int index; std::string classname, name, options; bool follow, stay; float range; };
+std::uint64_t next_registration = 0, level_epoch = 0;
+bool binding = false;
+struct Active { std::uint64_t registration = 0; std::uint32_t handle; int index; std::string classname, name, options; bool follow, stay; float range; };
 std::vector<Active> active;     // this level's companions, found again (handles)
 bool level_bound = false;       // this level's entries were matched to entities
 bool level_seen = false;        // level_init was delivered (frame work also runs inside LevelInit, before it)
@@ -364,9 +366,17 @@ void process_arrivals() {
 
 // This level's entries matched to its entities (after a load, a level entered again, an arrival).
 void bind_level() {
-    std::vector<Traveller> came;
-    for (const Arrival& a : arrivals)
-        if (a.traveller < travellers.size() && travellers[a.traveller].companion) came.push_back(travellers[a.traveller]);
+    if (binding) return;
+    struct BindingScope { BindingScope() { binding = true; } ~BindingScope() { binding = false; } } scope;
+    const auto epoch = level_epoch;
+    struct Came { std::uint32_t handle; std::string map; };
+    std::vector<Came> came;
+    for (const Arrival& a : arrivals) {
+        if (a.traveller >= travellers.size() || !travellers[a.traveller].companion) continue;
+        // As process_arrivals checks: an arrival removed meanwhile leaves no handle behind.
+        const std::uint32_t h = entity_handle(a.entity);
+        if (entity_from_handle(h) == a.entity) came.push_back({h, travellers[a.traveller].map});
+    }
     process_arrivals();
     active.clear();
     std::vector<CompanionEntry> entries = read_entries();
@@ -397,6 +407,7 @@ void bind_level() {
         taken.push_back(index);
         if (index != it->index) { it->index = index; changed = true; }
         Active a;
+        a.registration = ++next_registration;
         a.handle = entity_handle(npc);
         a.index = index;
         a.classname = it->classname;
@@ -415,23 +426,40 @@ void bind_level() {
     // route to a goal on the old map). A companion that just arrived
     // stood still until a save was loaded. Calm it as set_enemy(-1) does (idle, its schedule
     // ended through the game's ChangeSchedule) before it follows again.
-    for (const auto& t : came)
-        for (const auto& a : active)
-            if (a.classname == t.classname && a.name == t.name) set_enemy(a.handle, no_entity);
-    for (const auto& a : active)
-        if (a.follow) follow_npc(a.handle, 1);
-    for (const auto& t : came) {
-        for (const auto& a : active)
-            if (a.classname == t.classname && a.name == t.name) publish("arrived", number(a.handle), a.classname, a.name, t.map);
-    }
-    // Companions of the level just left that did not come along (stay, a blocked map, too far).
-    if (!came_from.empty())
-        for (const auto& c : entries)
-            if (_stricmp(c.map.c_str(), came_from.c_str()) == 0) publish("stayed", std::string(), c.classname, c.name, c.map);
+    // Own strings and serial-bearing handles, never engine pointers. Replacements get a
+    // new registration even when their handle/options match. Additions have no batch work.
+    const auto batch = active;
+    const std::string from = came_from;
     came_from.clear();
-    for (const auto& l : lost) publish("lost", std::string(), l.first, l.second, map);
     arrivals.clear();
-    travellers.clear();
+    travellers.clear(); // consume before callbacks can start another transition
+    const auto context_valid = [&]() { return epoch == level_epoch && level_bound && ready() && level_seen; };
+    const auto still_active = [&](const Active& a) {
+        if (!context_valid()) return false;
+        const auto it = std::find_if(active.begin(), active.end(), [&](const Active& now) {
+            return now.registration == a.registration && now.handle == a.handle;
+        });
+        if (it == active.end()) return false;
+        const void* npc = entity_from_handle(a.handle);
+        return npc && is_npc(npc) && alive(npc) && entity_classname(npc) == a.classname && entity_name(npc) == a.name;
+    };
+    const auto arrived = [&](const Active& a) {
+        return std::find_if(came.begin(), came.end(), [&](const Came& t) { return t.handle == a.handle; });
+    };
+    for (const auto& a : batch)
+        if (arrived(a) != came.end() && still_active(a)) set_enemy(a.handle, no_entity);
+    for (const auto& a : batch)
+        if (a.follow && still_active(a)) follow_npc(a.handle, 1);
+    for (const auto& a : batch) {
+        const auto t = arrived(a);
+        if (t != came.end() && still_active(a)) publish("arrived", number(a.handle), a.classname, a.name, t->map);
+    }
+    // Historical stayed/lost records belong to this level; a new context cancels them.
+    if (!from.empty())
+        for (const auto& c : entries)
+            if (context_valid() && _stricmp(c.map.c_str(), from.c_str()) == 0) publish("stayed", std::string(), c.classname, c.name, c.map);
+    for (const auto& l : lost)
+        if (context_valid()) publish("lost", std::string(), l.first, l.second, map);
 }
 
 void check_alive() {
@@ -475,6 +503,7 @@ void on_before_save(const char*, const void*, std::size_t, void*) {
     } catch (...) {}
 }
 void on_level_init(const char*, const void* payload, std::size_t size, void*) {
+    ++level_epoch;
     active.clear();
     level_bound = false;
     level_seen = true;
@@ -486,10 +515,11 @@ void on_level_init(const char*, const void* payload, std::size_t size, void*) {
     // A level restored from a save: nothing arrives (an old level change's records are stale).
     if (size && static_cast<const char*>(payload)[size - 1] == '1') { travellers.clear(); arrivals.clear(); came_from.clear(); }
 }
-void on_level_shutdown(const char*, const void*, std::size_t, void*) { level_seen = false; }
+void on_level_shutdown(const char*, const void*, std::size_t, void*) { ++level_epoch; level_seen = false; }
 }
 
 CompanionsResult init_companions(HMODULE vampire, const char* profile, MessageBus& message_bus, DWORD thread, void (*log)(const char*)) {
+    ++level_epoch;
     log_fn = log;
     available = false;
     // An engine restart loads vampire.dll again: its level-change code is not patched, so the hooks
@@ -517,10 +547,10 @@ CompanionsResult init_companions(HMODULE vampire, const char* profile, MessageBu
 }
 
 bool companions_available() { return available && store; }
-void set_companions_store(SaveStore* s) { store = s; level_bound = false; }
+void set_companions_store(SaveStore* s) { ++level_epoch; store = s; level_bound = false; }
 
 void companions_tick() {
-    if (!ready() || !level_seen) return;
+    if (binding || !ready() || !level_seen) return;
     try {
         if (!level_bound) {
             if (!arrivals.empty() || !travellers.empty()) bind_level();
@@ -532,7 +562,7 @@ void companions_tick() {
                 else level_bound = true;
             }
         }
-        if (!active.empty()) check_alive();
+        if (ready() && level_seen && level_bound && !active.empty()) check_alive();
     } catch (...) {}
 }
 
@@ -542,9 +572,11 @@ bool set_companion(std::uint32_t npc_ref, bool on, const char* options) {
     bool follow = false, stay = false;
     float range = 0;
     if (on && !parse_companion_options(options ? options : "", normalized, follow, stay, range)) return false;
+    const auto epoch = level_epoch;
+    if (!level_bound) bind_level();
+    if (!ready() || !level_bound || epoch != level_epoch) return false;
     const void* npc = entity_from_ref(npc_ref);
     if (!npc || !is_npc(npc) || (on && !alive(npc))) return false;
-    if (!level_bound) bind_level();
     const std::uint32_t h = entity_handle(npc);
     const int index = static_cast<int>(h & 0x1fff);
     const std::string map = current_map(), cls = entity_classname(npc), name = entity_name(npc);
@@ -563,6 +595,7 @@ bool set_companion(std::uint32_t npc_ref, bool on, const char* options) {
         entity_position(h, c.position);
         entries.push_back(c);
         Active a;
+        a.registration = ++next_registration;
         a.handle = h; a.index = index; a.classname = cls; a.name = name; a.options = normalized;
         a.follow = follow; a.stay = stay; a.range = range;
         active.push_back(a);
@@ -576,6 +609,7 @@ bool set_companion(std::uint32_t npc_ref, bool on, const char* options) {
 bool companion_options(std::uint32_t npc_ref, std::string& options) {
     if (!ready()) return false;
     if (!level_bound) bind_level();
+    if (!ready() || !level_bound) return false;
     const void* npc = entity_from_ref(npc_ref);
     const Active* a = npc ? active_of(npc) : nullptr;
     if (!a) return false;
@@ -587,6 +621,7 @@ bool list_companions(bool all_maps, std::vector<CompanionInfo>& out) {
     out.clear();
     if (!ready()) return false;
     if (!level_bound) bind_level();
+    if (!ready() || !level_bound) return false;
     for (const auto& a : active) out.push_back({a.handle, current_map(), a.classname, a.name, a.options});
     if (all_maps) {
         const std::string map = current_map();

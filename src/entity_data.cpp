@@ -56,7 +56,7 @@ std::string lower(const char* s) {
     return out;
 }
 bool valid_typed(const std::string& v) {
-    if (v.size() < 2 || v[1] != ':' || v.size() - 2 > max_value) return false;
+    if (v.size() < 2 || v[1] != ':' || v.size() - 2 > max_value || v.find('\0') != std::string::npos) return false;
     const std::string body = v.substr(2);
     if (v[0] == 's') return true;
     if (body.empty()) return false;
@@ -81,7 +81,16 @@ int read_int(const void* e, std::size_t offset) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
 }
 
-bool ready() { return store && GetCurrentThreadId() == data_thread && level_running(); }
+#ifdef BLSE_OFFLINE_TESTS
+bool test_level_running = false;
+#endif
+bool ready() {
+    bool running = level_running();
+#ifdef BLSE_OFFLINE_TESTS
+    running = running || test_level_running;
+#endif
+    return store && GetCurrentThreadId() == data_thread && running;
+}
 std::string store_key(bool player) { return std::string("blse.ent/") + (player ? "*" : current_map()); }
 std::vector<EntityRecord> read_records(bool player) {
     std::string text;
@@ -166,6 +175,9 @@ void set_entity_data_store(SaveStore* s) {
     loaded = false;
 }
 void set_entity_data_thread(unsigned long thread) { data_thread = thread; }
+#ifdef BLSE_OFFLINE_TESTS
+void entity_data_test_level(bool running) { test_level_running = running; loaded = false; }
+#endif
 
 bool valid_entity_data_key(const char* key) {
     if (!key || !*key || std::strlen(key) > 63) return false;
@@ -226,15 +238,18 @@ int entity_data_clear(std::uint32_t ref, const char* prefix) {
     EntityRecord* r = record_of(ref, false, player);
     if (!r) return load() && entity_from_ref(ref) ? 0 : -1;
     const std::string p = lower(prefix);
+    auto& records = player ? player_records : level_records;
+    auto snapshot = records; // swap restores even if persistence ran out of memory
     const std::size_t before = r->values.size();
     r->values.erase(std::remove_if(r->values.begin(), r->values.end(),
                                    [&](const std::pair<std::string, std::string>& v) { return v.first.compare(0, p.size(), p) == 0; }),
                     r->values.end());
     const int removed = static_cast<int>(before - r->values.size());
     if (!removed) return 0;
-    auto& records = player ? player_records : level_records;
     records.erase(std::remove_if(records.begin(), records.end(), [](const EntityRecord& x) { return x.values.empty(); }), records.end());
-    try { write_records(player); } catch (...) {} // smaller than before: only fails without memory
+    bool written = false;
+    try { written = write_records(player); } catch (...) {}
+    if (!written) { records.swap(snapshot); return -1; }
     return removed;
 }
 
@@ -576,11 +591,17 @@ std::vector<EntityRecord> parse_entity_records(const std::string& text) {
         }
         if (f.size() < 6 || (f.size() - 4) % 2 != 0) continue;
         EntityRecord r;
-        r.index = std::atoi(f[0].c_str());
-        if (r.index <= 0 || r.index >= max_entities) continue;
+        char* index_end = nullptr;
+        errno = 0;
+        const long index = std::strtol(f[0].c_str(), &index_end, 10);
+        if (errno || index_end != f[0].c_str() + f[0].size() || index <= 0 || index >= max_entities) continue;
+        r.index = static_cast<int>(index);
         r.classname = f[1];
         r.name = f[2];
-        if (sscanf_s(f[3].c_str(), "%f %f %f", &r.position[0], &r.position[1], &r.position[2]) != 3) continue;
+        char extra = 0;
+        if (f[3].find('\0') != std::string::npos ||
+            sscanf_s(f[3].c_str(), "%f %f %f %c", &r.position[0], &r.position[1], &r.position[2], &extra, 1u) != 3 ||
+            !std::isfinite(r.position[0]) || !std::isfinite(r.position[1]) || !std::isfinite(r.position[2])) continue;
         for (std::size_t k = 4; k + 1 < f.size(); k += 2)
             if (valid_entity_data_key(f[k].c_str()) && valid_typed(f[k + 1])) r.values.emplace_back(lower(f[k].c_str()), f[k + 1]);
         if (!r.values.empty()) out.push_back(r);

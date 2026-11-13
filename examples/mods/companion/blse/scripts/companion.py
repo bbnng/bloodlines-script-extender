@@ -321,7 +321,17 @@ def nearest(radius, only_companions):
     return None, None, None
 
 
+def ready():
+    # Companions need a game build BLSE recognizes; on others these functions return None.
+    if blse.entity_position(1) is None:
+        say('not available: BLSE does not recognize this game build, or no level is running (see blse.log)')
+        return 0
+    return 1
+
+
 def cmd_spawn(name, args):
+    if not ready():
+        return
     weapon = args.strip() or 'item_w_glock_17c'
     x, y, z = blse.entity_position(1)
     names[0] = names[0] + 1
@@ -340,6 +350,8 @@ def cmd_spawn(name, args):
 
 
 def cmd_hire(name, args):
+    if not ready():
+        return
     handle, cls, target = nearest(300, 0)
     if handle is None:
         say('no NPC within 300 units')
@@ -351,6 +363,8 @@ def cmd_hire(name, args):
 
 
 def cmd_dismiss(name, args):
+    if not ready():
+        return
     handle, cls, target = nearest(600, 1)
     if handle is None:
         say('no companion near')
@@ -362,6 +376,8 @@ def cmd_dismiss(name, args):
 
 
 def cmd_list(name, args):
+    if not ready():
+        return
     found = blse.companions(1) or []
     if not found:
         say('none')
@@ -370,6 +386,8 @@ def cmd_list(name, args):
 
 
 def cmd_stay(name, args):
+    if not ready():
+        return
     handle, cls, target = nearest(600, 1)
     if handle is not None:
         blse.set_companion(handle, 1, 'stay')
@@ -378,6 +396,8 @@ def cmd_stay(name, args):
 
 
 def cmd_come(name, args):
+    if not ready():
+        return
     handle, cls, target = nearest(4000, 1)
     if handle is not None:
         blse.set_companion(handle, 1, 'follow')

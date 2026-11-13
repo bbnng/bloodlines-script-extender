@@ -17,6 +17,7 @@
 #include "inline_hook.h"
 #include <windows.h>
 #include <memory>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -95,7 +96,7 @@ public:
     static std::vector<CleanupStep> cleanup_plan(); // the table, in the order it runs (for tests)
 private:
     // The host API given to the plugin lives here, so plugins may keep the pointer (b0.5.6).
-    struct Session { PluginManager* manager; Owner owner; std::string name; bool crashed = false; BLSE_HostAPI api = {}; PluginMeta meta; };
+    struct Session { PluginManager* manager; Owner owner; std::string name; std::atomic<bool> crashed{false}; BLSE_HostAPI api = {}; PluginMeta meta; };
     // The `log` function given to plugins: prefixes the line with the name of the plugin BLSE is
     // currently running (load function, message callback, console command).
     static void BLSE_CALL plugin_log(const char* message);

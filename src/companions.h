@@ -36,6 +36,10 @@ bool companions_available();
 void set_companions_store(SaveStore* store); // null: companions are unavailable (no Python)
 // Each safe point: arrivals, finding companions again after a load, dead or removed companions.
 // Returns at once while no companion exists.
+// Binding works on the initial registrations: calm arrivals, restore follow, then notify in
+// registry order, at most once each. Callback removal/replacement cancels remaining work for
+// that registration; additions get no old arrival notification. Level/store changes cancel
+// the old batch, and nested ticks defer binding until the outer batch returns.
 void companions_tick();
 
 // Options: words in one string. "follow": BLSE's follow_npc(npc, player) again on every level and

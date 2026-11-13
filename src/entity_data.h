@@ -29,7 +29,12 @@ bool valid_entity_data_key(const char* key);
 bool entity_data_set(std::uint32_t entity, const char* key, const std::string* typed);
 bool entity_data_get(std::uint32_t entity, const char* key, std::string& typed);
 bool entity_data_keys(std::uint32_t entity, std::vector<std::string>& keys);
-// Removes the entity's keys starting with `prefix` ("" all); the number removed, -1 if unavailable.
+#ifdef BLSE_OFFLINE_TESTS
+// Permit the offline entity-list/store fixture to run without engine hooks.
+void entity_data_test_level(bool running);
+#endif
+// Removes the entity's keys starting with `prefix` ("" all); -1 if unavailable or persistence failed.
+// On persistence failure the values are restored.
 int entity_data_clear(std::uint32_t entity, const char* prefix);
 // The handles of this level's entities (and the player) that have `key`, in index order.
 bool entity_data_find(const char* key, std::vector<std::uint32_t>& handles);

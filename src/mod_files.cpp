@@ -183,7 +183,10 @@ bool read_disk(const std::wstring& path, std::string& out, std::size_t limit = 6
         DWORD n = 0;
         if (ok && !out.empty()) ok = ReadFile(f, &out[0], static_cast<DWORD>(out.size()), &n, nullptr) && n == out.size();
     }
+    LARGE_INTEGER after = {};
+    ok = ok && GetFileSizeEx(f, &after) && after.QuadPart == size.QuadPart;
     CloseHandle(f);
+    if (!ok) out.clear();
     return ok;
 }
 bool write_disk(const std::wstring& path, const std::string& data) {
@@ -215,7 +218,8 @@ std::string to_game(const std::wstring& rel) { // a path relative to a mod folde
 // ---------------------------------------------------------------- scanning
 unsigned scanned = 0;
 constexpr unsigned max_files = 200000;
-void scan_tree(const std::wstring& dir, const std::wstring& rel, std::vector<std::wstring>& out) {
+void scan_tree(const std::wstring& dir, const std::wstring& rel, std::vector<std::wstring>& out, unsigned depth = 0) {
+    if (depth > 64) return; // also bound an ordinary, directory-only tree
     WIN32_FIND_DATAW d;
     HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &d);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -223,9 +227,12 @@ void scan_tree(const std::wstring& dir, const std::wstring& rel, std::vector<std
         if (scanned >= max_files) break; // the cap is reached: the rest is not walked either
         const std::wstring name = d.cFileName;
         if (name == L"." || name == L"..") continue;
+        // Linked folders and files (junctions, symbolic links: mod managers install mods this way, and
+        // modders link their work folders) are followed. A link back to a parent folder cannot loop:
+        // the depth limit above ends it.
         if (d.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) continue;
         const std::wstring r = rel.empty() ? name : rel + L"\\" + name;
-        if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) scan_tree(dir + L"\\" + name, r, out);
+        if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) scan_tree(dir + L"\\" + name, r, out, depth + 1);
         else if (scanned < max_files) { out.push_back(r); ++scanned; }
     } while (FindNextFileW(h, &d));
     FindClose(h);
@@ -287,32 +294,36 @@ bool filter_matches(const State& s, const std::string& key) {
 }
 
 // The base of a built file: what the game would read without this layer's merges.
-bool read_base(State& s, const std::string& key, const ModFileEntry* e, std::string& out) {
-    if (e && e->winner >= 0) return read_disk(from_ansi(e->sources[static_cast<std::size_t>(e->winner)].file), out); // ANSI, not UTF-8
-    if (s.fake) {
-        void* h = s.fake->open(key.c_str(), "rb");
-        if (!h) return false;
-        const unsigned n = s.fake->size(h);
-        out.assign(n, '\0');
-        const int got = n ? s.fake->read(&out[0], static_cast<int>(n), h) : 0;
-        s.fake->close(h);
-        out.resize(got < 0 ? 0 : static_cast<std::size_t>(got));
-        return true;
-    }
-    if (!s.fs_object || !s.original[h_open] || !s.fs_read || !s.fs_size || !s.fs_close) return false;
-    void* h = reinterpret_cast<OpenFn>(s.original[h_open])(s.fs_object, nullptr, key.c_str(), "rb", nullptr);
-    if (!h) return false;
-    const unsigned n = s.fs_size(s.fs_object, nullptr, h);
-    bool ok = n <= (64u << 20);
-    if (ok) {
-        out.assign(n, '\0');
-        const int got = n ? s.fs_read(s.fs_object, nullptr, &out[0], static_cast<int>(n), h) : 0;
-        out.resize(got < 0 ? 0 : static_cast<std::size_t>(got));
-    }
-    s.fs_close(s.fs_object, nullptr, h);
-    return ok;
+enum class BaseRead { missing, success, error };
+BaseRead read_base(State& s, const std::string& key, const ModFileEntry* e, std::string& out) {
+    out.clear();
+    // An indexed overlay is required, even if it vanished since the startup scan.
+    if (e && e->winner >= 0)
+        return read_disk(from_ansi(e->sources[static_cast<std::size_t>(e->winner)].file), out) ? BaseRead::success : BaseRead::error;
+    if (!s.fake && (!s.fs_object || !s.original[h_open] || !s.original[h_exists] || !s.fs_read || !s.fs_size || !s.fs_close))
+        return BaseRead::error;
+    const bool exists = s.fake ? s.fake->exists(key.c_str()) :
+        reinterpret_cast<ExistsFn>(s.original[h_exists])(s.fs_object, nullptr, key.c_str(), nullptr);
+    void* h = s.fake ? s.fake->open(key.c_str(), "rb") :
+        reinterpret_cast<OpenFn>(s.original[h_open])(s.fs_object, nullptr, key.c_str(), "rb", nullptr);
+    // The game says it has no such file: missing (a merge then builds a new file). Its search over
+    // paths and packs may leave any Windows error code, so that is not consulted.
+    if (!h) return !exists ? BaseRead::missing : BaseRead::error;
+    auto size = [&]() { return s.fake ? s.fake->size(h) : s.fs_size(s.fs_object, nullptr, h); };
+    bool ok = false;
+    try {
+        const unsigned n = size();
+        if (n <= (64u << 20)) {
+            out.assign(n, '\0');
+            const int got = !n ? 0 : s.fake ? s.fake->read(&out[0], static_cast<int>(n), h) :
+                s.fs_read(s.fs_object, nullptr, &out[0], static_cast<int>(n), h);
+            ok = got == static_cast<int>(n) && size() == n;
+        }
+    } catch (...) {} // close the acquired handle even on allocation failure
+    if (s.fake) s.fake->close(h); else s.fs_close(s.fs_object, nullptr, h);
+    if (!ok) out.clear();
+    return ok ? BaseRead::success : BaseRead::error;
 }
-
 const char* const stats_key = "vdata/system/stats.txt";
 
 // Builds `key` into the cache (lock held). Null if there is nothing to serve.
@@ -327,7 +338,16 @@ const Built* build(State& s, const std::string& key, const ModFileEntry* e) {
     try {
         const auto p = s.provided.find(key);
         if (p != s.provided.end()) { data = p->second; have = true; }
-        else have = read_base(s, key, e, data);
+        else {
+            const BaseRead result = read_base(s, key, e, data);
+            if (result == BaseRead::error) {
+                note("mods: %s: cannot read merge base; build deferred", key.c_str());
+                b.generation = 0; // a transient error must not poison this generation
+                s.building_thread = 0;
+                return nullptr;
+            }
+            have = result == BaseRead::success;
+        }
         if (e) {
             // Who changed which line or key, for the conflict notes (merges apply in load order, so
             // the later mod wins).
@@ -348,7 +368,12 @@ const Built* build(State& s, const std::string& key, const ModFileEntry* e) {
             for (const auto& src : e->sources) {
                 if (src.kind == ModFileKind::replace) continue;
                 std::string add;
-                if (!read_disk(wide(src.file), add)) { note("mods: %s: cannot read %s", key.c_str(), src.file.c_str()); continue; }
+                if (!read_disk(wide(src.file), add)) {
+                    note("mods: %s: cannot read %s; build deferred", key.c_str(), src.file.c_str());
+                    b.generation = 0;
+                    s.building_thread = 0;
+                    return nullptr;
+                }
                 const char* mod_name = s.mods[static_cast<std::size_t>(src.mod)].name.c_str();
                 if (src.kind == ModFileKind::append) { append_text(data, add); have = true; }
                 else if (src.kind == ModFileKind::prepend) { prepend_text(data, add); have = true; }
@@ -404,6 +429,7 @@ const Built* build(State& s, const std::string& key, const ModFileEntry* e) {
             if (!b.exists) note("mods: %s: the built copy cannot be written to blse\\cache (the game reads its own file)", key.c_str());
         }
     } catch (...) {
+        b.generation = 0;
         note("mods: %s: out of memory while building it", key.c_str());
     }
     s.building_thread = 0;
@@ -595,7 +621,6 @@ void start(State& s, const std::wstring& root) {
         else note("mods: config\\loadorder.txt could not be moved to mods\\loadorder.txt (Windows error %lu); it is still read", GetLastError());
     }
     std::vector<std::string> present;
-    std::vector<std::wstring> present_dirs;
     WIN32_FIND_DATAW d;
     HANDLE h = FindFirstFileW((mods_dir + L"\\*").c_str(), &d);
     if (h != INVALID_HANDLE_VALUE) {

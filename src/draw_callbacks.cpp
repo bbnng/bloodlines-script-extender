@@ -144,7 +144,8 @@ const char* watch_reason = "the device is not watched yet";
 void notify(int event) {
     void* device = raw_device();
     ++running;
-    for (std::size_t i = 0; i < device_listeners.size(); ++i) {
+    const std::size_t count = device_listeners.size(); // additions wait for the next event
+    for (std::size_t i = 0; i < count; ++i) {
         const DeviceEntry e = device_listeners[i];
         if (e.dead) continue;
         try { e.fn(e.user, event, device); } catch (...) {}
@@ -310,7 +311,8 @@ void run_draw_callbacks(DrawFrame frame) {
     auto* device = static_cast<IDirect3DDevice9*>(frame.device);
     bool flushed = false;
     ++running;
-    for (std::size_t i = 0; i < draws.size(); ++i) {
+    const std::size_t count = draws.size(); // additions wait for the next dispatch of this phase
+    for (std::size_t i = 0; i < count; ++i) {
         const DrawEntry e = draws[i]; // a copy: a callback may add callbacks (the vector may move)
         if (e.dead || e.when != frame.when) continue;
         if (!device) { call_draw(e, frame); continue; }

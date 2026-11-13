@@ -79,7 +79,10 @@ std::string to_hex(const Sha256& hash) {
 const BuildProfile* identify_build(const Sha256 (&hashes)[module_count], const BuildProfile* profiles, std::size_t count) {
     for (std::size_t i = 0; i < count; ++i) {
         bool all = true;
-        for (int m = 0; m < module_count && all; ++m) all = profiles[i].hashes[m] == hashes[m];
+        // Vampire.exe is not compared (0.6.1): BLSE uses no code in it, and the launcher differs between
+        // installs of the same game (the Unofficial Patch's Advanced EXE, Steam's own Vampire.exe). Its
+        // hash is still logged. Every address BLSE uses is in the three DLLs.
+        for (int m = 0; m < module_count && all; ++m) all = m == module_exe || profiles[i].hashes[m] == hashes[m];
         if (all) return &profiles[i];
     }
     return nullptr;

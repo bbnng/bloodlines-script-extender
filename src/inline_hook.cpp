@@ -21,6 +21,14 @@ bool points_to(const unsigned char* at, const void* to) {
     std::memcpy(&rel, at + 1, sizeof(rel));
     return at + jmp_size + rel == to;
 }
+bool patch_intact(const void* target, const void* detour, std::size_t size) {
+    __try {
+        const auto* code = static_cast<const unsigned char*>(target);
+        if (!points_to(code, detour)) return false;
+        for (std::size_t i = jmp_size; i < size; ++i) if (code[i] != 0x90) return false;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 }
 
 namespace {
@@ -122,7 +130,7 @@ HookResult InlineHook::install(void* target, const unsigned char* expected, std:
 
 bool InlineHook::uninstall() {
     if (!target_ || !size_) return false;
-    if (!jumps_to(target_, detour_)) { // not ours to undo any more: writing could damage other code
+    if (!patch_intact(target_, detour_, size_)) { // not ours to undo any more: writing could damage other code
         patch_registry().release(reinterpret_cast<std::uintptr_t>(target_), owner_);
         size_ = 0;
         return false;

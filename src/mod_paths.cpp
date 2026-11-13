@@ -34,7 +34,8 @@ std::size_t normalize_game_path(const char* path, char* out) {
         // one component
         const char* start = p;
         while (*p && *p != '/' && *p != '\\') {
-            if (*p == ':') return 0; // a drive letter or a stream name
+            const unsigned char c = static_cast<unsigned char>(*p);
+            if (c < 0x20 || std::strchr(":\"<>|*?", *p)) return 0; // streams, devices and Win32 metacharacters
             ++p;
         }
         const std::size_t len = static_cast<std::size_t>(p - start);
@@ -43,6 +44,17 @@ std::size_t normalize_game_path(const char* path, char* out) {
         } else if (len == 2 && start[0] == '.' && start[1] == '.') {
             return 0;
         } else if (len) {
+            // Win32 strips trailing spaces/dots from components, including '.. '. Do not
+            // let a distinct index key become a parent path when writing a cached file.
+            if (start[len - 1] == '.' || start[len - 1] == ' ') return 0;
+            std::size_t stem = 0;
+            while (stem < len && start[stem] != '.') ++stem;
+            char device[5] = {};
+            if (stem <= 4) {
+                for (std::size_t i = 0; i < stem; ++i) device[i] = lower(start[i]);
+                if (!std::strcmp(device, "con") || !std::strcmp(device, "prn") || !std::strcmp(device, "aux") || !std::strcmp(device, "nul") ||
+                    (stem == 4 && (!std::strncmp(device, "com", 3) || !std::strncmp(device, "lpt", 3)) && device[3] >= '1' && device[3] <= '9')) return 0;
+            }
             if (n && n + 1 > max_game_path) return 0;
             if (n) out[n++] = '/';
             if (n + len > max_game_path) return 0;

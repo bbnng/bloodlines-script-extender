@@ -41,7 +41,9 @@ int state_count;
 
 bool register_fault_state(StateRead read, StateWrite write);
 namespace {
-const char* host_call = nullptr;
+// Any-thread host functions also create scopes. They must not overwrite the main
+// thread's crash attribution (or restore a pointer to its expired nested scope).
+thread_local const char* host_call = nullptr;
 const bool host_call_registered = register_fault_state([]() -> std::uintptr_t { return reinterpret_cast<std::uintptr_t>(host_call); },
                                                        [](std::uintptr_t v) { host_call = reinterpret_cast<const char*>(v); });
 }

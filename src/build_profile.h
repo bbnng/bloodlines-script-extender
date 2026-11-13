@@ -20,7 +20,9 @@ struct BuildProfile {
     Sha256 hashes[module_count];
 };
 
-// Returns the matching profile, or nullptr when the combination is not known.
+// Returns the matching profile, or nullptr when the combination is not known. Vampire.exe's hash is
+// not compared: BLSE uses no code in the launcher, which differs between installs (Steam, the
+// Unofficial Patch's Advanced EXE).
 // An unknown build still gets the Python API and plugins; only address-dependent
 // features require a known profile.
 const BuildProfile* identify_build(const Sha256 (&hashes)[module_count],

@@ -86,6 +86,9 @@ bool decide_activation(const DisciplineRequest& q, float& cost) {
 }
 
 int scale_cost(int amount, float cost) {
+    // Individually finite rule factors can overflow when multiplied, then a zero factor
+    // produces NaN. Never convert that (or 0 * infinity) to an integer stat delta.
+    if (!amount || !(cost >= 0.0f)) return 0;
     const double scaled = static_cast<double>(amount) * cost;
     const double rounded = scaled < 0 ? -std::floor(-scaled + 0.5) : std::floor(scaled + 0.5);
     if (rounded > 1e6) return 1000000;

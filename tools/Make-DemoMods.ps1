@@ -6,7 +6,7 @@
   Builds nothing: run build.cmd (or Make-Release.ps1) first, for build\sprint_plugin.dll.
   Output: build\release\BLSE-Sprint-<version>.zip and BLSE-Companion-<version>.zip.
 #>
-param([string]$SprintVersion = '1.1.0', [string]$CompanionVersion = '1.1.0', [string]$RequiresBlse = '0.6')
+param([string]$SprintVersion = '1.1.0', [string]$CompanionVersion = '1.1.1', [string]$RequiresBlse = '0.6.1')
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 Set-Location $project

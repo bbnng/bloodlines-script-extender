@@ -29,6 +29,8 @@ WeaponData
 **Read this first**
 
 - **Mod folders are read when the game starts.** Adding, removing or reordering a mod needs a game restart.
+- Linked folders and files (junctions and symbolic links) inside a mod folder are read like ordinary ones, so a mod manager or a modder can link files in. Hidden files are skipped, and the scan stops 64 folders deep, so a link back to a parent folder cannot loop.
+- Game paths may contain spaces inside a name, but components ending in a space or dot, Windows device names (`NUL`, `COM1`, etc.), control characters and Windows filename metacharacters are refused. These names can resolve to a different path on Windows.
 - **Map patches only reach maps the player has not visited yet** in that game (and new games): saves keep the entities they had. See [Changing a map's entities](#changing-a-maps-entities).
 - **Removing a mod can break saves** that use its items, models or quests; an item class the mod added crashes the game when such a save loads. See [Removing a mod, and saves](#removing-a-mod-and-saves).
 - **The later mod in `loadorder.txt` wins** every conflict. `blse.log` lists each conflict.

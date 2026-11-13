@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,9 @@ static void test_paths() {
     CHECK(norm("\\\\server\\x") == "<refused>");
     CHECK(norm("c:/game/x") == "<refused>");
     CHECK(norm("a/../b") == "<refused>");
+    for (const char* p : {"a/.. /b", "a/.../b", "save./quick.sav", "python /x.py", "a/NUL.txt", "a/COM1.bin", "a/b:stream", "a/\"x", "a/*.txt", "a/b\n"})
+        CHECK(norm(p) == "<refused>");
+    CHECK(norm("dlg/santa monica/a.dlg") == "dlg/santa monica/a.dlg");
     CHECK(norm("") == "<refused>");
     CHECK(norm(".") == "<refused>");
     std::string longp(300, 'a');
@@ -246,22 +250,25 @@ static void test_entities() {
 namespace fakefs {
 struct File { std::string name, data; std::size_t at = 0; };
 std::vector<File> files = {{"vdata/system/list.txt", "List\r\n{\r\n\t\"a\"\t\"1\"\r\n}\r\n"}, {"dlg/a.dlg", "{1}{Hello}\r\n"}};
-int opened = 0;
+int opened = 0, closed = 0, fault = 0;
 void* open(const char* name, const char*) {
+    if (fault == 1) { SetLastError(ERROR_ACCESS_DENIED); return nullptr; }
     for (auto& f : files) if (f.name == name) { ++opened; f.at = 0; return &f; }
     return nullptr;
 }
 unsigned size_name(const char* name) { for (auto& f : files) if (f.name == name) return static_cast<unsigned>(f.data.size()); return 0; }
-bool exists(const char* name) { return size_name(name) != 0; }
-unsigned size(void* h) { return static_cast<unsigned>(static_cast<File*>(h)->data.size()); }
+bool exists(const char* name) { for (auto& f : files) if (f.name == name) return true; return false; }
+unsigned size(void* h) { auto& f = *static_cast<File*>(h); return static_cast<unsigned>(f.data.size() + (fault == 4 && f.at ? 1 : 0)); }
 int read(void* buffer, int n, void* h) {
+    if (fault == 2) return -1;
+    if (fault == 3 && n) --n;
     File& f = *static_cast<File*>(h);
     const int k = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(n), f.data.size() - f.at));
     std::memcpy(buffer, f.data.data() + f.at, static_cast<std::size_t>(k));
     f.at += static_cast<std::size_t>(k);
     return k;
 }
-void close(void*) {}
+void close(void*) { ++closed; }
 const ModFsFunctions functions = {open, size_name, exists, size, read, close};
 }
 static bool write_file(const std::wstring& path, const std::string& data) {
@@ -311,6 +318,58 @@ static bool ends(const std::string& s, const char* tail) {
     return s.size() >= n && _stricmp(s.c_str() + s.size() - n, tail) == 0;
 }
 
+static void test_base_read_failures() {
+    SECTION("merge base absence, failures, retry and overlay precedence");
+    wchar_t cwd[MAX_PATH]; GetCurrentDirectoryW(MAX_PATH, cwd);
+    const std::wstring root = std::wstring(cwd) + L"\\build\\base_read_fixture\\";
+    const char* key = "vdata/system/list.txt";
+    const std::wstring merge = root + L"mods\\A\\blse\\merge\\vdata\\system\\list.txt";
+    const auto original = fakefs::files;
+    CHECK(write_file(merge, "List { b 2 }"));
+    for (int fault : {1, 2, 3, 4}) {
+        mod_files_test_start(root, &fakefs::functions);
+        fakefs::fault = fault;
+        const int opens = fakefs::opened, closes = fakefs::closed;
+        CHECK(mod_files_test_resolve(key) == key);
+        CHECK(fakefs::opened - opens == fakefs::closed - closes);
+        fakefs::fault = 0;
+        std::string text;
+        const std::string target = mod_files_test_resolve(key);
+        CHECK(target != key && read_file(target, text));
+        CHECK(text.find("\"a\"") != std::string::npos && text.find("\"b\"") != std::string::npos);
+        const int built_opens = fakefs::opened;
+        CHECK(mod_files_test_resolve(key) == target && fakefs::opened == built_opens);
+        mod_files_test_reset();
+    }
+    fakefs::files.clear(); // actual absence still creates a file from additions
+    mod_files_test_start(root, &fakefs::functions);
+    std::string text;
+    CHECK(read_file(mod_files_test_resolve(key), text) && text.find("\"b\"") != std::string::npos);
+    mod_files_test_reset();
+    fakefs::files = original;
+    // Failure of a merge instruction must not cache the base without that instruction.
+    mod_files_test_start(root, &fakefs::functions);
+    HANDLE merge_locked = CreateFileW(merge.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(merge_locked != INVALID_HANDLE_VALUE);
+    CHECK(mod_files_test_resolve(key) == key);
+    if (merge_locked != INVALID_HANDLE_VALUE) CloseHandle(merge_locked);
+    CHECK(read_file(mod_files_test_resolve(key), text) && text.find("\"b\"") != std::string::npos);
+    mod_files_test_reset();
+    const std::wstring overlay = root + L"mods\\A\\vdata\\system\\list.txt";
+    CHECK(write_file(overlay, "List { overlay 7 }"));
+    mod_files_test_start(root, &fakefs::functions);
+    // A real Windows sharing denial after scan, then retry without rescanning.
+    HANDLE locked = CreateFileW(overlay.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(locked != INVALID_HANDLE_VALUE);
+    CHECK(mod_files_test_resolve(key) == key);
+    if (locked != INVALID_HANDLE_VALUE) CloseHandle(locked);
+    CHECK(read_file(mod_files_test_resolve(key), text) && text.find("overlay") != std::string::npos && text.find("\"b\"") != std::string::npos);
+    // Provided content deliberately overrides the indexed overlay.
+    CHECK(mod_provide_file(key, "List { provided 8 }", 19));
+    CHECK(read_file(mod_files_test_resolve(key), text) && text.find("provided") != std::string::npos);
+    mod_files_test_reset();
+    remove_tree(root.substr(0, root.size() - 1));
+}
 static void test_layer() {
     SECTION("mod folders on a fake file system");
     wchar_t temp[MAX_PATH];
@@ -351,6 +410,7 @@ static void test_layer() {
     // Scripts and plugins: a provided file, a filter.
     CHECK(mod_provide_file("scripts/new.txt", "made", 4));
     CHECK(!mod_provide_file("../x", "no", 2) && !mod_provide_file("save/x.sav", "no", 2));
+    CHECK(!mod_provide_file("scripts/.. /.. /escape.txt", "no", 2));
     CHECK(read_file(mod_files_test_resolve("scripts/new.txt"), text) && text == "made");
     CHECK(mod_file_owner("scripts/new.txt") == "(provided)");
     CHECK(mod_add_file_filter(7, "dlg/*.dlg", upper_filter, nullptr));
@@ -610,6 +670,16 @@ static void test_stats_guard() {
 
 int wmain(int argc, wchar_t** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // External fixture prepared by mod_scan_test.ps1: a linked folder is read like an ordinary one,
+    // and a link back to a parent folder ends at the depth limit instead of looping.
+    if (argc == 3 && !std::wcscmp(argv[1], L"--scan-fixture")) {
+        mod_files_test_start(std::wstring(argv[2]) + L"\\", &fakefs::functions);
+        CHECK(mod_file_owner("vdata/ordinary.txt") == "A");
+        CHECK(mod_file_owner("vdata/linked/outside.txt") == "A");
+        CHECK(mod_file_owner("vdata/loop/vdata/ordinary.txt") == "A"); // walked, but not forever
+        mod_files_test_reset();
+        return failures ? 1 : 0;
+    }
     test_paths();
     test_order();
     test_index();
@@ -617,6 +687,7 @@ int wmain(int argc, wchar_t** argv) {
     test_loader_b0548();
     test_entities();
     test_layer();
+    test_base_read_failures();
     test_merge_details();
     test_stats_guard();
     if (argc > 1) {

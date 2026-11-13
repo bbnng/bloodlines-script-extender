@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <algorithm>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <set>
@@ -249,6 +250,7 @@ std::string variant_text(const GameVariant& value) {
 }
 
 namespace {
+constexpr std::size_t max_interned = 20000;
 std::set<std::string>& interned() { static std::set<std::string> s; return s; }
 bool same(const std::string& a, const char* b) { return b && _stricmp(a.c_str(), b) == 0; }
 std::string last_combat; // this level's state ("" before the first check)
@@ -452,10 +454,17 @@ bool replace_variant(GameVariant& value, const char* text) {
     int type = 0;
     std::memcpy(&type, value.bytes + 16, 4);
     switch (type) {
-    case 1: { const float f = static_cast<float>(std::atof(text)); std::memcpy(value.bytes, &f, 4); return true; }
+    case 1: {
+        const float f = static_cast<float>(std::atof(text));
+        if (!std::isfinite(f)) return false;
+        std::memcpy(value.bytes, &f, 4);
+        return true;
+    }
     case 2: {
         try {
-            const char* s = interned().insert(text).first->c_str();
+            auto& pool = interned();
+            if (pool.size() >= max_interned && !pool.count(text)) return false;
+            const char* s = pool.insert(text).first->c_str();
             std::memcpy(value.bytes, &s, sizeof(s));
             return true;
         } catch (...) { return false; }
@@ -463,6 +472,7 @@ bool replace_variant(GameVariant& value, const char* text) {
     case 3: {
         float v[3] = {0, 0, 0};
         if (sscanf_s(text, "%f %f %f", &v[0], &v[1], &v[2]) != 3) return false;
+        for (float f : v) if (!std::isfinite(f)) return false;
         std::memcpy(value.bytes, v, 12);
         return true;
     }
@@ -536,7 +546,6 @@ const char* combat_state() { return last_combat.c_str(); }
 
 namespace {
 void* accept_entry = nullptr; // AcceptInput (its hooked entry: rules, filters and events apply)
-constexpr std::size_t max_interned = 20000;
 bool call_accept(void* self, const char* input, void* activator, void* caller, const GameVariant& value, char& handled) {
     __try {
         handled = reinterpret_cast<AcceptFn>(accept_entry)(self, nullptr, input, activator, caller, value, 0);

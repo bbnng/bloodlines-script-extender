@@ -262,8 +262,10 @@ GameEventsResult install_game_events(HMODULE vampire, MessageBus& message_bus, D
         return {false, "could not write vtable"};
     }
     void* d = nullptr;
-    original_save = reinterpret_cast<SaveFn>(vtable[slot_save]);
-    if (hook_saves && swap_slot(&vtable[slot_save], reinterpret_cast<void*>(hook_save), &d)) return {true, "installed (with before_save)"};
+    if (hook_saves) {
+        original_save = reinterpret_cast<SaveFn>(vtable[slot_save]);
+        if (swap_slot(&vtable[slot_save], reinterpret_cast<void*>(hook_save), &d)) return {true, "installed (with before_save)"};
+    }
     if (log) log("game events: the save method (server interface slot 18) is not CServerGameDLL::Save or is already hooked by "
                  "another mod; blse.before_save is unavailable");
     return {true, "installed"};

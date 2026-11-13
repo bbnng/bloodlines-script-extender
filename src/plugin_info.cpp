@@ -40,7 +40,16 @@ int copy_info(const BLSE_PluginInfo* info, BLSE_PluginInfo& copy) {
     __try {
         const std::uint32_t size = info->struct_size;
         if (size < offsetof(BLSE_PluginInfo, name) + sizeof(void*) || size > 4096) return 0;
-        std::memcpy(&copy, info, size < sizeof(copy) ? size : sizeof(copy));
+        copy.struct_size = size;
+        // A future/short prefix may end inside a pointer. Only complete fields exist.
+#define COPY_FIELD(field) if (size >= offsetof(BLSE_PluginInfo, field) + sizeof(copy.field)) copy.field = info->field
+        COPY_FIELD(name);
+        COPY_FIELD(version);
+        COPY_FIELD(author);
+        COPY_FIELD(description);
+        COPY_FIELD(requires_blse);
+        COPY_FIELD(dependencies);
+#undef COPY_FIELD
         return 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return -1;
@@ -52,10 +61,17 @@ int compare_versions(const char* a, const char* b) {
     a = skip_prefix(a ? a : "");
     b = skip_prefix(b ? b : "");
     while (*a || *b) {
-        unsigned long x = 0, y = 0;
-        while (*a >= '0' && *a <= '9') x = x * 10 + static_cast<unsigned long>(*a++ - '0');
-        while (*b >= '0' && *b <= '9') y = y * 10 + static_cast<unsigned long>(*b++ - '0');
-        if (x != y) return x < y ? -1 : 1;
+        // Compare decimal components without integer overflow (valid metadata can have
+        // components much larger than a 32-bit integer). Leading zeroes are insignificant.
+        while (*a == '0') ++a;
+        while (*b == '0') ++b;
+        const char* x = a;
+        const char* y = b;
+        while (*a >= '0' && *a <= '9') ++a;
+        while (*b >= '0' && *b <= '9') ++b;
+        if (a - x != b - y) return a - x < b - y ? -1 : 1;
+        const int compared = std::memcmp(x, y, static_cast<std::size_t>(a - x));
+        if (compared) return compared < 0 ? -1 : 1;
         if (*a == '.') ++a; else if (*a) break;
         if (*b == '.') ++b; else if (*b) break;
     }

@@ -95,7 +95,7 @@ int read_start_raw(const char* path, unsigned char* out, int size, unsigned& tot
         const int n = size <= 0 ? 0 : test_fns ? test_fns->read(out, size, h) : reinterpret_cast<ReadFn>(fn[fs_read])(file_system, nullptr, out, size, h);
         if (test_fns) test_fns->close(h);
         else reinterpret_cast<CloseFn>(fn[fs_close])(file_system, nullptr, h);
-        return n < 0 ? 0 : n;
+        return n;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return -1;
     }
@@ -137,7 +137,7 @@ bool game_files_available() { return bind(); }
 
 int read_game_file_start(const char* path, unsigned char* out, int size, unsigned& total) {
     total = 0;
-    if (!valid_path(path) || !bind() || (!test_fns && GetCurrentThreadId() != files_thread)) return -1;
+    if (!valid_path(path) || size < 0 || (size > 0 && !out) || !bind() || (!test_fns && GetCurrentThreadId() != files_thread)) return -1;
     return read_start_raw(path, out, size, total);
 }
 
@@ -148,8 +148,8 @@ bool read_game_file(const char* path, std::string& out, std::size_t limit) {
     std::string buffer(total, '\0');
     unsigned again = 0;
     const int n = total ? read_game_file_start(path, reinterpret_cast<unsigned char*>(&buffer[0]), static_cast<int>(total), again) : 0;
-    if (n < 0) return false;
-    buffer.resize(static_cast<std::size_t>(n));
+    // A failed/short read or a file changing between the two opens is not a whole file.
+    if (total && (n != static_cast<int>(total) || again != total)) return false;
     out.swap(buffer);
     return true;
 }

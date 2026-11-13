@@ -64,6 +64,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <thread>
 
 static int failures = 0, checks = 0;
 #define CHECK(cond) do { ++checks; if (!(cond)) { ++failures; std::printf("  FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
@@ -129,6 +130,8 @@ static void test_build_profile() {
     BuildProfile profiles[] = {{"one", {}}, {"two", {}}};
     for (int m = 0; m < module_count; ++m) { profiles[1].hashes[m][0] = static_cast<std::uint8_t>(m + 1); known[m][0] = static_cast<std::uint8_t>(m + 1); }
     profiles[0].hashes[0][0] = 9;
+    CHECK(identify_build(known, profiles, 2) == &profiles[1]);
+    known[module_exe][31] = 7; // another launcher (Steam's Vampire.exe): the same build
     CHECK(identify_build(known, profiles, 2) == &profiles[1]);
     known[3][31] = 1;
     CHECK(identify_build(known, profiles, 2) == nullptr);
@@ -1039,6 +1042,9 @@ static void test_entity_outputs() {
         CHECK(!h.in_place() && !h.uninstall() && again[6] == 0xCC && !patch_registry().overlapping(reinterpret_cast<std::uintptr_t>(again), 6));
         CHECK(h.install(again, body, 6, reinterpret_cast<void*>(detour_plus_one)) == HookResult::installed && h.in_place());
         CHECK(h.uninstall() && !h.in_place() && std::memcmp(again, body, 6) == 0);
+        CHECK(h.install(again, body, 6, reinterpret_cast<void*>(detour_plus_one)) == HookResult::installed);
+        again[5] = 0xCC; // another patch changed the stolen tail, leaving our jump intact
+        CHECK(!h.uninstall() && again[0] == 0xE9 && again[5] == 0xCC);
         static int marker = 0;
         Patch p;
         p.address = reinterpret_cast<std::uintptr_t>(&marker);
@@ -1542,6 +1548,67 @@ static bool fake_inventory(const char* name, std::vector<std::string>& items) {
     items = {"item_w_tire_iron", "item_g_bluebloodpack"};
     return true;
 }
+static void test_entity_clear_failures() {
+    SECTION("entity clear persistence failure and retry");
+    struct Store : SaveStore {
+        std::map<std::string, std::string> values;
+        int fault = 0, writes = 0;
+        bool set(const char*, const void*, std::size_t) override { return false; }
+        bool get(const char*, std::string&) override { return false; }
+        bool get_reserved(const char* k, std::string& v) override {
+            auto i = values.find(k); if (i == values.end()) return false; v = i->second; return true;
+        }
+        bool set_reserved(const char* k, const void* v, std::size_t n) override {
+            ++writes;
+            if (fault == 1) return false;
+            if (fault == 2) throw std::bad_alloc();
+            if (!v) values.erase(k); else values[k].assign(static_cast<const char*>(v), n);
+            return true;
+        }
+    } store;
+    static FakeEntity player, npc;
+    static void* data_vtable[0x364 / 4 + 1] = {};
+    data_vtable[1] = reinterpret_cast<void*>(fake_get_handle);
+    void** vt = data_vtable; // null GetAbsOrigin is contained by the production fault guard
+    std::memset(fake_list, 0, sizeof(fake_list));
+    give_handle(&player, handle_of(1, 7)); give_handle(&npc, handle_of(50, 2));
+    std::memcpy(player.bytes, &vt, sizeof(vt)); std::memcpy(npc.bytes, &vt, sizeof(vt));
+    put_entity(1, 7, &player, "player", ""); put_entity(50, 2, &npc, "npc_VHuman", "clear_fixture");
+    set_entity_list(&fake_list_global);
+    set_entity_data_store(&store); set_entity_data_thread(GetCurrentThreadId());
+    entity_data_test_level(true);
+    const std::string value = "s:kept";
+    // Player and map records, prefix and whole-entity clears, boolean and exceptional refusals.
+    for (unsigned ref : {1u, 50u}) {
+        CHECK(entity_data_set(ref, "mod.one", &value));
+        CHECK(entity_data_set(ref, "mod.two", &value));
+        CHECK(entity_data_set(ref, "other", &value));
+        const auto saved = store.values;
+        for (int fault : {1, 2}) {
+            store.fault = fault;
+            CHECK(!entity_data_set(ref, "mod.one", nullptr)); // existing native single-key removal contract
+            CHECK(store.values == saved);
+            for (const char* prefix : {"MOD.", ""}) {
+                CHECK(entity_data_clear(ref, prefix) == -1);
+                CHECK(store.values == saved);
+                std::vector<std::string> keys;
+                CHECK(entity_data_keys(ref, keys) && keys.size() == 3);
+                std::string got;
+                CHECK(entity_data_get(ref, "mod.one", got) && got == value);
+            }
+        }
+        store.fault = 0;
+        CHECK(entity_data_clear(ref, "mod.") == 2);
+        std::string got;
+        CHECK(!entity_data_get(ref, "mod.one", got) && entity_data_get(ref, "other", got));
+        CHECK(entity_data_clear(ref, "") == 1);
+        const int writes = store.writes;
+        CHECK(entity_data_clear(ref, "") == 0 && store.writes == writes);
+    }
+    CHECK(store.values.empty());
+    CHECK(entity_data_clear(8000, "") == -1);
+    entity_data_test_level(false); set_entity_data_store(nullptr); set_entity_list(nullptr);
+}
 static void test_inventory() {
     SECTION("game entities and inventory");
     static FakeEntity player, sword, pack, npc;
@@ -1638,8 +1705,15 @@ static void test_hud_text() {
     SECTION("on-screen text");
     const TextKind c = TextKind::center, t = TextKind::top, con = TextKind::console;
     CHECK(escape_text("Hello", c) == "Hello" && escape_text(nullptr, c).empty() && escape_text("", t).empty());
-    CHECK(escape_text("100% done %s", t) == "100%% done %%s");            // top: one printf pass
-    CHECK(escape_text("100% done %s", c) == "100%%%%%%%% done %%%%%%%%s"); // center: three passes (measured in game)
+    // On screen the game formats the shown text once more (crash found in game): only a directive
+    // that reads memory there (%s %S %Z %n, with flags, width or size) gets 0xA0 after its '%'.
+    CHECK(escape_text("100% done %s", t) == "100%% done %%\xA0s");               // top: one printf pass
+    CHECK(escape_text("100% done %s", c) == "100%%%%%%%% done %%%%%%%%\xA0s");   // center: three passes
+    CHECK(escape_text("50%, then 100%!", t) == "50%%, then 100%%!");
+    CHECK(escape_text("100%", c) == "100%%%%%%%%" && escape_text("%%s", t) == "%%%%s");
+    CHECK(escape_text("%n %d %5x %-s %.3s %ls %I64n % s %#S %Z %p", t) ==
+          "%%\xA0n %%d %%5x %%\xA0-s %%\xA0.3s %%\xA0ls %%\xA0I64n %%\xA0s %%\xA0#S %%\xA0Z %%p");
+    CHECK(escape_text("50% sure", c) == "50%%%%%%%%\xA0sure");  // "% s": the space becomes the guard
     CHECK(escape_text("100% %s", con) == "100%%%% %%%%s\n");            // two printf passes, and a newline
     CHECK(escape_text("#token", c) == "#token");
     const std::string long_text(500, 'x');
@@ -1652,6 +1726,17 @@ static void test_hud_text() {
     const std::string cut = escape_text(utf8.c_str(), c);
     CHECK(cut.size() <= max_text_bytes && (static_cast<unsigned char>(cut.back()) == 0xA9 || cut.back() == 'a'));
     CHECK(escape_text("ab\xE2\x82", c) == "ab");                          // a truncated sequence is dropped
+    // A malformed multibyte prefix must not swallow a '%' and bypass its escaping; bytes pass as they
+    // are (the on-screen path is ANSI: a script may write the Windows code page).
+    CHECK(escape_text("\xC3%n", t) == "\xC3%%\xA0n");
+    CHECK(escape_text("\xE2\x82%n", con) == "\xE2\x82%%%%n\n");
+    CHECK(escape_text("\xF0\x80\x80%n", c) == "\xF0\x80\x80%%%%%%%%\xA0n");
+    CHECK(escape_text("caf\xE9 \xC3\xA9", t) == "caf\xE9 \xC3\xA9");
+    // On-screen text goes to the game in the Windows code page (1252 here, fixed for the test).
+    CHECK(to_game_text("caf\xC3\xA9 50%", 1252) == "caf\xE9 50%");          // UTF-8: converted
+    CHECK(to_game_text("caf\xE9 end", 1252) == "caf\xE9 end");              // already the code page
+    CHECK(to_game_text("plain", 1252) == "plain" && to_game_text("", 1252).empty());
+    CHECK(to_game_text("\xE2\x82\xAC \xC4\x83 \xEF\xBC\x85", 1252) == "\x80 ? ?"); // euro; missing: '?', never a look-alike
     TextKind kind;
     CHECK(text_kind_from_name("center", kind) && kind == TextKind::center && text_kind_from_name("TOP", kind) && kind == TextKind::top);
     CHECK(text_kind_from_name("console", kind) && kind == TextKind::console && !text_kind_from_name("chat", kind) && !text_kind_from_name(nullptr, kind));    CHECK(!show_text(TextKind::center, "x"));                            // not initialized: nothing sent
@@ -1909,6 +1994,9 @@ static PluginMeta meta(const char* file, const char* name, const char* version, 
 static void test_plugin_info() {
     SECTION("plugin information and dependencies");
     CHECK(compare_versions("1.2.0", "1.2") == 0 && compare_versions("1.10", "1.9") > 0 && compare_versions("1.2", "1.2.1") < 0);
+    CHECK(compare_versions("4294967296", "1") > 0);
+    CHECK(compare_versions("999999999999999999999999999999", "999999999999999999999999999998") > 0);
+    CHECK(compare_versions("000000000000000000001.00", "1.0") == 0);
     CHECK(compare_versions("b0.5.26", "b0.5.25") > 0 && compare_versions("b0.5.26", "0.5.26") == 0 && compare_versions("", "0") == 0);
     // 0.6 (the first release) is newer than every b0.5.x: mods and plugins that require one keep loading.
     CHECK(compare_versions("0.6", "b0.5.49") > 0 && compare_versions("0.6", "b0.5.37") > 0 && compare_versions("0.6", "0.6.0") == 0 &&
@@ -1928,6 +2016,14 @@ static void test_plugin_info() {
     CHECK(read_plugin_info(nullptr, "plain", m, error) && !m.declared && m.name == "plain" && m.version.empty());
     BLSE_PluginInfo unnamed = {sizeof(BLSE_PluginInfo), nullptr, "2", nullptr, nullptr, nullptr, nullptr};
     CHECK(read_plugin_info(&unnamed, "stem", m, error) && m.name == "stem" && m.version == "2");
+    // Short metadata prefixes must never materialize a partial pointer.
+    for (unsigned extra = 1; extra < sizeof(void*); ++extra) {
+        BLSE_PluginInfo prefix = info;
+        prefix.struct_size = offsetof(BLSE_PluginInfo, version) + extra;
+        prefix.version = reinterpret_cast<const char*>(0x12345678);
+        CHECK(read_plugin_info(&prefix, "stem", m, error) && m.name == "mymod" && m.version.empty());
+    }
+    CHECK(!check_blse_requirement(meta("huge", "huge", "1", "", "4294967296"), "0.6.1").empty());
     BLSE_PluginInfo bad = info; bad.name = "no spaces";
     CHECK(!read_plugin_info(&bad, "x", m, error) && error.find("invalid plugin name") != std::string::npos);
     bad = info; bad.version = "one";
@@ -2070,6 +2166,12 @@ static void test_cvars_items_inputs() {
     CHECK(replace_variant(v, "Bonus") && variant_text(v) == "Bonus");
     type = 3; std::memcpy(v.bytes + 16, &type, 4);
     CHECK(replace_variant(v, "1 2 3") && variant_text(v) == "1 2 3" && !replace_variant(v, "1 2"));
+    CHECK(!replace_variant(v, "nan 2 3") && !replace_variant(v, "1 inf 3") &&
+          !replace_variant(v, "1 2 1e100") && variant_text(v) == "1 2 3");
+    type = 1; std::memcpy(v.bytes + 16, &type, 4);
+    CHECK(replace_variant(v, "1.5") && variant_text(v) == "1.5");
+    CHECK(!replace_variant(v, "nan") && !replace_variant(v, "inf") && !replace_variant(v, "1e100") &&
+          variant_text(v) == "1.5");
     type = 12; std::memcpy(v.bytes + 16, &type, 4);
     CHECK(!replace_variant(v, "x"));
     // Rules and filters.
@@ -2268,19 +2370,22 @@ struct File { const char* name; const char* text; std::size_t at; };
 File files[] = {{"vdata/items/item_w_thirtyeight.txt", item_text, 0}, {"cfg/config.cfg", "bind \"w\" \"+forward\"\n", 0}};
 const char* names[] = {"item_w_thirtyeight.txt", "ITEM_W_THIRTYEIGHT.TXT", "item_g_ring_gold.txt", "item_g_ring_gold - copy.txt"};
 int found = 0, opened = 0, closed = 0, find_closed = 0;
+int read_mode = 0; // 1 short, 2 error, 3 changed size on the second open
 void* open(const char* path) {
     for (auto& f : files) if (!_stricmp(f.name, path)) { f.at = 0; ++opened; return &f; }
     return nullptr;
 }
 void close(void*) { ++closed; }
 int read(void* buffer, int size, void* h) {
+    if (read_mode == 2) return -1;
+    if (read_mode == 1 && size > 0) --size;
     auto* f = static_cast<File*>(h);
     const int n = static_cast<int>(std::strlen(f->text) - f->at) < size ? static_cast<int>(std::strlen(f->text) - f->at) : size;
     std::memcpy(buffer, f->text + f->at, static_cast<std::size_t>(n));
     f->at += static_cast<std::size_t>(n);
     return n;
 }
-unsigned size(void* h) { return static_cast<unsigned>(std::strlen(static_cast<File*>(h)->text)); }
+unsigned size(void* h) { return static_cast<unsigned>(std::strlen(static_cast<File*>(h)->text)) + (read_mode == 3 && opened % 2 == 0 ? 1u : 0u); }
 const char* find_first(const char* wildcard, int* handle) {
     *handle = 7;
     found = 0;
@@ -2482,6 +2587,11 @@ static void test_b0540() {
     CHECK(rback.size() == 1 && rback[0].values.size() == 2 && rback[0].values[1].second == "s:tab\there\\x\nline" &&
           std::fabs(rback[0].position[0] - -1201.13f) < 0.01f && std::fabs(rback[0].position[2] - -111.8f) < 0.01f);
     CHECK(valid_entity_data_key("mymod.fed") && !valid_entity_data_key("a b") && !valid_entity_data_key(""));
+    for (const char* index : {"5junk", "999999999999999999999999", "0", "-1"})
+        CHECK(parse_entity_records(std::string(index) + "\tnpc_x\t\t0 0 0\tk\ti:1\n").empty());
+    for (const char* pos : {"nan 0 0", "0 inf 0", "0 0 0 junk"})
+        CHECK(parse_entity_records(std::string("5\tnpc_x\t\t") + pos + "\tk\ti:1\n").empty());
+    CHECK(parse_entity_records("5\tnpc_x\t\t0 0 0 \tk\ti:1\n").size() == 1);
     CHECK(classname_matches("npc_VPedestrian", "npc_*") && classname_matches("npc_VPedestrian", "NPC_VPEDESTRIAN") &&
           !classname_matches("prop_physics", "npc_*") && classname_matches("x", ""));
     bool flags_ok = false;
@@ -3042,6 +3152,26 @@ static void test_b0537() {
     CHECK(ini_sections("sprint", names) && names.size() == 1 && ini_keys("sprint", "Sprint", names) && names.size() == 2);
     CHECK(ini_set("sprint", "Sprint", "key", nullptr) && !ini_get("sprint", "Sprint", "key", v) && !ini_set("../evil", "S", "k", "v"));
     CHECK(GetFileAttributesW((folder + L"sprint.ini.tmp").c_str()) == INVALID_FILE_ATTRIBUTES);
+    // A successful update must remain readable; refusal must preserve the original bytes.
+    const std::wstring large_path = folder + L"large.ini";
+    std::string large = "[S]\nk = old\n;";
+    large.append((1u << 20) - large.size() - 1, 'x');
+    large += '\n';
+    write_test_file(large_path, large);
+    CHECK(ini_get("large", "S", "k", v) && v == "old");
+    CHECK(!ini_set("large", "S", "extra", "value"));
+    CHECK(ini_get("large", "S", "k", v) && v == "old");
+    FILE* large_file = _wfopen(large_path.c_str(), L"rb");
+    CHECK(large_file != nullptr);
+    if (large_file) {
+        std::string preserved(large.size() + 1, '\0');
+        const std::size_t got = fread(&preserved[0], 1, preserved.size(), large_file);
+        preserved.resize(got);
+        CHECK(preserved == large);
+        fclose(large_file);
+    }
+    CHECK(GetFileAttributesW((large_path + L".tmp").c_str()) == INVALID_FILE_ATTRIBUTES);
+    DeleteFileW(large_path.c_str());
 
     // Python.
     fake::reset();
@@ -3115,6 +3245,19 @@ static void test_b0537() {
         CHECK(!guarded(crash, g) && !g.host_call && current_host_call() && std::string(current_host_call()) == "python_exec");
     }
     CHECK(!current_host_call());
+    {
+        HostCallScope main_call("main-thread call");
+        bool worker_clean = false, worker_scoped = false;
+        std::thread worker([&] {
+            worker_clean = current_host_call() == nullptr;
+            HostCallScope worker_call("worker call");
+            worker_scoped = std::strcmp(current_host_call(), "worker call") == 0;
+        });
+        worker.join();
+        CHECK(worker_clean && worker_scoped);
+        CHECK(std::strcmp(current_host_call(), "main-thread call") == 0);
+    }
+    CHECK(!current_host_call());
 
     // Stat changes made by a subscriber while another is delivered come after it.
     MessageBus bus;
@@ -3141,6 +3284,18 @@ static void test_files_b0535() {
     set_game_file_functions(&fns, GetCurrentThreadId());
     CHECK(read_game_file("cfg/config.cfg", text, 100) && text == "bind \"w\" \"+forward\"\n" && fakefs::closed == fakefs::opened);
     CHECK(!read_game_file("cfg/config.cfg", text, 5) && !read_game_file("cfg/missing.cfg", text, 100));
+    for (int mode : {1, 2, 3}) {
+        fakefs::read_mode = mode;
+        fakefs::opened = fakefs::closed = 0;
+        text = "previous";
+        CHECK(!read_game_file("cfg/config.cfg", text, 100) && text.empty());
+        CHECK(fakefs::closed == fakefs::opened);
+    }
+    fakefs::read_mode = 0;
+    unsigned total = 0;
+    CHECK(read_game_file_start("cfg/config.cfg", nullptr, 1, total) == -1);
+    CHECK(read_game_file_start("cfg/config.cfg", nullptr, -1, total) == -1);
+    CHECK(read_game_file("cfg/config.cfg", text, 100) && text == "bind \"w\" \"+forward\"\n");
     CHECK(find_game_files("vdata/items/*.txt", names) && names.size() == 3 && fakefs::find_closed == 1); // the same name twice once
     // Items: from their file when the game has not loaded them.
     ItemInfo ii;
@@ -3474,8 +3629,20 @@ static void test_hooks_and_gameplay() {
     // written back: that would remove the hook on top too. Only its record goes.
     CHECK(hook_pointer(&table[0]) == BLSE_HOOK_OK);
     table[0] = f4;
+    CHECK(hook_pointer(&table[0]) == BLSE_HOOK_CONFLICT && table[0] == f4);
     CHECK(unhook(&table[0]) == 0 && table[0] == f4 && !patch_registry().overlapping(reinterpret_cast<std::uintptr_t>(&table[0]), sizeof(void*)));
     table[0] = f2;
+    // An external call patch must also survive a repeat registration.
+    CHECK(hook_call(g + 4) == BLSE_HOOK_OK);
+    const std::int32_t external_rel = static_cast<std::int32_t>(f4 - (g + 9));
+    std::memcpy(g + 5, &external_rel, 4);
+    CHECK(hook_call(g + 4) == BLSE_HOOK_CONFLICT);
+    CHECK(std::memcmp(g + 5, &external_rel, 4) == 0);
+    CHECK(unhook(g + 4) == 0);
+    // A restored call site can be hooked again after an engine restart.
+    std::memcpy(g + 5, &rel, 4);
+    CHECK(hook_call(g + 4) == BLSE_HOOK_OK && reinterpret_cast<HookedFn>(g)(1) == 102);
+    CHECK(unhook(g + 4) == 1);
     CHECK(unhook(f3) == 0); // BLSE's, not the plugin's
     // Patterns: unique, missing, malformed.
     void* at = nullptr;
@@ -3502,6 +3669,18 @@ static void test_hooks_and_gameplay() {
     CHECK(variant_text(v).empty()); // unreadable string: contained
 }
 // ---------------------------------------------------------------- Drawing for plugins (b0.5.49)
+struct GrowingDraws { int calls = 0; };
+static void growing_draw(void* user, const DrawFrame&) {
+    auto& s = *static_cast<GrowingDraws*>(user);
+    ++s.calls;
+    // Bounded in the test so the old implementation fails instead of hanging the suite.
+    if (s.calls < 4) add_draw_callback(9876, draw_before_overlay, growing_draw, user);
+}
+static void growing_device(void* user, int, void*) {
+    auto& s = *static_cast<GrowingDraws*>(user);
+    ++s.calls;
+    if (s.calls < 4) add_device_callback(9876, growing_device, user);
+}
 static void test_draw_callbacks() {
     SECTION("draw and device callbacks");
     // the frame plugins get is ABI too (32-bit layout; struct_size lets it grow at the end).
@@ -3514,6 +3693,20 @@ static void test_draw_callbacks() {
     const std::wstring d = dir_of_exe();
     MessageBus bus;
     const std::size_t draws_before = draw_callback_count(), devices_before = device_callback_count();
+    GrowingDraws growing, devices;
+    CHECK(add_draw_callback(9876, draw_before_overlay, growing_draw, &growing));
+    DrawFrame growing_frame;
+    run_draw_callbacks(growing_frame);
+    CHECK(growing.calls == 1);
+    run_draw_callbacks(growing_frame);
+    CHECK(growing.calls == 3); // both existing callbacks run; their additions wait
+    CHECK(add_device_callback(9876, growing_device, &devices));
+    simulate_device_release_for_tests();
+    CHECK(devices.calls == 1);
+    simulate_device_restore_for_tests();
+    CHECK(devices.calls == 3);
+    draw_remove_owner(9876);
+    CHECK(draw_callback_count() == draws_before && device_callback_count() == devices_before);
     // the plugin also sets a button sound and model animations.
     const std::size_t sounds_before = button_sounds().size(), anims_before = model_anim_registrations().size();
     const std::size_t items_before = item_class_registrations().size(); // and a new item class
@@ -3637,6 +3830,10 @@ static void test_tasks_and_targets() {
             CHECK(task_events.size() == 3 && task_events[0] == "1 main" && task_events[1] == "2 main" && task_events[2] == "3 main");
             CHECK(pm.crashed_count() == 1 && pm.queued_tasks() == 0); // the third task crashed: the plugin is disabled
             CHECK(done() == 0);                                       // and add_task refuses now
+            int worker_result = -1;
+            std::thread after_crash([&] { worker_result = done(); });
+            after_crash.join();
+            CHECK(worker_result == 0 && pm.queued_tasks() == 0);
             pm.run_tasks();
             CHECK(task_events.size() == 3);
         }
@@ -3902,6 +4099,9 @@ static void test_disciplines() {
     SECTION("Discipline control");
     CHECK(scale_cost(-1, 0.0f) == 0 && scale_cost(-1, 2.0f) == -2 && scale_cost(-1, 0.5f) == -1 && scale_cost(-3, 0.5f) == -2);
     CHECK(scale_cost(-2, 0.25f) == -1 && scale_cost(-1, 0.4f) == 0 && scale_cost(4, 0.5f) == 2 && scale_cost(-1, 1e9f) == -1000000);
+    CHECK(scale_cost(0, std::numeric_limits<float>::infinity()) == 0 &&
+          scale_cost(-1, std::numeric_limits<float>::quiet_NaN()) == 0);
+    CHECK(scale_cost(-1, std::numeric_limits<float>::infinity()) == -1000000);
     DisciplineRules rules;
     bool allow; float cost;
     auto check = [&](const char* d, const char* cls, const char* name) { allow = true; cost = 1.0f; rules.apply(d, cls, name, allow, cost); };
@@ -4958,6 +5158,7 @@ int main() {
     test_function_recognition();
     test_dialog();
     test_inventory();
+    test_entity_clear_failures();
     test_hud_text();
     test_menus();
     test_hud_overlay();
@@ -4996,6 +5197,21 @@ int main() {
     test_thread_crash_log();
     test_crash_report();
     test_log();
+    // Last: the shared input-string pool deliberately lives for the process lifetime.
+    SECTION("input replacement string lifetime limit");
+    GameVariant pooled = {};
+    const int string_type = 2;
+    std::memcpy(pooled.bytes + 16, &string_type, 4);
+    CHECK(replace_variant(pooled, "test.retained"));
+    int inserted = 0;
+    for (; inserted < 20001; ++inserted) {
+        const std::string text = "test.unique." + std::to_string(inserted);
+        if (!replace_variant(pooled, text.c_str())) break;
+    }
+    CHECK(inserted > 0 && inserted < 20000);
+    const std::string before_refusal = variant_text(pooled);
+    CHECK(!replace_variant(pooled, "test.over-limit") && variant_text(pooled) == before_refusal);
+    CHECK(replace_variant(pooled, "test.retained") && variant_text(pooled) == "test.retained");
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

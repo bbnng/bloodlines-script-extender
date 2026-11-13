@@ -83,11 +83,11 @@ bool read_all(const std::wstring& path, std::string& out) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER size = {};
-    bool ok = GetFileSizeEx(h, &size) && size.QuadPart <= static_cast<LONGLONG>(max_file);
+    bool ok = GetFileSizeEx(h, &size) && size.QuadPart >= 0 && size.QuadPart <= static_cast<LONGLONG>(max_file);
     if (ok && size.QuadPart > 0) {
         out.resize(static_cast<std::size_t>(size.QuadPart));
         DWORD got = 0;
-        ok = ReadFile(h, &out[0], static_cast<DWORD>(out.size()), &got, nullptr) != 0;
+        ok = ReadFile(h, &out[0], static_cast<DWORD>(out.size()), &got, nullptr) != 0 && got == out.size();
         out.resize(ok ? got : 0);
     }
     CloseHandle(h);
@@ -100,6 +100,8 @@ bool read_all(const std::wstring& path, std::string& out) {
     return ok;
 }
 bool write_all(const std::wstring& path, const std::string& text) {
+    // Never commit a file our reader will subsequently refuse.
+    if (text.size() > max_file) return false;
     const std::size_t slash = path.find_last_of(L"\\/");
     if (slash != std::wstring::npos) CreateDirectoryW(path.substr(0, slash).c_str(), nullptr); // the settings folder
     const std::wstring temp = path + L".tmp";
