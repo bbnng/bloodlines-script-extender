@@ -48,7 +48,7 @@ Important, before you start:
 | `G` | The game's global script variables, saved in every save game. Quests keep their state there |
 | Main thread | The game's own thread, where all game code and scripts run |
 | Native plugin | A DLL written in C or C++ for BLSE. Python mods can use functions plugins add (see [below](#functions-from-native-plugins-blse_native)) |
-| Recognized build | A game version BLSE knows exactly (`blse.build_id()` is not `None`). Many features need it |
+| Recognized build | A game build BLSE has analyzed, also when a later Unofficial Patch edited its DLLs in place (`blse.build_id()` is not `None`). Many features need it |
 | Traceback | Python's error report: what went wrong, in which file and line |
 
 ## Your first mod
@@ -126,6 +126,7 @@ All functions must be called on the game's main thread, which is where game scri
 |---|---|
 | `blse.version()` | Runtime version string, e.g. `'0.6'` |
 | `blse.build_id()` | ID of the recognized game build, or `None` for an unknown build |
+| `blse.build_edited()` | (0.6.3) `None` on an unknown build; `''` when the game DLLs are files BLSE knows; otherwise the DLLs a newer patch edited in place, comma-separated (`'vampire.dll'`) |
 | `blse.log(message)` | Writes `[python] message` to `Bin/loader/blse/blse.log` |
 | `blse.subscribe(topic, callable)` | Calls `callable(topic, data)` for every message on `topic`; returns an integer token |
 | `blse.unsubscribe(token)` | Removes a subscription; returns 1, or 0 if the token was unknown |
@@ -137,14 +138,15 @@ Topics are case-sensitive strings of 1–128 bytes. Use a prefix for your mod (`
 
 If a subscriber raises an exception, the traceback is printed to the game console and delivery continues with the next subscriber. `SystemExit` raised from a subscriber is ignored, so it cannot quit the game.
 
-### blse.version, blse.build_id
+### blse.version, blse.build_id, blse.build_edited
 
 ```python
-blse.version()    # -> '0.6'
-blse.build_id()   # -> 'vtmb-x86-...' or None
+blse.version()       # -> '0.6'
+blse.build_id()      # -> 'vtmb-x86-...' or None
+blse.build_edited()  # -> '', 'vampire.dll' or None (0.6.3)
 ```
 
-`version()` returns BLSE's version as a string. `build_id()` returns the name of the game build BLSE recognized (a long id string), or `None` for a build BLSE does not know exactly; many features (damage rules, dialogue control, game events) then are not available.
+`version()` returns BLSE's version as a string. `build_id()` returns the name of the game build BLSE recognized (a long id string), or `None` for a build BLSE does not know; many features (damage rules, dialogue control, game events) then are not available. A newer Unofficial Patch that edited the game's DLLs in place is still the same build and gets the same id; `build_edited()` (0.6.3) then names the edited DLLs, comma-separated (`'vampire.dll'`). It returns `''` when the DLLs are files BLSE knows, and `None` on an unknown build. BLSE's own functions check the game code they use either way, so most mods never need it.
 
 When to use them: tell the player your mod needs a newer BLSE (for that, [`blse.version_at_least`](data.md#the-shared-database) compares versions for you), or skip features on an unknown build.
 

@@ -23,7 +23,7 @@ The full list is in [Features](docs/features.md).
 
 - *Vampire: The Masquerade – Bloodlines* with the **Unofficial Patch** (Basic or Plus). BLSE loads through the mod loader that the patch provides.
 
-BLSE recognizes the game build the Unofficial Patch produces. On a build it does not recognize, the Python API, plugins and the events that do not depend on the game's code still work, and the rest switches itself off (see `blse.log`).
+BLSE recognizes the game build the Unofficial Patch produces, also after a newer patch release edited its DLLs in place. On a build it does not recognize, the Python API, plugins and the events that do not depend on the game's code still work, and the rest switches itself off (see `blse.log`).
 
 ## Installing
 

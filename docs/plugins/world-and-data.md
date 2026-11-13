@@ -80,7 +80,7 @@ Important, before you start:
 | Units | Distances in the game world. A character is about 72 units tall |
 | Angles | Three numbers in degrees: pitch (up/down), yaw (turn left/right), roll (tilt) |
 | Script globals (`G`) | The game's Python variables that it writes into every save. BLSE stores your save data there |
-| Recognized build | A game build BLSE knows exactly (`host->build_profile` is not `NULL`) |
+| Recognized build | A game build BLSE has analyzed, also when a later Unofficial Patch edited its DLLs in place (`host->build_profile` is not `NULL`) |
 
 Text that a function copies out (names, lists, JSON) follows the [output buffer rules](getting-started.md#output-buffers-buffer-capacity-size): pass `buffer`, its `capacity` in bytes and a `size_t` that receives the full length; the text is cut to fit and always ends with a NUL. Call once with `buffer` `NULL` and `capacity` 0 to learn the length. Lists end each line with `'\n'`; fields within a line are separated by a tab (`'\t'`).
 

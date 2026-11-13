@@ -40,6 +40,7 @@ namespace {
 py::MethodDef methods[] = {
     {"version", nullptr, py::meth_varargs, "version() -> str. BLSE runtime version."},
     {"build_id", nullptr, py::meth_varargs, "build_id() -> str or None. Recognized game binary profile."},
+    {"build_edited", nullptr, py::meth_varargs, "build_edited() -> str or None. None on an unknown build; '' when the game DLLs are files BLSE knows; otherwise the DLLs a patch edited in place, comma-separated ('vampire.dll')."},
     {"log", nullptr, py::meth_varargs, "log(message). Write a line to the BLSE log."},
     {"subscribe", nullptr, py::meth_varargs, "subscribe(topic, callable) -> token. callable(topic, data) is called for each message."},
     {"unsubscribe", nullptr, py::meth_varargs, "unsubscribe(token) -> 1 if removed, else 0."},
@@ -300,6 +301,7 @@ PythonModule::PythonModule(const py::Api& api, MessageBus& bus, HostInfo info, v
     };
     bind("version", m_version);
     bind("build_id", m_build_id);
+    bind("build_edited", m_build_edited);
     bind("log", m_log);
     bind("subscribe", m_subscribe);
     bind("unsubscribe", m_unsubscribe);
@@ -586,6 +588,12 @@ py::Object* PythonModule::m_build_id(py::Object*, py::Object* args) {
     auto* self = enter();
     if (!self || !self->api_.ArgParseTuple(args, ":build_id")) return nullptr;
     return self->info_.build_profile ? self->api_.StringFromString(self->info_.build_profile) : self->none();
+}
+
+py::Object* PythonModule::m_build_edited(py::Object*, py::Object* args) {
+    auto* self = enter();
+    if (!self || !self->api_.ArgParseTuple(args, ":build_edited")) return nullptr;
+    return self->info_.build_edited ? self->api_.StringFromString(self->info_.build_edited) : self->none();
 }
 
 py::Object* PythonModule::m_log(py::Object*, py::Object* args) {

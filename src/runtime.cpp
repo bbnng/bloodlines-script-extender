@@ -140,21 +140,62 @@ void identify(State& s) {
     const Item items[] = {{"Vampire.exe", nullptr, module_exe}, {"engine.dll", L"engine.dll", module_engine},
                           {"vampire_python21.dll", L"vampire_python21.dll", module_python}, {"vampire.dll", L"vampire.dll", module_vampire}};
     Sha256 hashes[module_count] = {};
+    PeLayout layouts[module_count] = {};
+    std::wstring paths[module_count];
     bool complete = true;
     for (const auto& item : items) {
         HMODULE m = GetModuleHandleW(item.name);
         const std::wstring path = m ? module_path(m) : std::wstring();
-        if (path.empty() || !sha256_file(path, hashes[item.slot])) {
+        paths[item.slot] = path;
+        std::vector<std::uint8_t> head;
+        if (path.empty() || !sha256_file(path, hashes[item.slot], &head, 4096)) {
             log::writef("  %-21s not loaded or unreadable", item.label);
             complete = false;
             continue;
         }
+        read_pe_layout(head.data(), head.size(), layouts[item.slot]);
         log::writef("  %-21s %s  %s", item.label, to_hex(hashes[item.slot]).c_str(), utf8(path).c_str());
     }
-    const BuildProfile* profile = complete ? identify_build(hashes) : nullptr;
-    s.info.build_profile = profile ? profile->id : nullptr;
-    if (profile) log::writef("build profile: %s", profile->id);
-    else log::write("build profile: unknown (Python API and plugins work; address-dependent features are disabled)");
+    BuildMatch match = complete ? identify_build(hashes, layouts) : BuildMatch();
+    // A DLL that a patch edited in place (each Unofficial Patch release does) has the analyzed
+    // build's layout; it is accepted while the edit is small, and what changed is logged.
+    static std::string edited; // host->build_edited, blse.build_edited()
+    edited.clear();
+    for (const auto& item : items) {
+        if (!match.profile || !match.edited[item.slot]) continue;
+        const BlockTable& analyzed = match.profile->blocks[item.slot];
+        std::vector<std::uint32_t> blocks;
+        if (!block_hashes_file(paths[item.slot], blocks)) {
+            log::writef("  %s: has the analyzed build's layout but could not be read again to compare it", item.label);
+            match = BuildMatch();
+            break;
+        }
+        const std::vector<std::size_t> changed = changed_blocks(analyzed, blocks);
+        if (!small_edit(changed.size(), analyzed.count)) {
+            log::writef("  %s: has the analyzed build's layout, but %u of its %u blocks of 4 KB differ: too much for a patch "
+                        "that edits it in place, so it is treated as another build", item.label,
+                        static_cast<unsigned>(changed.size()), static_cast<unsigned>(analyzed.count));
+            match = BuildMatch();
+            break;
+        }
+        log::writef("  %s: the analyzed build, edited in place by a patch (as the Unofficial Patch does): %u of %u blocks of 4 KB "
+                    "differ, at %s", item.label, static_cast<unsigned>(changed.size()), static_cast<unsigned>(analyzed.count),
+                    describe_blocks(layouts[item.slot], changed, 12).c_str());
+        if (!edited.empty()) edited += ",";
+        edited += item.name ? utf8(item.name) : item.label;
+    }
+    s.info.build_profile = match.profile ? match.profile->id : nullptr;
+    s.info.build_edited = match.profile ? edited.c_str() : nullptr;
+    if (!match.profile) {
+        log::write("build profile: unknown (Python API and plugins work; address-dependent features are disabled)");
+        return;
+    }
+    log::writef("build profile: %s%s", match.profile->id, edited.empty() ? "" : " (edited in place, see above)");
+    // Features check the first bytes of the functions they hook or call, so a patch that replaced
+    // or redirected one turns that feature off (logged). A change deeper inside the game's code is
+    // not detected; the ranges above say where the patch changed something.
+    if (!edited.empty())
+        log::write("  features check the game functions they use before using them; a feature whose function was changed stays off");
 }
 
 void bind_python(State& s) {
@@ -172,7 +213,9 @@ void bind_python(State& s) {
 void builtin_blse(void* user, const CommandArgs&) {
     State& s = *static_cast<State*>(user);
     char line[300];
-    sprintf_s(line, "BLSE %s, build %s\n", runtime_version, s.info.build_profile ? s.info.build_profile : "unknown");
+    const bool edited = s.info.build_edited && *s.info.build_edited;
+    sprintf_s(line, "BLSE %s, build %s%s%.60s%s\n", runtime_version, s.info.build_profile ? s.info.build_profile : "unknown",
+              edited ? " (edited in place: " : "", edited ? s.info.build_edited : "", edited ? ")" : "");
     s.console->print(line);
     const unsigned crashed = static_cast<unsigned>(s.plugins ? s.plugins->crashed_count() : 0);
     char crashes[64] = "";

@@ -846,7 +846,7 @@ LoadResult PluginManager::load(const std::wstring& path, DWORD* system_error) {
               set_button_sound, clear_button_sounds, play_ui_sound,
               add_draw_callback, remove_draw_callback, d3d9_device, add_device_callback,
               add_model_animations, model_animations, add_item_class, list_item_classes,
-              add_outfit, wear_outfit, worn_outfit, list_outfits, set_player_model, player_model};
+              add_outfit, wear_outfit, worn_outfit, list_outfits, set_player_model, player_model, info_.build_edited};
     const BLSE_HostAPI* api = &s->api;
     int accepted = 0;
     bool ok = true;

@@ -127,16 +127,191 @@ static void test_build_profile() {
     CHECK(sha256_bytes("abc", 3, out));
     CHECK(to_hex(out) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     Sha256 known[module_count] = {};
-    BuildProfile profiles[] = {{"one", {}}, {"two", {}}};
+    PeLayout layouts[module_count] = {};
+    BuildProfile profiles[] = {{"one", {}, {}}, {"two", {}, {}}};
     for (int m = 0; m < module_count; ++m) { profiles[1].hashes[m][0] = static_cast<std::uint8_t>(m + 1); known[m][0] = static_cast<std::uint8_t>(m + 1); }
     profiles[0].hashes[0][0] = 9;
-    CHECK(identify_build(known, profiles, 2) == &profiles[1]);
+    CHECK(identify_build(known, layouts, profiles, 2).profile == &profiles[1]);
     known[module_exe][31] = 7; // another launcher (Steam's Vampire.exe): the same build
-    CHECK(identify_build(known, profiles, 2) == &profiles[1]);
-    known[3][31] = 1;
-    CHECK(identify_build(known, profiles, 2) == nullptr);
-    CHECK(identify_build(known) == nullptr);
+    BuildMatch exact = identify_build(known, layouts, profiles, 2);
+    CHECK(exact.profile == &profiles[1] && !exact.edited[module_vampire] && !exact.edited[module_exe]);
+    known[module_vampire][31] = 1;
+    CHECK(identify_build(known, layouts, profiles, 2).profile == nullptr); // a different file, no layout known
+    CHECK(identify_build(known, layouts).profile == nullptr);
+
+    // A DLL edited in place (0.6.3; the Unofficial Patch 12.0 changed 10 bytes of vampire.dll): the
+    // same link time and sections, so the same build.
+    unsigned char pe[0x200] = {};
+    pe[0] = 'M'; pe[1] = 'Z'; pe[0x3c] = 0x80;
+    std::memcpy(pe + 0x80, "PE\0\0", 4);
+    pe[0x84] = 0x4c; pe[0x85] = 0x01;                                        // i386
+    pe[0x86] = 2;                                                            // two sections
+    pe[0x88] = 0xae; pe[0x89] = 0xaf; pe[0x8a] = 0xaf; pe[0x8b] = 0x41;      // link time 0x41afafae
+    pe[0x94] = 0xe0;                                                         // optional header size
+    pe[0x98] = 0x0b; pe[0x99] = 0x01;                                        // PE32
+    unsigned char* sec = pe + 0x98 + 0xe0;
+    std::memcpy(sec, ".text", 5);
+    sec[9] = 0x10; sec[13] = 0x10; sec[17] = 0x10; sec[21] = 0x10;           // size, address, raw size, raw offset 0x1000
+    std::memcpy(sec + 40, ".data", 5);
+    sec[49] = 0x20; sec[53] = 0x20; sec[57] = 0x08; sec[61] = 0x20;
+    PeLayout read;
+    CHECK(read_pe_layout(pe, sizeof(pe), read) && read.timestamp == 0x41afafae && read.count == 2 &&
+          read.sections[0].address == 0x1000 && read.sections[1].raw_size == 0x800 && !std::strcmp(read.sections[1].name, ".data"));
+    PeLayout bad;
+    CHECK(!read_pe_layout(pe, 0x100, bad) && bad.timestamp == 0 && !read_pe_layout(nullptr, 0, bad));
+    CHECK(!read_pe_layout(pe, 0x98 + 0xe0 + 40, bad));                       // the second section cut off
+    CHECK(read_pe_layout(pe, 0x98 + 0xe0 + 80, bad) && bad.count == 2);      // exactly enough
+    {
+        struct Patch { std::size_t at; unsigned char value; const char* what; };
+        const Patch broken[] = {{0x84, 0x64, "machine x64"}, {0x98, 0x0b, "PE32+ (0x20b)"},
+                                {0x86, 0, "no sections"}, {0x86, 9, "more sections than kept"}, {0x3c, 0xf0, "e_lfanew not at a PE header"},
+                                {0x95, 0x01, "optional header past the data"}, {0x80, 'X', "no PE signature"}, {0x00, 'X', "no MZ"}};
+        for (const auto& b : broken) {
+            unsigned char copy[sizeof(pe)];
+            std::memcpy(copy, pe, sizeof(pe));
+            copy[b.at] = b.value;
+            if (!std::strcmp(b.what, "machine x64")) { copy[0x84] = 0x64; copy[0x85] = 0x86; }
+            if (!std::strcmp(b.what, "PE32+ (0x20b)")) copy[0x99] = 0x02;
+            if (read_pe_layout(copy, sizeof(copy), bad)) { std::printf("  read_pe_layout accepted: %s\n", b.what); CHECK(false); }
+        }
+        unsigned char copy[sizeof(pe)];
+        std::memcpy(copy, pe, sizeof(pe));
+        copy[0x3c] = 0xff; copy[0x3d] = 0xff; copy[0x3e] = 0xff; copy[0x3f] = 0xff; // e_lfanew 0xffffffff
+        CHECK(!read_pe_layout(copy, sizeof(copy), bad));
+        std::memcpy(copy, pe, sizeof(pe));
+        copy[0x88] = copy[0x89] = copy[0x8a] = copy[0x8b] = 0;               // no link time
+        CHECK(!read_pe_layout(copy, sizeof(copy), bad));
+    }
+    profiles[1].layouts[module_vampire] = read;
+    layouts[module_vampire] = read;
+    BuildMatch edited = identify_build(known, layouts, profiles, 2);
+    CHECK(edited.profile == &profiles[1] && edited.edited[module_vampire] && !edited.edited[module_engine]);
+    CHECK(same_build_layout(read, read));
+    PeLayout grown = read;
+    grown.sections[0].size += 0x40;                                          // a section grown
+    PeLayout added = read;
+    added.sections[added.count++] = added.sections[1];                       // a section added (as copy protection does)
+    CHECK(!same_build_layout(read, grown) && !same_build_layout(read, added) && !same_build_layout(added, read));
+    PeLayout moved = read;
+    moved.sections[1].raw_offset += 0x200;
+    CHECK(!same_build_layout(read, moved));
+    PeLayout relinked = read;
+    relinked.timestamp += 1;
+    CHECK(!same_build_layout(read, relinked) && !same_build_layout(PeLayout(), PeLayout()));
+    layouts[module_vampire] = relinked;
+    CHECK(identify_build(known, layouts, profiles, 2).profile == nullptr);
+    // An exact match wins over a match by layout.
+    layouts[module_vampire] = read;
+    profiles[0] = profiles[1];
+    profiles[0].id = "one";
+    profiles[1].hashes[module_vampire] = known[module_vampire];
+    BuildMatch prefer = identify_build(known, layouts, profiles, 2);
+    CHECK(prefer.profile == &profiles[1] && !prefer.edited[module_vampire]);
+    // Two DLLs edited at once: both flagged, the exact one not.
+    profiles[1].hashes[module_vampire][0] ^= 0xff;
+    profiles[1].hashes[module_engine][0] ^= 0xff;
+    profiles[1].layouts[module_engine] = read;
+    layouts[module_engine] = read;
+    BuildMatch both = identify_build(known, layouts, profiles + 1, 1);
+    CHECK(both.profile && both.edited[module_engine] && both.edited[module_vampire] && !both.edited[module_python] && !both.edited[module_exe]);
+
+    // Blocks: which changed, whether the edit is small, and where (0.6.3).
+    {
+        const std::uint32_t analyzed_hashes[] = {1, 2, 3, 4};
+        const BlockTable table = {analyzed_hashes, 4};
+        CHECK(changed_blocks(table, {1, 2, 3, 4}).empty());
+        CHECK((changed_blocks(table, {1, 9, 3, 4}) == std::vector<std::size_t>{1}));
+        CHECK((changed_blocks(table, {1, 2}) == std::vector<std::size_t>{2, 3}));          // shorter file
+        CHECK((changed_blocks(table, {1, 2, 3, 4, 5}) == std::vector<std::size_t>{4}));    // longer file
+        CHECK(small_edit(0, 1920) && small_edit(192, 1920) && !small_edit(193, 1920) && !small_edit(0, 0) && !small_edit(1, 5));
+        PeLayout l;
+        l.timestamp = 1;
+        l.count = 2;
+        l.sections[0] = {{'.', 't', 'e', 'x', 't'}, 0x1000, 0x3000, 0x1000, 0x3000};
+        l.sections[1] = {{'.', 'd', 'a', 't', 'a'}, 0x9000, 0x1000, 0x4000, 0x1000};
+        CHECK(describe_blocks(l, {0, 1, 2, 4, 6}, 10) == "file 0x0-0xfff, .text 0x1000-0x2fff, .data 0x9000-0x9fff, file 0x6000-0x6fff");
+        CHECK(describe_blocks(l, {1, 3}, 10) == ".text 0x1000-0x1fff, .text 0x3000-0x3fff");
+        CHECK(describe_blocks(l, {0, 1, 4}, 2) == "file 0x0-0xfff, .text 0x1000-0x1fff, ..." && describe_blocks(l, {}, 4).empty());
+    }
+
+    // Reading files: the head while hashing, and the blocks.
+    {
+        wchar_t dir[MAX_PATH];
+        const DWORD n = GetTempPathW(MAX_PATH, dir);
+        const std::wstring path = std::wstring(dir, n) + L"blse-unit-build-profile.bin";
+        std::vector<std::uint8_t> data(build_block_size * 2 + 100);
+        for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>(i * 7 + 3);
+        HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+        DWORD wrote = 0;
+        CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, data.data(), static_cast<DWORD>(data.size()), &wrote, nullptr) && wrote == data.size());
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        Sha256 whole{}, expected{};
+        std::vector<std::uint8_t> head;
+        CHECK(sha256_file(path, whole, &head, 16) && sha256_bytes(data.data(), data.size(), expected) && whole == expected);
+        CHECK(head.size() == 16 && std::equal(head.begin(), head.end(), data.begin()));
+        CHECK(sha256_file(path, whole, &head, 1 << 20) && head == data);                  // shorter than asked: all of it
+        CHECK(sha256_file(path, whole) && whole == expected);
+        std::vector<std::uint32_t> blocks;
+        CHECK(block_hashes_file(path, blocks) && blocks.size() == 3);
+        bool same = blocks.size() == 3;
+        for (std::size_t i = 0; same && i < 3; ++i) {
+            Sha256 b{};
+            const std::size_t at = i * build_block_size, size = (std::min)(build_block_size, data.size() - at);
+            same = sha256_bytes(data.data() + at, size, b) &&
+                   blocks[i] == (static_cast<std::uint32_t>(b[0] | b[1] << 8 | b[2] << 16) | static_cast<std::uint32_t>(b[3]) << 24);
+        }
+        CHECK(same);
+        DeleteFileW(path.c_str());
+        CHECK(!block_hashes_file(path, blocks) && blocks.empty());
+    }
+
+    // The built-in profile against the analyzed DLLs, where a copy of them is at hand (a game
+    // folder named test-game in the checkout; skipped elsewhere).
+    {
+        const wchar_t* files[module_count] = {nullptr, L"test-game\\Bin\\engine.dll", L"test-game\\Bin\\vampire_python21.dll",
+                                              L"test-game\\Vampire\\dlls\\vampire.dll"};
+        Sha256 real[module_count] = {};
+        PeLayout real_layouts[module_count] = {};
+        std::vector<std::uint32_t> real_blocks[module_count];
+        bool present = true;
+        for (int m = module_engine; m < module_count && present; ++m) {
+            std::vector<std::uint8_t> head;
+            present = sha256_file(files[m], real[m], &head, 4096) && read_pe_layout(head.data(), head.size(), real_layouts[m]) &&
+                      block_hashes_file(files[m], real_blocks[m]);
+        }
+        if (!present) {
+            std::printf("  (the analyzed DLLs are not in test-game: built-in profile not compared with them)\n");
+        } else {
+            const BuildMatch m = identify_build(real, real_layouts);
+            CHECK(m.profile && !std::strcmp(m.profile->id, "vtmb-x86-80d73e74-9d00b2c1-c546f4de-2ce854dd") && !m.edited[module_vampire]);
+            for (int i = module_engine; m.profile && i < module_count; ++i) {
+                CHECK(same_build_layout(m.profile->layouts[i], real_layouts[i]));
+                CHECK(changed_blocks(m.profile->blocks[i], real_blocks[i]).empty());
+            }
+            // The same files with a byte changed: recognized by layout, and the block found.
+            Sha256 other[module_count];
+            std::copy(real, real + module_count, other);
+            other[module_vampire][0] ^= 1;
+            const BuildMatch e = identify_build(other, real_layouts);
+            CHECK(e.profile && e.edited[module_vampire] && !e.edited[module_engine]);
+            std::vector<std::uint32_t> edited_blocks = real_blocks[module_vampire];
+            edited_blocks[0x1f4] ^= 1; // the block with 0x1f463c
+            if (e.profile) CHECK(describe_blocks(real_layouts[module_vampire], changed_blocks(e.profile->blocks[module_vampire], edited_blocks), 4) ==
+                                 ".text 0x1f4000-0x1f4fff");
+            // Unofficial Patch 12.0's vampire.dll is known by its hash.
+            const char up12[] = "996e024577290cf0c91d74fcccd144089f1db2a1f8ef207844d1fa078939c3c8";
+            for (std::size_t i = 0; i < 32; ++i) {
+                auto nibble = [](char c) { return static_cast<std::uint8_t>(c <= '9' ? c - '0' : c - 'a' + 10); };
+                other[module_vampire][i] = static_cast<std::uint8_t>(nibble(up12[2 * i]) << 4 | nibble(up12[2 * i + 1]));
+            }
+            const BuildMatch k = identify_build(other, real_layouts);
+            CHECK(k.profile && !k.edited[module_vampire]);
+        }
+    }
+
     CHECK(!sha256_file(L"C:\\this-file-should-not-exist-blse.bin", out));
+    std::vector<std::uint8_t> head;
+    CHECK(!sha256_file(L"C:\\this-file-should-not-exist-blse.bin", out, &head, 16) && head.empty());
 }
 
 // ---------------------------------------------------------------- python module
@@ -167,6 +342,8 @@ static void test_python_module() {
         CHECK(!fake::call("version", {fake::integer(1)}) && fake::error == fake::p_type_error); fake::ErrClear();
         Object* b = fake::call("build_id", {});
         CHECK(b == &fake::none_obj); py::decref(b);
+        Object* e = fake::call("build_edited", {});
+        CHECK(e == &fake::none_obj); py::decref(e);
         Object* l = fake::call("log", {fake::str("hello")});
         CHECK(l == &fake::none_obj && logged_contains("[python] hello")); py::decref(l);
 
@@ -243,7 +420,7 @@ static void test_python_module() {
     // install() failure modes leave no partial state
     fake::reset(); logged.clear();
     {
-        PythonModule mod(api, bus, {"0.2.0", "profile"}, capture);
+        PythonModule mod(api, bus, {"0.2.0", "profile", "vampire.dll"}, capture);
         fake::error = fake::p_type_error;
         CHECK(!mod.install() && fake::error == fake::p_type_error && fake::modules.empty()); // existing error untouched
         fake::ErrClear();
@@ -255,6 +432,8 @@ static void test_python_module() {
         CHECK(mod.install());
         Object* b = fake::call("build_id", {});
         CHECK(b && fake::as(b)->s == "profile"); py::decref(b);
+        Object* e = fake::call("build_edited", {});
+        CHECK(e && fake::as(e)->s == "vampire.dll"); py::decref(e);
     }
     fake::clear_created_modules();
     CHECK(fake::live == live_before);
@@ -4553,8 +4732,10 @@ void test_animation() {
           offsetof(BLSE_HostAPI, worn_outfit) == offsetof(BLSE_HostAPI, wear_outfit) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, list_outfits) == offsetof(BLSE_HostAPI, worn_outfit) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, set_player_model) == offsetof(BLSE_HostAPI, list_outfits) + sizeof(void*) &&
-          offsetof(BLSE_HostAPI, player_model) == offsetof(BLSE_HostAPI, set_player_model) + sizeof(void*) &&
-          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, player_model) + sizeof(void*));
+          offsetof(BLSE_HostAPI, player_model) == offsetof(BLSE_HostAPI, set_player_model) + sizeof(void*));
+    // 0.6.3: how the build was recognized, after the outfits, at the end.
+    CHECK(offsetof(BLSE_HostAPI, build_edited) == offsetof(BLSE_HostAPI, player_model) + sizeof(void*) &&
+          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, build_edited) + sizeof(void*));
     {
         // b0.5.49: clan rules while a character is made; the later rule for a clan wins.
         std::vector<ChargenClanRule> rules(3);

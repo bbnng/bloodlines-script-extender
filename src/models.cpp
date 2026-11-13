@@ -313,6 +313,11 @@ void __fastcall hook_server_bones(void* self, void*, float* bone_to_world, int m
 
 // Points the jump to SetupBones at hook_server_bones (once per vampire.dll load).
 bool install_server_bones(unsigned char* base) {
+    // 0.6.3: the function the jump leads to is checked too (mov eax,2678h; call _alloca_probe;
+    // push esi; mov esi,ecx; test esi,esi; push edi), not only the jump: hook_server_bones calls it.
+    static const unsigned char setup_bones_code[16] = {0xB8, 0x78, 0x26, 0x00, 0x00, 0xE8, 0x96, 0xE7,
+                                                       0x39, 0x00, 0x56, 0x8B, 0xF1, 0x85, 0xF6, 0x57};
+    if (!code_matches(base + rva_server_setup_bones, setup_bones_code, sizeof(setup_bones_code))) return false;
     unsigned char* jump = base + rva_bones_jump;
     unsigned char expected[5] = {0xE9, 0, 0, 0, 0};
     std::int32_t rel = static_cast<std::int32_t>(rva_server_setup_bones - (rva_bones_jump + 5));

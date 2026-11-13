@@ -1235,6 +1235,12 @@ typedef struct BLSE_HostAPI {
     BLSE_ListOutfitsFn list_outfits;
     BLSE_SetPlayerModelFn set_player_model;
     BLSE_PlayerModelFn player_model;
+    /* --- how the build was recognized (0.6.3) --- */
+    /* NULL when build_profile is NULL. "" when the game DLLs are files BLSE knows. Otherwise the DLLs
+     * a patch (such as a newer Unofficial Patch) edited in place, comma-separated, e.g. "vampire.dll":
+     * the same build, so addresses are the profile's, but some code differs. Compare a function's
+     * bytes before you hook, call or change it (hook_function does this for you). */
+    const char *build_edited;
 } BLSE_HostAPI;
 
 typedef int (BLSE_CALL *BLSE_PluginLoadFn)(const BLSE_HostAPI *host);

@@ -74,7 +74,7 @@ Plugins live in mod folders. In the game folder, make a folder for your mod, `Bi
 | Level | One loaded map with its entities. "While a level runs" means between `blse.level_init` and `blse.level_shutdown`; the main menu shows no level |
 | Entity | Any object in a level: the player, NPCs, doors, items lying around, triggers, sounds. Entities have a *classname* (their kind, such as `npc_VVampire`) and often a *targetname* (their name in the map, such as `guard_1`) |
 | Entity index, handle | Two ways to name an entity. The *index* is its slot number in the server's entity list (the player is 1, all are below 8192); a slot is reused when an entity goes. The *handle* is a number that names one entity for as long as it exists (its index plus a serial number), so an old handle never points to a new entity. Functions that take an `entity` accept either. `BLSE_NO_ENTITY` (`0xFFFFFFFF`) means "no entity" |
-| Recognized build | A game executable and DLLs that BLSE has analyzed. `host->build_profile` is non-NULL on one |
+| Recognized build | Game DLLs that BLSE has analyzed, or the same DLLs edited in place by a later Unofficial Patch. `host->build_profile` is non-NULL on one |
 | Safe point | A moment when BLSE delivers queued messages to Python: the end of a server frame, and just before `blse.level_init` and `blse.level_shutdown` |
 | Output buffer | A `char` array of yours that a function writes text into. See [Output buffers](#output-buffers-buffer-capacity-size) |
 
@@ -210,6 +210,7 @@ The table below is the original quick list of the oldest fields. The [index of a
 | `publish(context, topic, payload, size)` | 0.1 | Delivers synchronously to all subscribers, native and Python |
 | `runtime_version` | 0.2 | For example `"0.6"` |
 | `build_profile` | 0.2 | ID of the recognized game build, or `NULL` |
+| `build_edited` | 0.6.3 | `""`, or the game DLLs a patch edited in place (`"vampire.dll"`); `NULL` without a recognized build |
 | `save_set(context, key, data, size)` | 0.3 | Stores bytes in the save game; `NULL`/0 removes the key ([details](world-and-data.md#save-game-data)) |
 | `save_get(context, key, buffer, capacity, &size)` | 0.3 | Reads a stored value (pass `NULL`/0 to query its size) |
 | `add_command(context, name, help, callback, user)` | 0.4 | Adds a console command ([details](python-bridge.md#console-commands)) |
@@ -277,7 +278,7 @@ Text is UTF-8 and NUL-terminated. BLSE copies strings you pass before the functi
 
 Strings BLSE passes to your callbacks (topics, payloads, command arguments, the strings inside filter structures) belong to BLSE and are valid only until your callback returns. Copy anything you want to keep. Never write into them, except into fields documented as writable.
 
-`runtime_version` and `build_profile` are the exception: they stay valid until the game exits.
+`runtime_version`, `build_profile` and `build_edited` are the exception: they stay valid until the game exits.
 
 #### Output buffers (buffer, capacity, size)
 
@@ -365,17 +366,21 @@ BLSE uses it to know who calls: which plugin owns a subscription, a console comm
 ```c
 const char *runtime_version;
 const char *build_profile;
+const char *build_edited; /* 0.6.3, at the end of BLSE_HostAPI */
 ```
 
-Two strings that describe the running BLSE and game. (0.2)
+Strings that describe the running BLSE and game. (0.2; `build_edited` 0.6.3)
 
 - `runtime_version`: BLSE's version, for example `"0.6"`. Use it in log lines and bug reports. To check whether a feature exists, use [`BLSE_HOST_HAS`](#checking-that-a-field-exists), not this string.
-- `build_profile`: the id of the game build BLSE recognized, such as `"vtmb-x86-80d73e74-9d00b2c1-c546f4de-2ce854dd"` (the Unofficial Patch with its executable loader), or `NULL` when BLSE does not know this build. On an unknown build, features that need the game's internals (damage, dialogue, inventories, entity events and most entity functions) are unavailable: their functions return 0 and their events are never published.
+- `build_profile`: the id of the game build BLSE recognized, such as `"vtmb-x86-80d73e74-9d00b2c1-c546f4de-2ce854dd"` (the Unofficial Patch with its executable loader), or `NULL` when BLSE does not know this build. Since 0.6.3 a later Unofficial Patch that edited these DLLs in place gets the same id: the addresses are the same, but a function the patch changed may differ, so check a function's bytes before you hook or call it (`hook_function` does this for you; `hook_call` and `hook_pointer` check less, and writing to game memory yourself checks nothing). On an unknown build, features that need the game's internals (damage, dialogue, inventories, entity events and most entity functions) are unavailable: their functions return 0 and their events are never published.
+- `build_edited` (0.6.3, check it with `BLSE_HOST_HAS`): `NULL` when `build_profile` is `NULL`; `""` when the game DLLs are files BLSE knows; otherwise the DLLs a patch edited in place, comma-separated, such as `"vampire.dll"`. A plugin that relies on game code beyond what it checks can switch that part off when the DLL it uses is listed. `blse.log` lists where each edited DLL differs.
 
-Both stay valid until the game exits.
+All three stay valid until the game exits.
 
 ```c
 if (!host->build_profile) host->log("unknown game build: only basic features work");
+else if (BLSE_HOST_HAS(host, build_edited) && strstr(host->build_edited, "vampire.dll"))
+    host->log("vampire.dll was edited by a patch: the unchecked parts of this plugin are off");
 ```
 
 ### add_task
@@ -489,6 +494,7 @@ Every field, grouped by subject, with the page where it is described in full. "S
 | `add_model_animations`, `model_animations` | b0.5.49 | New animations for models |
 | `add_item_class`, `item_classes` | b0.5.49 | New item classes |
 | `add_outfit`, `wear_outfit`, `worn_outfit`, `list_outfits`, `set_player_model`, `player_model` | 0.6 | Player outfits |
+| [`build_edited`](#runtime_version-build_profile) | 0.6.3 | Which game DLLs a patch edited in place |
 
 ### Conversations ([conversations.md](conversations.md))
 

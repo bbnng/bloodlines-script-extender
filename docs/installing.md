@@ -2,7 +2,8 @@
 
 ## Requirements
 
-- *Vampire: The Masquerade – Bloodlines* with the Unofficial Patch (Basic or Plus). The patch's mod loader (its "Advanced EXE") loads every `.vtm` file in `Bin/loader`; BLSE is one of them.
+- *Vampire: The Masquerade – Bloodlines* with the Unofficial Patch (Basic or Plus). The patch's mod loader (its "Advanced EXE") loads every `.vtm` file in `Bin/loader`; BLSE is one of them. The Steam and GOG versions both work.
+- Newer Unofficial Patch releases should work without a BLSE update as long as they edit the game's DLLs in place, as every release so far has (12.0 changed 10 bytes of `vampire.dll`). BLSE then recognizes the same game build and logs which DLL differs and where. An edit that changes more than a tenth of a DLL is treated as another build. Each feature checks the start of every game function it uses, so a feature whose function a patch replaced switches itself off and the log names it. A change deeper inside the game's code is not detected; if something misbehaves after a patch update, report it with the log.
 - Windows.
 
 ## Installing
@@ -53,7 +54,7 @@ Delete `Bin/loader/blse.vtm` and the `Bin/loader/blse` folder. Keep a backup of 
 ## If something goes wrong
 
 - **`blse` does nothing in the console.** BLSE did not load. Check that the Unofficial Patch is installed, that `blse.vtm` is in `Bin/loader`, and that `Bin/loader/blse/blse.log` exists. If there is no log, the loader never started it.
-- **The log says the build is not recognized.** BLSE still runs, but features that depend on exact game code switch themselves off. Report it with the log.
+- **The log says the build is not recognized.** BLSE still runs, but features that depend on exact game code switch themselves off. This happens with a game DLL that is not the build BLSE analyzed (not only edited by a patch), such as the retail 1.2 `vampire.dll` without the Unofficial Patch. Report it with the log.
 - **A mod does not work.** Look in `blse.log` for lines marked `[python]` or with the plugin's name, and in the console for Python tracebacks.
 - **The game gets slower or uses more memory after many loads.** Type `blse_debug` in the console after each load: it writes the game's memory and how much BLSE holds (subscriptions, HUD elements, ...) to the console and `blse.log`. Numbers of BLSE's that grow with every load point to a mod that registers again at each load (the log also warns at 256 Python subscriptions); send the log with the report. A second "held:" line (b0.5.49) counts plugins' draw callbacks, button sounds and their vtable copies, and model animations with the models and model files they keep.
 - **A plugin was disabled.** The log names the plugin and where it crashed. The game keeps running without it.

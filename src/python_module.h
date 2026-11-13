@@ -110,6 +110,7 @@ private:
     static PythonModule* active_;
     static py::Object* m_version(py::Object*, py::Object*);
     static py::Object* m_build_id(py::Object*, py::Object*);
+    static py::Object* m_build_edited(py::Object*, py::Object*);
     static py::Object* m_log(py::Object*, py::Object*);
     static py::Object* m_subscribe(py::Object*, py::Object*);
     static py::Object* m_unsubscribe(py::Object*, py::Object*);
