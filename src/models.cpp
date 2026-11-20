@@ -468,7 +468,7 @@ bool install_save_guard(HMODULE engine) {
     original_save_state = reinterpret_cast<SaveStateFn>(now);
     void* replacement = reinterpret_cast<void*>(&hook_save_state);
     if (!write_protected(entry, &replacement, sizeof(replacement))) return false;
-    claim_internal_patch(entry, sizeof(replacement), PatchKind::pointer, "model scale parts kept out of saves");
+    claim_internal_patch(entry, sizeof(replacement), PatchKind::pointer, "model scale parts kept out of saves", &now);
     return true;
 }
 

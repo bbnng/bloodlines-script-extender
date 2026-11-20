@@ -20,6 +20,9 @@
 #include "hud_text.h"
 #include "menus.h"
 #include "hud_overlay.h"
+#include "scene_view.h"
+#include "fx.h"
+#include "fx_screen.h"
 #include "disciplines.h"
 #include "dialog_control.h"
 #include "dialog_content.h"
@@ -39,9 +42,13 @@
 #include "python_strings.h"
 #include "npc_ai.h"
 #include "animation.h"
+#include "anim_events.h"
 #include "model_anims.h"
 #include "item_classes.h"
 #include "outfits.h"
+#include "skill_attempts.h"
+#include "time_scale.h"
+#include "game_hud.h"
 #include "world.h"
 #include "companions.h"
 #include "translations.h"
@@ -1244,6 +1251,52 @@ static void test_entity_outputs() {
         p.address = reinterpret_cast<std::uintptr_t>(again);   // not in any module
         CHECK(!patch_module_unchanged(p));
         CHECK(patch_registry().release(reinterpret_cast<std::uintptr_t>(&marker), 0x5151));
+        {
+            // Review: a DLL loaded again at the same address keeps its base and header; its patches are
+            // forgotten because their bytes are gone (the original back, or the written bytes missing).
+            static unsigned char code[3][4] = {{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 9, 9, 9}};
+            PatchRegistry r;
+            Patch back; back.address = reinterpret_cast<std::uintptr_t>(code[0]); back.size = 4; back.owner = 1;
+            back.original.assign(code[0], code[0] + 4);                     // the original is there again
+            Patch kept = back; kept.address = reinterpret_cast<std::uintptr_t>(code[1]); kept.original = {0, 0, 0, 0};
+            kept.patched.assign(code[1], code[1] + 4);                      // still the patch
+            Patch lost = back; lost.address = reinterpret_cast<std::uintptr_t>(code[2]); lost.original.clear();
+            lost.patched = {0xE8, 0, 0, 0};                                 // what was written is not there
+            CHECK(r.claim(back) && r.claim(kept) && r.claim(lost) && r.size() == 3);
+            CHECK(r.forget_unloaded() == 2 && r.size() == 1 && r.overlapping(kept.address, 1));
+        }
+        {
+            // was a DLL loaded again at an engine restart? Another address (or none), or a
+            // patch in it with its original bytes back (the same address).
+            static unsigned char slots[4][4] = {{1, 2, 3, 4}, {5, 6, 7, 8}, {1, 1, 1, 1}, {7, 7, 7, 7}};
+            const auto exe = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+            PatchRegistry r;
+            Patch hook; hook.address = reinterpret_cast<std::uintptr_t>(slots[0]); hook.size = 4; hook.owner = 1;
+            hook.original = {9, 9, 9, 9};                                   // the code is still the patch
+            CHECK(r.claim(hook));
+            CHECK(!r.module_loaded_again(exe, exe) && r.module_loaded_again(exe, exe + 0x10000) && r.module_loaded_again(exe, 0));
+            CHECK(!r.module_loaded_again(0, exe) && !r.module_loaded_again(0, 0));
+            std::memset(slots[0], 9, 4);                                     // the same address, the original back
+            CHECK(r.module_loaded_again(exe, exe) && !r.module_loaded_again(exe + 0x10000, exe + 0x10000));
+            // a pointer patch another mod chained over is kept; the original back drops it.
+            Patch ptr = hook; ptr.address = reinterpret_cast<std::uintptr_t>(slots[1]); ptr.kind = PatchKind::pointer;
+            ptr.original = {0xA, 0xB, 0xC, 0xD}; ptr.patched.assign(slots[1], slots[1] + 4);
+            Patch legacy = ptr; legacy.address = reinterpret_cast<std::uintptr_t>(slots[2]); legacy.original.clear();
+            legacy.patched = {2, 2, 2, 2};                                  // no original known: the old rule
+            CHECK(r.claim(ptr) && r.claim(legacy) && r.size() == 3);
+            std::memset(slots[1], 0x77, 4);                                  // another mod's pointer, chaining to ours
+            CHECK(r.forget_unloaded() == 2 && r.size() == 1 && r.overlapping(ptr.address, 1));
+            const unsigned char back[4] = {0xA, 0xB, 0xC, 0xD};
+            std::memcpy(slots[1], back, 4);
+            CHECK(r.forget_unloaded() == 1 && r.size() == 0);
+            // forget_moved: only records outside the module they were made in; bytes do not count.
+            auto* heap = static_cast<unsigned char*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            Patch same = hook; same.address = reinterpret_cast<std::uintptr_t>(slots[3]); same.original.assign(slots[3], slots[3] + 4);
+            Patch gone = hook; gone.address = reinterpret_cast<std::uintptr_t>(heap);
+            CHECK(heap && r.claim(same) && r.claim(gone) && r.forget_moved() == 1 && r.size() == 1 && r.overlapping(same.address, 1));
+            CHECK(r.module_loaded_again(exe, exe)); // kept for the restart's check
+            if (heap) VirtualFree(heap, 0, MEM_RELEASE);
+        }
     }
 
     // Output name lookup through GetDataDescMap (vtable slot) and the base-class chain.
@@ -1644,6 +1697,25 @@ static void test_function_recognition() {
     std::memcpy(thunks + 9, &rel, 4);
     CHECK(follow_jumps(thunks) == body && follow_jumps(body) == body);
     CHECK(follow_jumps(reinterpret_cast<const void*>(0x10)) == nullptr);
+
+    // engine.dll's ChangeLevel, analyzed build (0x108a50, loaded at its preferred base).
+    unsigned char change[0x40] = {
+        0xA1, 0xD0, 0xF1, 0x2A, 0x21, 0x3B, 0x05, 0x20, 0xF5, 0x38, 0x21, 0x74, 0x41, 0xA3, 0x20, 0xF5,
+        0x38, 0x21, 0x8B, 0x44, 0x24, 0x08, 0x85, 0xC0, 0x75, 0x1B, 0x8B, 0x44, 0x24, 0x04, 0x50, 0x68,
+        0xD0, 0xE4, 0x1A, 0x20, 0xE8, 0x97, 0x40, 0xF3, 0xFF, 0x50, 0xE8, 0x41, 0x52, 0xF2, 0xFF, 0x83,
+        0xC4, 0x0C, 0xC2, 0x08, 0x00, 0x8B, 0x4C, 0x24, 0x04, 0x50, 0x51, 0x68, 0xBC, 0xE4, 0x1A, 0x20};
+    ChangeLevelLayout layout;
+    CHECK(change_level_layout(change, layout) && layout.frame == 0x212AF1D0 && layout.last == 0x2138F520 &&
+          layout.text1 == 0x201AE4D0 && layout.text2 == 0x201AE4BC);
+    unsigned char moved[0x40];
+    std::memcpy(moved, change, sizeof(moved));
+    moved[3] = 0x7A; moved[9] = 0x7A; moved[16] = 0x7A; moved[34] = 0x7A; moved[62] = 0x7A; // loaded elsewhere
+    CHECK(change_level_layout(moved, layout) && layout.last == 0x217AF520);
+    moved[16] = 0x38; // compares one variable, writes another
+    CHECK(!change_level_layout(moved, layout));
+    std::memcpy(moved, change, sizeof(moved));
+    moved[0] = 0xE9; // another mod's jump at the entry
+    CHECK(!change_level_layout(moved, layout) && !change_level_layout(nullptr, layout));
 }
 
 // ---------------------------------------------------------------- dialog
@@ -1880,6 +1952,48 @@ static bool fake_text(TextKind kind, const char* text) {
     shown.push_back({static_cast<int>(kind), text});
     return true;
 }
+// a model of the MSVC printf state machine (output.c's __lookuptable: normal, percent,
+// flag, width, dot, precision, size, type) for the pass vguimatsurface makes over the shown text
+// with no arguments. True if that pass reaches a directive that reads memory (%s %S %Z %n).
+static bool printf_pass_reads_memory(const std::string& s) {
+    static const unsigned char next[9][8] = {
+        {0, 0, 0, 0, 0, 0, 0, 0}, {1, 0, 0, 0, 0, 0, 0, 1}, {0, 4, 4, 4, 0, 0, 0, 0}, {0, 3, 3, 0, 5, 0, 0, 0},
+        {0, 2, 2, 3, 5, 5, 0, 0}, {0, 3, 3, 3, 5, 5, 0, 0}, {0, 2, 2, 0, 0, 0, 0, 0}, {0, 6, 6, 6, 6, 6, 6, 0},
+        {0, 7, 7, 7, 7, 7, 7, 0}};
+    int state = 0;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        int cls = 0;
+        if (c == '%') cls = 1; else if (c == '.') cls = 2; else if (c == '*') cls = 3; else if (c == '0') cls = 4;
+        else if (c >= '1' && c <= '9') cls = 5; else if (std::strchr(" #+-", c)) cls = 6;
+        else if (std::strchr("hlLwFNI", c)) cls = 7; else if (std::strchr("cCdiouxXeEfgGnpsSZ", c)) cls = 8;
+        state = next[cls][state];
+        if (state == 6 && c == 'I') { // I64 / I32, or I before d i o u x X; anything else ends the directive
+            if (s.compare(i + 1, 2, "64") == 0 || s.compare(i + 1, 2, "32") == 0) i += 2;
+            else if (i + 1 >= s.size() || !std::strchr("diouxX", s[i + 1])) state = 0;
+        }
+        if (state == 7 && std::strchr("sSZn", c)) return true;
+    }
+    return false;
+}
+// The game's own printf passes before that one (the client's): every '%' must come as "%%".
+static bool printf_pass_literal(std::string& s) {
+    std::string out;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] != '%') { out.push_back(s[i]); continue; }
+        if (i + 1 >= s.size() || s[i + 1] != '%') return false;
+        out.push_back('%');
+        ++i;
+    }
+    s.swap(out);
+    return true;
+}
+static bool shown_text_safe(const std::string& text, TextKind kind) {
+    std::string s = escape_text(text.c_str(), kind);
+    for (int pass = 0; pass < (kind == TextKind::center ? 3 : 1); ++pass)
+        if (!printf_pass_literal(s)) return false;
+    return !printf_pass_reads_memory(s);
+}
 static void test_hud_text() {
     SECTION("on-screen text");
     const TextKind c = TextKind::center, t = TextKind::top, con = TextKind::console;
@@ -1904,13 +2018,38 @@ static void test_hud_text() {
     for (int i = 0; i < 40; ++i) utf8 += "\xC3\xA9";                      // e-acute, 2 bytes each
     const std::string cut = escape_text(utf8.c_str(), c);
     CHECK(cut.size() <= max_text_bytes && (static_cast<unsigned char>(cut.back()) == 0xA9 || cut.back() == 'a'));
-    CHECK(escape_text("ab\xE2\x82", c) == "ab");                          // a truncated sequence is dropped
+    CHECK(escape_text("ab\xE2\x82", con) == "ab\n");                      // console (UTF-8): a truncated sequence is dropped
+    // on screen the text is in the code page, where a last byte above 0x7F is a letter.
+    CHECK(escape_text("ab\xE2\x82", c) == "ab\xE2\x82" && escape_text("Caf\xE9", t) == "Caf\xE9");
+    CHECK(escape_text("\xEF\xF0\xE8\xE2\xE5\xF2", c) == "\xEF\xF0\xE8\xE2\xE5\xF2");   // a Cyrillic word (1251) keeps its last letter
+    CHECK(escape_text("x\xF0%n", t) == "x\xF0%%\xA0n");                   // a cut lead byte never swallows the '%'
     // A malformed multibyte prefix must not swallow a '%' and bypass its escaping; bytes pass as they
     // are (the on-screen path is ANSI: a script may write the Windows code page).
     CHECK(escape_text("\xC3%n", t) == "\xC3%%\xA0n");
     CHECK(escape_text("\xE2\x82%n", con) == "\xE2\x82%%%%n\n");
     CHECK(escape_text("\xF0\x80\x80%n", c) == "\xF0\x80\x80%%%%%%%%\xA0n");
     CHECK(escape_text("caf\xE9 \xC3\xA9", t) == "caf\xE9 \xC3\xA9");
+    // directives the guard missed. '*' followed by digits is still a width or precision;
+    // a directive ending in '%' prints it and the next '%' starts a new one ("%5%" then "%s").
+    CHECK(escape_text("%*5s %.*5s %*0n", t) == "%%\xA0*5s %%\xA0.*5s %%\xA0*0n");
+    CHECK(escape_text("%5%%s", t) == "%%\xA0" "5%%%%s" && escape_text("% %%s", t) == "%%\xA0%%%%s");
+    CHECK(escape_text("%-%n", c) == "%%%%%%%%\xA0-%%%%%%%%\xA0n");
+    CHECK(escape_text("50% done %d 100%!", t) == "50%% done %%d 100%%!");   // still no separator where none is needed
+    CHECK(shown_text_safe("%*5s", t) && shown_text_safe("%5%%s", c) && shown_text_safe("50% done", c));
+    // Every short text from printf's own characters: the game's last pass never reads memory.
+    {
+        const char alphabet[] = "%% s5*.-0lIn6d4#SZ\xE9";
+        std::uint32_t seed = 12345;
+        bool all = true;
+        for (int i = 0; i < 30000 && all; ++i) {
+            std::string text;
+            const int length = 1 + static_cast<int>((seed = seed * 1103515245u + 12345u) >> 16) % 10;
+            for (int j = 0; j < length; ++j) text.push_back(alphabet[((seed = seed * 1103515245u + 12345u) >> 16) % (sizeof(alphabet) - 1)]);
+            all = shown_text_safe(text, t) && shown_text_safe(text, c);
+            if (!all) std::printf("  unsafe on screen: \"%s\"\n", text.c_str());
+        }
+        CHECK(all);
+    }
     // On-screen text goes to the game in the Windows code page (1252 here, fixed for the test).
     CHECK(to_game_text("caf\xC3\xA9 50%", 1252) == "caf\xE9 50%");          // UTF-8: converted
     CHECK(to_game_text("caf\xE9 end", 1252) == "caf\xE9 end");              // already the code page
@@ -2547,7 +2686,8 @@ const char* const item_text =
     "}\n";
 struct File { const char* name; const char* text; std::size_t at; };
 File files[] = {{"vdata/items/item_w_thirtyeight.txt", item_text, 0}, {"cfg/config.cfg", "bind \"w\" \"+forward\"\n", 0}};
-const char* names[] = {"item_w_thirtyeight.txt", "ITEM_W_THIRTYEIGHT.TXT", "item_g_ring_gold.txt", "item_g_ring_gold - copy.txt"};
+const char* names[] = {"item_w_thirtyeight.txt", "ITEM_W_THIRTYEIGHT.TXT", "item_g_ring_gold.txt", "item_g_ring_gold - copy.txt",
+                       "levelingtemplate_000.dat", "\x02", "readme"}; // .dat and "\x02": junk the game's FindNext returned in game
 int found = 0, opened = 0, closed = 0, find_closed = 0;
 int read_mode = 0; // 1 short, 2 error, 3 changed size on the second open
 void* open(const char* path) {
@@ -2570,7 +2710,7 @@ const char* find_first(const char* wildcard, int* handle) {
     found = 0;
     return std::strstr(wildcard, "vdata/items") ? names[found++] : nullptr;
 }
-const char* find_next(int) { return found < 4 ? names[found++] : nullptr; }
+const char* find_next(int) { return found < 7 ? names[found++] : nullptr; }
 void find_close(int) { ++find_closed; }
 }
 // ---------------------------------------------------------------- Restyling, settings files, robustness (b0.5.37)
@@ -3476,6 +3616,11 @@ static void test_files_b0535() {
     CHECK(read_game_file_start("cfg/config.cfg", nullptr, -1, total) == -1);
     CHECK(read_game_file("cfg/config.cfg", text, 100) && text == "bind \"w\" \"+forward\"\n");
     CHECK(find_game_files("vdata/items/*.txt", names) && names.size() == 3 && fakefs::find_closed == 1); // the same name twice once
+    // "*.*" is every name, as in Windows (also without an extension), never a control character.
+    CHECK(find_game_files("vdata/items/*.*", names) && names.size() == 5 && names.back() == "readme");
+    CHECK(find_game_files("vdata/items/README.*", names) && names.size() == 1 && find_game_files("vdata/items/item_g_ring_gold.*", names) &&
+          names.size() == 1 && names[0] == "item_g_ring_gold.txt");
+    CHECK(find_game_files("vdata/items/*", names) && names.size() == 5 && find_game_files("vdata/items/*.t?t", names) && names.size() == 3);
     // Items: from their file when the game has not loaded them.
     ItemInfo ii;
     CHECK(item_info_from_text("item_w_thirtyeight", fakefs::item_text, ii) && ii.name == "Colt Police Positive Special" &&
@@ -4217,6 +4362,8 @@ static void test_hud_text_entry() {
 }
 
 // ---------------------------------------------------------------- Input (b0.5.24)
+static int test_key_events = 0;
+static void __cdecl count_key_event(int, int) { ++test_key_events; }
 static void test_input() {
     SECTION("Input");
     CHECK(key_from_name("a") == 'a' && key_from_name("A") == 'a' && key_from_name("5") == '5' && key_from_name("[") == '[');
@@ -4249,6 +4396,120 @@ static void test_input() {
     CHECK(!cursor.active());
     cursor.set(3, true); cursor.clear();
     CHECK(!cursor.active());
+    // 0.7: the pointer is drawn while any owner in cursor mode did not hide it.
+    cursor.set(1, true);
+    CHECK(cursor.pointer_shown());
+    cursor.set_pointer(1, false);
+    CHECK(cursor.active() && !cursor.pointer_shown());
+    cursor.set(2, true);
+    CHECK(cursor.pointer_shown());            // owner 2 still wants it
+    cursor.remove_owner(2);
+    CHECK(!cursor.pointer_shown());
+    cursor.set(1, false);
+    CHECK(!cursor.active() && !cursor.pointer_shown());
+    cursor.set(1, true);                      // owner 1's choice is kept while its cursor mode was off
+    CHECK(!cursor.pointer_shown());
+    cursor.set_pointer(1, true);
+    CHECK(cursor.pointer_shown());
+    cursor.clear();
+    CHECK(!cursor.active() && !cursor.pointer_shown());
+    // 0.7: skill attempt take-over rules.
+    {
+        const auto list = split_class_list(" prop_doorknob, prop_padlock ,,item_container_lock ");
+        CHECK(list.size() == 3 && list[0] == "prop_doorknob" && list[1] == "prop_padlock" && list[2] == "item_container_lock");
+        CHECK(split_class_list("").empty() && split_class_list(nullptr).empty() && split_class_list(" , ").empty());
+        // 'use' only when PlayerUse ended it with Use pressed (its per-frame CanAttempt check also ends
+        // attempts: the lockpicks gone, the lock unlocked by a map input); skill_result's word always wins.
+        CHECK(std::string(skill_end_reason(nullptr, true, true)) == "use");
+        CHECK(std::string(skill_end_reason(nullptr, true, false)) == "game");
+        CHECK(std::string(skill_end_reason(nullptr, false, true)) == "game");
+        CHECK(std::string(skill_end_reason("cancel", true, true)) == "cancel");
+        // The game's vtables hold jmp stubs (E9 rel32), not the functions: jump_target follows them.
+        {
+            unsigned char code[16] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x51, 0xA1, 0, 0};
+            code[0] = 0xE9; // jmp +2 -> code[7]
+            code[1] = 2; code[2] = 0; code[3] = 0; code[4] = 0;
+            code[7] = 0xE9; // jmp +0 -> code[12]
+            code[8] = 0; code[9] = 0; code[10] = 0; code[11] = 0;
+            CHECK(jump_target(code) == code + 12);
+            CHECK(jump_target(code + 12) == code + 12);
+            CHECK(jump_target(nullptr) == nullptr);
+        }
+        // 0.7: game speed requests (the slowest applies; 1 withdraws).
+        {
+            TimeScales ts;
+            CHECK(!ts.active() && ts.applied() == 1.0f);
+            CHECK(ts.set(5, 0.3f) && ts.set(7, 0.01f) && ts.applied() == 0.01f && ts.of(5) == 0.3f);
+            CHECK(ts.set(7, 1.0f) && ts.applied() == 0.3f && ts.of(7) == 1.0f); // withdrawn
+            CHECK(ts.set(5, 2.0f) && ts.applied() == 2.0f);                  // one owner: its own value, faster too
+            CHECK(!ts.set(5, 0.0f) && !ts.set(5, -1.0f) && !ts.set(5, 11.0f) && ts.applied() == 2.0f);
+            CHECK(ts.set(5, 0.001f) && ts.applied() == 0.001f && ts.set(5, 10.0f));
+            ts.remove_owner(5);
+            CHECK(!ts.active() && ts.applied() == 1.0f);
+            CHECK(format_time_scale(0.01f) == "0.01" && format_time_scale(0.3f) == "0.3" && format_time_scale(2.0f) == "2" &&
+                  format_time_scale(0.001f) == "0.001");
+        }
+        // 0.7: hiding the game's HUD (hidden while any owner asks; asking twice counts once).
+        {
+            HudHides h;
+            CHECK(!h.active() && !h.of(5));
+            CHECK(h.set(5, true) && !h.set(5, true) && h.count() == 1 && h.active() && h.of(5));
+            CHECK(h.set(7, true) && h.count() == 2);
+            CHECK(h.set(5, false) && h.active() && !h.of(5) && h.of(7)); // 7 still asks: stays hidden
+            CHECK(!h.set(5, false));                                      // nothing to withdraw
+            h.remove_owner(7);
+            CHECK(!h.active() && h.count() == 0);
+            h.set(1, true); h.clear();
+            CHECK(!h.active());
+            CHECK(hidehud_while_hidden(0) == 4 && hidehud_while_hidden(1) == 5 && hidehud_while_hidden(4) == 4 &&
+                  hidehud_while_hidden(-3) == 4);
+        }
+        // an engine start drops the requests and sets host_timescale back (an engine that is not
+        // loaded again keeps it); a restore that could not be written is tried again at the next chance.
+        {
+            static FakeConVar timescale;
+            static MessageBus ts_bus;
+            timescale.parent = &timescale;
+            timescale.name = "host_timescale";
+            timescale.set_value("1");
+            static bool timescale_bound = true;
+            timescale_bound = true;
+            set_cvar_finder([](const char* name) -> void* {
+                return timescale_bound && !std::strcmp(name, "host_timescale") ? &timescale : nullptr;
+            }, GetCurrentThreadId());
+            init_time_scale(ts_bus, GetCurrentThreadId(), nullptr);
+            CHECK(set_time_scale(9, 0.3f) && timescale.stored == "0.3" && time_scale_of(9) == 0.3f);
+            init_time_scale(ts_bus, GetCurrentThreadId(), nullptr); // _restart from the main menu: no level end before
+            CHECK(timescale.stored == "1" && time_scale_of(9) == 1.0f);
+            CHECK(set_time_scale(9, 0.5f) && timescale.stored == "0.5");
+            timescale_bound = false;                                 // the console variables not bound yet
+            init_time_scale(ts_bus, GetCurrentThreadId(), nullptr);
+            CHECK(timescale.stored == "0.5" && time_scale_of(9) == 1.0f);
+            timescale_bound = true;
+            init_time_scale(ts_bus, GetCurrentThreadId(), nullptr); // the next call writes it
+            CHECK(timescale.stored == "1");
+            CHECK(set_time_scale(9, 0.25f) && timescale.stored == "0.25");
+            ts_bus.publish(BLSE_MSG_LEVEL_SHUTDOWN, nullptr, 0);
+            CHECK(timescale.stored == "1" && time_scale_of(9) == 1.0f);
+            set_cvar_finder(nullptr, 0);
+        }
+        SkillTakers takers;
+        Owner who = 0;
+        CHECK(!takers.active() && !takers.find("prop_doorknob", who));
+        takers.set(5, {"prop_doorknob"});
+        takers.set(6, {"*"});
+        CHECK(takers.find("PROP_DOORKNOB", who) && who == 5); // the first taker, names case-insensitive
+        CHECK(takers.find("prop_padlock", who) && who == 6);  // "*" takes the rest
+        takers.set(5, {});                                    // an empty list stops
+        CHECK(takers.find("prop_doorknob", who) && who == 6 && takers.classes_of(5).empty());
+        takers.remove_owner(6);
+        CHECK(!takers.active() && !takers.find("prop_doorknob", who));
+        takers.set(7, {"prop_padlock"});
+        takers.set(7, {"prop_doorknob"});                     // replaces, keeps its place
+        CHECK(takers.classes_of(7).size() == 1 && takers.find("prop_doorknob", who) && who == 7 && !takers.find("prop_padlock", who));
+        takers.clear();
+        CHECK(!takers.active());
+    }
     const std::string p = key_payload(139, "game");
     CHECK(p == std::string("F5\0game", 7) && key_payload(200, "menu") == std::string("KEY200\0menu", 11));
     // Unnamed keys are reported as KEY<n> and accepted back.
@@ -4264,6 +4525,26 @@ static void test_input() {
     MessageBus bus;
     CHECK(!install_input(nullptr, bus, GetCurrentThreadId(), capture).installed);
     CHECK(!install_input("other-build", bus, GetCurrentThreadId(), capture).installed);
+    // an engine restart that loaded engine.dll again drops every pointer
+    // into the old copy before scripts run; one that kept it (Steam) changes nothing.
+    {
+        static volatile int down[key_count] = {};
+        static char* binds[key_count] = {};
+        static char jump[] = "+jump";
+        binds[' '] = jump;
+        down['w'] = 1;
+        test_key_events = 0;
+        input_test_bind(down, binds, count_key_event, GetCurrentThreadId());
+        CHECK(input_available() && key_state('w') == 1 && key_state('a') == 0 && key_binding(' ', binding) && binding == "+jump");
+        CHECK(press_key('a', 2) && press_key('b', 1) && input_test_pending() == 2 && test_key_events == 2);
+        input_engine_restart(false);
+        CHECK(input_available() && input_test_pending() == 2 && key_state('w') == 1 && !cursor_mode());
+        input_engine_restart(true);
+        CHECK(!input_available() && key_state('w') == -1 && !key_binding(' ', binding) && !press_key('a', 2));
+        CHECK(input_test_pending() == 0 && !game_ui_active() && !cursor_mode() && keys_bound_to("+jump").empty());
+        input_tick(true);
+        CHECK(test_key_events == 2); // nothing released into the old engine
+    }
 }
 
 // ---------------------------------------------------------------- Discipline control
@@ -4704,9 +4985,53 @@ void test_animation() {
     AnimationState state;
     std::vector<SequenceInfo> list;
     CHECK(!animation_state(2, state) && !list_sequences(2, list) && activity_id("ACT_WALK") == -1 && activity_name(9).empty());
-    CHECK(!set_animation_rule(python_owner, "*", "ACT_WALK", "walk_injured") && animation_rules().empty());
+    // Before init_animation (scripts at their top): kept, not refused; a plugin that goes takes its own along.
+    CHECK(!animation_on_main_thread() && !set_animation_rule(python_owner, "*", "ACT_WALK", "walk_injured")); // main thread unknown
+    animation_set_main_thread(GetCurrentThreadId());
+    {
+        bool other = true;
+        std::thread t([&] {
+            other = set_animation_rule(python_owner, "*", "ACT_WALK", "x") || set_anim_event_rule(python_owner, "*", 2050, "block") ||
+                    animation_on_main_thread();
+        });
+        t.join();
+        CHECK(!other); // review: another thread is refused before anything is kept
+    }
+    CHECK(set_animation_rule(python_owner, "*", "ACT_WALK", "walk_injured") && animation_rules().empty());
+    CHECK(set_animation_rule(python_owner, "*", "ACT_WALK", "walk_injured2") && set_animation_rule(7, "*", "ACT_RUN", "run2"));
+    CHECK(!set_animation_rule(python_owner, "", "ACT_WALK", "x") && !set_animation_rule(python_owner, "*", "", "x"));
+    CHECK(add_animation_filter_ex(7, [](void*, std::uint32_t, int, int, int s, int) { return s; }, nullptr, pick_all));
+    CHECK(!add_animation_filter_ex(7, [](void*, std::uint32_t, int, int, int s, int) { return s; }, nullptr, 0));
+    CHECK(set_anim_event_rule(python_owner, "*", 2050, "block") && set_anim_event_rule(7, "*", 2051, "") &&
+          !set_anim_event_rule(python_owner, "*", 2050, "bad action") && anim_event_rules().empty());
     animation_tick();
+    animation_remove_owner(7);
+    {
+        // Animation unavailable (no recognized build): what was kept is dropped, and later calls refuse.
+        MessageBus anim_bus;
+        CHECK(!init_animation(nullptr, nullptr, anim_bus, GetCurrentThreadId(), nullptr).installed);
+        CHECK(animation_rules().empty() && anim_event_rules().empty() && !animation_picks_installed());
+        CHECK(!set_animation_rule(python_owner, "*", "ACT_WALK", "walk_injured") && !set_anim_event_rule(python_owner, "*", 2050, "block"));
+    }
     animation_remove_owner(python_owner);
+    {
+        // the level clean-up (mods' plays, one entity's rules: animation's and the animation events') is
+        // subscribed at BLSE's start, before any plugin or script, once. The bus calls subscribers in
+        // order, so a play or entity rule made in a mod's own level_init handler comes after it.
+        MessageBus level_bus;
+        std::vector<std::string> order;
+        CHECK(animation_subscribe_level(level_bus) && level_bus.subscriber_count(BLSE_MSG_LEVEL_INIT) == 2);
+        CHECK(!animation_subscribe_level(level_bus) && !anim_events_subscribe_level(level_bus) &&
+              level_bus.subscriber_count(BLSE_MSG_LEVEL_INIT) == 2); // init_animation's later call adds nothing
+        CHECK(level_bus.subscribe(7, BLSE_MSG_LEVEL_INIT, [](const char*, const void*, std::size_t, void* u) {
+            static_cast<std::vector<std::string>*>(u)->push_back("mod");
+        }, &order) != 0);
+        const char payload[] = "map\0\0\0" "0";
+        CHECK(level_bus.publish(BLSE_MSG_LEVEL_INIT, payload, sizeof(payload) - 1) && order.size() == 1);
+        CHECK(animation_rules().empty() && anim_event_rules().empty());
+        level_bus.remove_owner(7);
+        level_bus.remove_owner(internal_owner);
+    }
 
     // The plugin table: the animation block follows mod_info.
     CHECK(offsetof(BLSE_HostAPI, list_sequences) == offsetof(BLSE_HostAPI, hud_font) + sizeof(void*) &&
@@ -4733,9 +5058,181 @@ void test_animation() {
           offsetof(BLSE_HostAPI, list_outfits) == offsetof(BLSE_HostAPI, worn_outfit) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, set_player_model) == offsetof(BLSE_HostAPI, list_outfits) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, player_model) == offsetof(BLSE_HostAPI, set_player_model) + sizeof(void*));
-    // 0.6.3: how the build was recognized, after the outfits, at the end.
-    CHECK(offsetof(BLSE_HostAPI, build_edited) == offsetof(BLSE_HostAPI, player_model) + sizeof(void*) &&
-          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, build_edited) + sizeof(void*));
+    // 0.6.3: how the build was recognized, after the outfits.
+    CHECK(offsetof(BLSE_HostAPI, build_edited) == offsetof(BLSE_HostAPI, player_model) + sizeof(void*));
+    // more animation choices and model animation events, after build_edited, at the end.
+    CHECK(offsetof(BLSE_HostAPI, add_animation_filter_ex) == offsetof(BLSE_HostAPI, build_edited) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, set_anim_event_rule) == offsetof(BLSE_HostAPI, add_animation_filter_ex) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, add_anim_event_filter) == offsetof(BLSE_HostAPI, set_anim_event_rule) + sizeof(void*));
+    // (the scene functions follow; test_scenes checks them and the structure's end)
+    CHECK(sizeof(BLSE_AnimEvent) == 84 && offsetof(BLSE_AnimEvent, options) == 20 && offsetof(BLSE_AnimEvent, layer) == 16);
+    CHECK(BLSE_ANIM_PICK_ACTIVITY == (1u << pick_activity) && BLSE_ANIM_PICK_GESTURE == (1u << pick_gesture) &&
+          BLSE_ANIM_PICK_MELEE == (1u << pick_melee) && BLSE_ANIM_PICK_KNOCKBACK == (1u << pick_knockback) &&
+          BLSE_ANIM_PICK_PLAYER == (1u << pick_player) && BLSE_ANIM_PICK_ALL == pick_all);
+    CHECK(std::strcmp(BLSE_MSG_ANIM_EVENT, "blse.anim_event") == 0);
+    {
+        // the player is matched only by its classname, name or handle; "*" and "model:" are NPCs'.
+        std::vector<AnimationRule> r(3);
+        r[0].who = "*"; r[0].activity = 1;
+        r[1].who = "model:character/pc/"; r[1].activity = 1;
+        r[2].who = "player"; r[2].activity = 2;
+        const char* pc = "models/character/pc/male/brujah/armor0/brujah_m_0.mdl";
+        CHECK(match_animation_rule(r, 1, 1, 1, "player", "", pc, true) == nullptr && match_animation_rule(r, 1, 1, 1, "player", "", pc) == &r[0]);
+        CHECK(match_animation_rule(r, 2, 2, 1, "PLAYER", "", pc, true) == &r[2] && match_animation_rule(r, 7, 2, 1, "player", "", pc, true) == &r[2]);
+        r[0].who = "model:CHARACTER\\PC";
+        CHECK(match_animation_rule(r, 1, 1, 1, "npc_VHuman", "", pc) == &r[0] && match_animation_rule(r, 1, 1, 1, "player", "", pc, true) == nullptr);
+        CHECK(animation_who_matches("*", 5, "player", "", pc, true, true) && !animation_who_matches("*", 5, "player", "", pc, true, false) &&
+              animation_who_matches("#5", 5, "player", "", pc, true, false) && animation_who_matches("model:pc/male", 5, "player", "", pc, true, true) &&
+              !animation_who_matches("model:", 5, "x", "", pc, false, true) && animation_who_matches("Bob", 6, "x", "bob", nullptr, false, false) &&
+              !animation_who_matches("Bob", 6, "x", "", nullptr, false, false));
+        CHECK(player_melee_choice(true, 0) && player_melee_choice(true, 42) &&
+              !player_melee_choice(true, -1) && !player_melee_choice(false, 42) && !player_melee_choice(false, -1));
+        CHECK(accept_filter_choice(3, 7, 10) == 3 && accept_filter_choice(-1, 7, 10) == 7 && accept_filter_choice(10, 7, 10) == 7 &&
+              accept_filter_choice(0, 7, 0) == 7);
+        CHECK(std::strcmp(animation_pick_name(pick_melee), "melee") == 0 && std::strcmp(animation_pick_name(pick_player), "player") == 0 &&
+              *animation_pick_name(pick_kinds) == 0 && *animation_pick_name(-1) == 0);
+
+        // the first-person kind. Kinds 0-4 keep their numbers; 0x1f (kinds 0-4) excludes it.
+        CHECK(pick_viewmodel == 5 && pick_kinds == 6 && BLSE_ANIM_PICK_VIEWMODEL == (1u << pick_viewmodel) && BLSE_ANIM_PICK_VIEWMODEL == 0x20u &&
+              BLSE_ANIM_PICK_ALL == 0x3fu && pick_before_viewmodel == 0x1fu && (0x1fu & BLSE_ANIM_PICK_VIEWMODEL) == 0 &&
+              std::strcmp(animation_pick_name(pick_viewmodel), "viewmodel") == 0);
+        CHECK(viewmodel_who_channel("viewmodel") == 0 && viewmodel_who_channel("ViewModel:item_w_colt_anaconda") == 0 &&
+              viewmodel_who_channel("viewmodel:") == 0 && viewmodel_who_channel("hands") == 1 && viewmodel_who_channel("HANDS:brujah") == 1 &&
+              viewmodel_who_channel("viewmodels") == -1 && viewmodel_who_channel("handsome") == -1 && viewmodel_who_channel("*") == -1 &&
+              viewmodel_who_channel("model:viewmodel") == -1 && viewmodel_who_channel("#5") == -1 && viewmodel_who_channel("player") == -1);
+        {
+            const char* vpistol = "weapons/V_Pistol.mdl";
+            const char* hands_mdl = "models/weapons/hands/Brujah_Hands.mdl";
+            CHECK(viewmodel_who_matches("viewmodel", 0, "item_w_colt_anaconda", vpistol) &&
+                  viewmodel_who_matches("viewmodel:ITEM_W_COLT_ANACONDA", 0, "item_w_colt_anaconda", vpistol) &&
+                  viewmodel_who_matches("viewmodel:v_pistol", 0, "item_w_colt_anaconda", vpistol) &&
+                  viewmodel_who_matches("viewmodel:weapons\\v_pistol", 0, "x", vpistol) &&
+                  !viewmodel_who_matches("viewmodel:item_w_baseball_bat", 0, "item_w_colt_anaconda", vpistol) &&
+                  !viewmodel_who_matches("viewmodel:", 0, "item_w_colt_anaconda", vpistol) &&
+                  !viewmodel_who_matches("viewmodel", 1, "viewmodel", hands_mdl) && !viewmodel_who_matches("hands", 0, "item_w_x", vpistol) &&
+                  viewmodel_who_matches("hands", 1, "viewmodel", hands_mdl) && viewmodel_who_matches("hands:brujah", 1, "viewmodel", hands_mdl) &&
+                  !viewmodel_who_matches("hands:viewmodel", 1, "viewmodel", hands_mdl) && !viewmodel_who_matches("hands:gangrel", 1, "viewmodel", hands_mdl) &&
+                  !viewmodel_who_matches("*", 0, "x", vpistol) && !viewmodel_who_matches("item_w_colt_anaconda", 0, "item_w_colt_anaconda", vpistol));
+            // In-game test: a plain 'hands' rule also changed other weapons' hands; 'hands:<text>' can
+            // name the weapon the hands hold (classname, or text in its model path).
+            const char* shared = "models/hands/male/shared/v_shared_male_hands.mdl";
+            const char* v38 = "models/weapons/thirtyeight/v_thirtyeight.mdl";
+            CHECK(viewmodel_who_matches("hands:item_w_thirtyeight", 1, "viewmodel", shared, "item_w_thirtyeight", v38) &&
+                  viewmodel_who_matches("hands:v_thirtyeight", 1, "viewmodel", shared, "item_w_thirtyeight", v38) &&
+                  viewmodel_who_matches("hands:v_shared", 1, "viewmodel", shared, "item_w_thirtyeight", v38) &&
+                  !viewmodel_who_matches("hands:item_w_thirtyeight", 1, "viewmodel", shared, "item_w_flamethrower", "models/weapons/v_flame.mdl") &&
+                  !viewmodel_who_matches("hands:item_w_thirtyeight", 1, "viewmodel", shared) &&
+                  !viewmodel_who_matches("viewmodel:item_w_thirtyeight", 0, "item_w_flamethrower", "v_flame.mdl", "item_w_thirtyeight", v38) &&
+                  viewmodel_who_matches("hands", 1, "viewmodel", shared, "item_w_flamethrower", "v_flame.mdl"));
+            // Kind 5 sees only the first-person forms; the old forms never match there.
+            std::vector<AnimationRule> vr(7);
+            vr[0].who = "*"; vr[1].who = "#5"; vr[2].who = "model:weapons"; vr[3].who = "item_w_colt_anaconda"; vr[4].who = "viewmodel";
+            vr[5].who = "hands:brujah"; vr[6].who = "player";
+            for (auto& r : vr) r.activity = 188;
+            CHECK(match_viewmodel_rule(vr, 0, 188, 188, "item_w_colt_anaconda", vpistol) == &vr[4] &&
+                  match_viewmodel_rule(vr, 1, 188, 300, "viewmodel", hands_mdl) == &vr[5] &&
+                  match_viewmodel_rule(vr, 1, 7, 188, "viewmodel", hands_mdl) == &vr[5] && // the hands activity is the translated one
+                  match_viewmodel_rule(vr, 0, 189, 189, "item_w_colt_anaconda", vpistol) == nullptr);
+            std::vector<AnimationRule> old(vr.begin(), vr.begin() + 4);
+            old.push_back(vr[6]);
+            CHECK(match_viewmodel_rule(old, 0, 188, 188, "item_w_colt_anaconda", vpistol) == nullptr &&
+                  match_viewmodel_rule(old, 1, 188, 188, "viewmodel", hands_mdl) == nullptr);
+            // Kinds 0-4 keep reading "viewmodel" and "hands" as a classname or name, as before 0.7.
+            std::vector<AnimationRule> npc(3);
+            npc[0].who = "viewmodel"; npc[1].who = "hands"; npc[2].who = "viewmodel:x";
+            for (auto& r : npc) r.activity = 1;
+            CHECK(match_animation_rule(npc, 1, 1, 9, "viewmodel", "", "x.mdl") == &npc[0] &&
+                  match_animation_rule(npc, 1, 1, 9, "npc_VHuman", "Hands", "x.mdl") == &npc[1] &&
+                  match_animation_rule(npc, 1, 1, 9, "npc_VHuman", "bob", "models/viewmodel/x.mdl") == nullptr);
+            // Pairing: equal list lengths take the weapon's position, else the hands pick on their own.
+            CHECK(viewmodel_paired_index(3, 1, 3) == 1 && viewmodel_paired_index(3, 1, 2) == -1 && viewmodel_paired_index(0, -1, 3) == -1 &&
+                  viewmodel_paired_index(2, 5, 2) == -1 && viewmodel_paired_index(1, 0, 1) == 0 && viewmodel_paired_index(2, -1, 2) == -1);
+            // The 11-bit network field and the model's own count.
+            CHECK(viewmodel_accept_choice(2047, 7, 3000) == 2047 && viewmodel_accept_choice(2048, 7, 3000) == 7 &&
+                  viewmodel_accept_choice(5, 7, 4) == 7 && viewmodel_accept_choice(-1, 7, 10) == 7 && viewmodel_accept_choice(3, -1, 10) == 3 &&
+                  viewmodel_accept_choice(0, -1, 0) == -1 && max_viewmodel_sequences == 2048);
+            // The two SendWeaponAnim sites (analyzed build): windows, calls and redirection.
+            const std::uint32_t targets[2] = {0x125c1, 0x6a4b}, calls[2] = {0x253491, 0x2536a8};
+            for (int ch = 0; ch < 2; ++ch) {
+                const CallSite& vs = viewmodel_call_site(ch);
+                CHECK(vs.patch_size == 5 && call_site_target(vs) == targets[ch] && vs.window + vs.call_at == calls[ch] && vs.size <= 128);
+                std::vector<unsigned char> win(vs.bytes, vs.bytes + vs.size);
+                const std::uintptr_t wat = 0x10000000 + vs.window, wdetour = 0x30000000;
+                CHECK(compare_call_site(win.data(), wat, vs, wdetour) == SiteState::original);
+                const std::int32_t wrel = static_cast<std::int32_t>(wdetour - (wat + vs.call_at + 5));
+                std::memcpy(win.data() + vs.call_at + 1, &wrel, 4);
+                CHECK(compare_call_site(win.data(), wat, vs, wdetour) == SiteState::ours);
+                win[0] ^= 0xff; // another build or mod: refused
+                CHECK(compare_call_site(win.data(), wat, vs, wdetour) == SiteState::differs);
+            }
+            CHECK(viewmodel_call_site(0).bytes[0] == 0x5F && viewmodel_call_site(1).bytes[0] == 0x55);
+            // Without the game: no request is accepted and no view models are found.
+            std::uint32_t w = 0, v = 0, h = 0;
+            CHECK(!viewmodel_entities(w, v, h) && w == no_viewmodel_entity && v == no_viewmodel_entity && h == no_viewmodel_entity);
+            CHECK(!report_viewmodel_picks(python_owner, true) && !(animation_picks_installed() & BLSE_ANIM_PICK_VIEWMODEL));
+            CHECK(report_viewmodel_picks(python_owner, false));
+        }
+
+        // Call sites: every byte but the call's own must match; the call is the game's or ours.
+        const unsigned char site[8] = {0x6A, 0xFF, 0x57, 0xE8, 0x10, 0x00, 0x00, 0x00};
+        const CallSite cs = {"test", 0x1000, site, sizeof(site), 3, 5};
+        CHECK(call_site_target(cs) == 0x1000 + 3 + 5 + 0x10);
+        unsigned char code[8];
+        std::memcpy(code, site, 8);
+        const std::uintptr_t at = 0x20000000, detour = 0x30000000;
+        CHECK(compare_call_site(code, at, cs, detour) == SiteState::original);
+        const std::int32_t rel = static_cast<std::int32_t>(detour - (at + 3 + 5));
+        code[3] = 0xE8;
+        std::memcpy(code + 4, &rel, 4);
+        CHECK(compare_call_site(code, at, cs, detour) == SiteState::ours && compare_call_site(code, at, cs, detour + 1) == SiteState::differs);
+        code[2] = 0x56; // another instruction before the call: another build
+        CHECK(compare_call_site(code, at, cs, detour) == SiteState::differs);
+        // An indirect call (FF 92 disp32) becomes a rel32 call and a nop.
+        const unsigned char vcall[8] = {0x50, 0x8B, 0x11, 0xFF, 0x92, 0x0C, 0x04, 0x00};
+        const unsigned char vcall_full[9] = {0x50, 0x8B, 0x11, 0xFF, 0x92, 0x0C, 0x04, 0x00, 0x00};
+        const CallSite vs = {"test", 0x2000, vcall_full, sizeof(vcall_full), 3, 6};
+        unsigned char vcode[9];
+        std::memcpy(vcode, vcall_full, 9);
+        CHECK(compare_call_site(vcode, at, vs, detour) == SiteState::original && call_site_target(vs) == 0 && vcall[0] == 0x50);
+        const std::int32_t vrel = static_cast<std::int32_t>(detour - (at + 3 + 5));
+        vcode[3] = 0xE8;
+        std::memcpy(vcode + 4, &vrel, 4);
+        vcode[8] = 0x90;
+        CHECK(compare_call_site(vcode, at, vs, detour) == SiteState::ours);
+        vcode[8] = 0x00;
+        CHECK(compare_call_site(vcode, at, vs, detour) == SiteState::differs);
+        const CallSite bad = {"test", 0x2000, vcall_full, sizeof(vcall_full), 5, 6};
+        CHECK(compare_call_site(vcall_full, at, bad, detour) == SiteState::differs && compare_call_site(nullptr, at, vs, detour) == SiteState::differs);
+
+        // event actions.
+        AnimEventAction a;
+        CHECK(parse_anim_event_action("block", a) && a.block && parse_anim_event_action("  BLOCK", a) && a.block);
+        CHECK(parse_anim_event_action("2051", a) && !a.block && a.event == 2051 && !a.set_options);
+        CHECK(parse_anim_event_action("1004 ambience/x.wav", a) && a.event == 1004 && a.set_options && a.options == "ambience/x.wav");
+        CHECK(parse_anim_event_action("* Bip01 Head", a) && a.event == -1 && a.set_options && a.options == "Bip01 Head");
+        CHECK(!parse_anim_event_action("*", a) && !parse_anim_event_action("", a) && !parse_anim_event_action(nullptr, a) &&
+              !parse_anim_event_action("x", a) && !parse_anim_event_action("12x", a) && !parse_anim_event_action("1000000", a) &&
+              !parse_anim_event_action("12 ", a) && !parse_anim_event_action(("1 " + std::string(64, 'a')).c_str(), a) &&
+              parse_anim_event_action(("1 " + std::string(63, 'a')).c_str(), a));
+        CHECK(parse_anim_event_action("* a b", a) && describe_anim_event_action(a) == "* a b" && parse_anim_event_action("7", a) &&
+              describe_anim_event_action(a) == "7" && parse_anim_event_action("block", a) && describe_anim_event_action(a) == "block");
+        int ev = 2050;
+        std::string opt = "x";
+        CHECK(parse_anim_event_action("2052", a) && apply_anim_event_action(a, ev, opt) && ev == 2052 && opt == "x");
+        CHECK(parse_anim_event_action("* y", a) && apply_anim_event_action(a, ev, opt) && ev == 2052 && opt == "y");
+        CHECK(parse_anim_event_action("block", a) && !apply_anim_event_action(a, ev, opt));
+        std::vector<AnimEventRule> er(2);
+        er[0].who = "npc_VHuman"; er[0].event = 2050;
+        er[1].who = "*"; er[1].event = 2050;
+        CHECK(match_anim_event_rule(er, 2050, 3, "NPC_VHUMAN", "", "x.mdl", false) == &er[0] &&
+              match_anim_event_rule(er, 2050, 1, "player", "", "x.mdl", true) == &er[1] && match_anim_event_rule(er, 2051, 3, "npc_VHuman", "", "", false) == nullptr);
+        // Without the game nothing is hooked and everything refuses.
+        CHECK(!set_anim_event_rule(python_owner, "*", 2050, "block") && anim_event_rules().empty() && !anim_events_installed() &&
+              !add_animation_filter_ex(python_owner, [](void*, std::uint32_t, int, int, int s, int) { return s; }, nullptr, pick_all) &&
+              animation_picks_installed() == 0);
+        anim_events_tick();
+        anim_events_remove_owner(python_owner);
+    }
     {
         // b0.5.49: clan rules while a character is made; the later rule for a clan wins.
         std::vector<ChargenClanRule> rules(3);
@@ -5319,6 +5816,585 @@ void test_outfits() {
     CHECK(wear_outfit("nothing", &why) == 0);
 }
 
+// ---------------------------------------------------------------- 3D scenes
+namespace scenefs {
+struct File { const char* name; const char* text; std::size_t at; };
+File files[] = {{"models/weapons/lockpicks/world/w_lockpicks.mdl", "IDST\x2c", 0}, {"models/props/not_a_model.mdl", "XXXXXXXX", 0}};
+void* open(const char* path) {
+    for (auto& f : files) if (!_stricmp(f.name, path)) { f.at = 0; return &f; }
+    return nullptr;
+}
+void close(void*) {}
+int read(void* buffer, int size, void* h) {
+    auto* f = static_cast<File*>(h);
+    const int left = static_cast<int>(std::strlen(f->text) - f->at);
+    const int n = left < size ? left : size;
+    std::memcpy(buffer, f->text + f->at, static_cast<std::size_t>(n));
+    f->at += static_cast<std::size_t>(n);
+    return n;
+}
+unsigned size(void* h) { return static_cast<unsigned>(std::strlen(static_cast<File*>(h)->text)); }
+const char* find_first(const char*, int* handle) { *handle = 1; return nullptr; }
+const char* find_next(int) { return nullptr; }
+void find_close(int) {}
+}
+
+void test_scenes() {
+    SECTION("scenes: model paths, ids, modes");
+    std::string path;
+    CHECK(scene_model_path("models/weapons/lockpicks/world/w_lockpicks.mdl", path) && path == "models/weapons/lockpicks/world/w_lockpicks.mdl");
+    CHECK(scene_model_path("Weapons\\LockPicks\\World\\W_LockPicks.MDL", path) && path == "models/weapons/lockpicks/world/w_lockpicks.mdl");
+    CHECK(!scene_model_path(nullptr, path) && path.empty());
+    CHECK(!scene_model_path("", path));
+    CHECK(!scene_model_path("models/x.txt", path));
+    CHECK(!scene_model_path("models/../x.mdl", path));
+    CHECK(!scene_model_path("models/maps/x.bsp/y.mdl", path)); // the loader would take it for a map
+    CHECK(!scene_model_path("models/a.spr.mdl", path) && !scene_model_path("models/a.vmt.mdl", path));
+    CHECK(scene_model_path(("models/" + std::string(116, 'a') + ".mdl").c_str(), path) && path.size() == 127);
+    CHECK(!scene_model_path(("models/" + std::string(117, 'a') + ".mdl").c_str(), path)); // 128: the engine keeps 127
+    CHECK(valid_scene_id("lp") && valid_scene_id(std::string(63, 'a').c_str()));
+    CHECK(!valid_scene_id("") && !valid_scene_id(nullptr) && !valid_scene_id(std::string(64, 'a').c_str()) && !valid_scene_id("a\tb"));
+    SceneLoop loop = SceneLoop::loop;
+    CHECK(parse_scene_loop(nullptr, loop) && loop == SceneLoop::model);
+    CHECK(parse_scene_loop("LOOP", loop) && loop == SceneLoop::loop && parse_scene_loop("hold", loop) && loop == SceneLoop::hold);
+    CHECK(parse_scene_loop("auto", loop) && loop == SceneLoop::model && !parse_scene_loop("forever", loop));
+    CHECK(std::string(scene_loop_name(SceneLoop::hold)) == "hold" && std::string(scene_loop_name(SceneLoop::model)) == "model");
+    CHECK(std::string(describe(SceneResult::missing_model)).find("not found") != std::string::npos);
+
+    SECTION("scenes: cycle, body groups, framing");
+    bool finished = false;
+    CHECK(std::fabs(advance_cycle(0.0f, 1.0f, 0.5, 2.0f, true, finished) - 0.25f) < 1e-5f && !finished);
+    CHECK(std::fabs(advance_cycle(0.9f, 1.0f, 0.4, 2.0f, true, finished) - 0.1f) < 1e-5f && !finished); // wraps
+    CHECK(advance_cycle(0.9f, 1.0f, 0.4, 2.0f, false, finished) == 1.0f && finished);                   // holds at the end
+    finished = false;
+    CHECK(advance_cycle(0.1f, -1.0f, 0.4, 2.0f, false, finished) == 0.0f && finished);                  // backwards to the start
+    finished = false;
+    CHECK(std::fabs(advance_cycle(0.1f, -1.0f, 0.4, 2.0f, true, finished) - 0.9f) < 1e-5f);             // backwards, looping
+    CHECK(advance_cycle(0.3f, 1.0f, 0.5, 0.0f, true, finished) == 0.3f);                                // no duration: unchanged
+    CHECK(advance_cycle(0.3f, 0.0f, 0.5, 1.0f, true, finished) == 0.3f);                                // posed
+    CHECK(advance_cycle(0.3f, 2.0f, 2.5, 1.0f, true, finished) < 1.0f);                                 // many loops at once
+    int body = -1;
+    CHECK(set_body_group_value(0, 1, 3, 2, body) && body == 2);
+    CHECK(set_body_group_value(2, 3, 2, 1, body) && body == 5); // group 2 (base 3) set to 1, group 1 keeps 2
+    CHECK(set_body_group_value(5, 3, 2, 0, body) && body == 2);
+    CHECK(!set_body_group_value(0, 1, 3, 3, body) && !set_body_group_value(0, 0, 3, 1, body) && !set_body_group_value(0, 1, 0, 0, body) &&
+          !set_body_group_value(-1, 1, 3, 1, body));
+    const float mins[3] = {-10, -2, 0}, maxs[3] = {10, 2, 4};
+    float camera[3] = {}, angles[3] = {}, radius = 0;
+    frame_bounds(mins, maxs, 40.0f, 1.0f, camera, angles, radius);
+    CHECK(std::fabs(radius - std::sqrt(100.0f + 4.0f + 4.0f)) < 1e-3f);
+    CHECK(camera[0] > 10.0f + radius && std::fabs(camera[1]) < 1e-5f && std::fabs(camera[2] - 2.0f) < 1e-5f);
+    CHECK(angles[0] == 0 && angles[1] == 180 && angles[2] == 0);
+    // a wide rectangle (3:1) has a third of the vertical view; the sphere must still fit it.
+    const float square_distance = camera[0]; // the centre is at x 0
+    frame_bounds(mins, maxs, 40.0f, 3.0f, camera, angles, radius);
+    const float wide_distance = camera[0];
+    const float half_vertical = std::atan(std::tan(20.0f * 3.14159265f / 180.0f) / 3.0f);
+    CHECK(wide_distance * std::sin(half_vertical) >= radius);              // fits top to bottom
+    CHECK(square_distance * std::sin(half_vertical) < radius);             // the old distance did not
+    frame_bounds(mins, maxs, 40.0f, 0.5f, camera, angles, radius);         // tall: the horizontal view decides
+    CHECK(std::fabs(camera[0] - square_distance) < 1e-3f);
+    frame_bounds(mins, maxs, 40.0f, std::numeric_limits<float>::quiet_NaN(), camera, angles, radius);
+    CHECK(std::fabs(camera[0] - square_distance) < 1e-3f);
+    // studio header tables must lie inside the model (cabbie.mdl: includes 0 at 0x320c, length 764292;
+    // blood_dollasp.mdl: 1 include of 0x74 bytes at 0x4148).
+    CHECK(studio_table_fits(0, 0x320C, 0x74, 764292) && studio_table_fits(1, 0x4148, 0x74, 627052) && studio_table_fits(0, 0, 16, 0));
+    CHECK(studio_table_fits(2, 100, 16, 132) && !studio_table_fits(2, 100, 16, 131));         // ends exactly at the end / one past
+    CHECK(!studio_table_fits(19, 627000, 0x74, 627052));                                      // runs past the end
+    CHECK(!studio_table_fits(-1, 100, 16, 1000) && !studio_table_fits(1, 0, 16, 1000) && !studio_table_fits(1, 1000, 16, 1000) &&
+          !studio_table_fits(1, -5, 16, 1000));
+    CHECK(!studio_table_fits(255, 0x7FFFFF00, 0x74, 0x7FFFFFFF));                              // no overflow
+    // the automatic camera uses each model's box turned with the model (Source's AngleMatrix).
+    {
+        const float box_min[3] = {0, -1, -2}, box_max[3] = {10, 1, 2}, origin[3] = {100, 0, 0};
+        float out_min[3] = {}, out_max[3] = {};
+        const float yaw90[3] = {0, 90, 0}, pitch90[3] = {90, 0, 0}, roll90[3] = {0, 0, 90}, none[3] = {0, 0, 0};
+        auto close_to = [](float a, float b) { return std::fabs(a - b) < 1e-3f; };
+        scene_object_box(box_min, box_max, origin, none, 2.0f, out_min, out_max); // scaled, moved
+        CHECK(close_to(out_min[0], 100) && close_to(out_max[0], 120) && close_to(out_min[1], -2) && close_to(out_max[1], 2) && close_to(out_min[2], -4) && close_to(out_max[2], 4));
+        scene_object_box(box_min, box_max, origin, yaw90, 1.0f, out_min, out_max); // +X turns to +Y
+        CHECK(close_to(out_min[0], 99) && close_to(out_max[0], 101) && close_to(out_min[1], 0) && close_to(out_max[1], 10) && close_to(out_min[2], -2) && close_to(out_max[2], 2));
+        scene_object_box(box_min, box_max, origin, pitch90, 1.0f, out_min, out_max); // pitch down: +X turns to -Z
+        CHECK(close_to(out_min[2], -10) && close_to(out_max[2], 0) && close_to(out_min[0], 98) && close_to(out_max[0], 102));
+        scene_object_box(box_min, box_max, origin, roll90, 1.0f, out_min, out_max); // roll: +Y turns to +Z
+        CHECK(close_to(out_min[0], 100) && close_to(out_max[0], 110) && close_to(out_min[2], -1) && close_to(out_max[2], 1) && close_to(out_min[1], -2) && close_to(out_max[1], 2));
+    }
+    const float dot_min[3] = {0, 0, 0};
+    frame_bounds(dot_min, dot_min, 500.0f, 1.0f, camera, angles, radius); // a point, an invalid fov
+    CHECK(radius == 0.5f && camera[0] > 0.5f && std::isfinite(camera[0]));
+
+    SECTION("scenes: code, RTTI and scope checks");
+    const unsigned char code[] = {0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x28, 0xC2, 0x08, 0x00};
+    CHECK(code_matches(code, "56 8B F1 8B 46 28"));
+    CHECK(code_matches(code, "56 ?? F1 ?? ?? 28 C2 08 00"));
+    CHECK(!code_matches(code, "56 8B F1 8B 46 2C"));
+    CHECK(!code_matches(code, "") && !code_matches(code, "5") && !code_matches(code, "zz") && !code_matches(nullptr, "56"));
+    CHECK(!code_matches(reinterpret_cast<const void*>(16), "56")); // unreadable memory: no crash
+    // A fake module: type descriptor (vtable, spare, name), complete object locator, vtable.
+    struct FakeImage {
+        std::uint32_t td[2];
+        char name[32];
+        std::uint32_t col[5];
+        std::uint32_t locator;
+        std::uint32_t vtable[2];
+        unsigned char scope[8];
+        char scope_name[32];
+    };
+    static FakeImage img = {};
+    std::memset(&img, 0, sizeof(img));
+    std::strcpy(img.name, ".?AVCGUIClientRenderable@@");
+    img.col[0] = 0; img.col[1] = 4; img.col[3] = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&img.td));
+    img.locator = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&img.col));
+    const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(&img), hi = lo + sizeof(img);
+    CHECK(rtti_class_is(img.vtable, ".?AVCGUIClientRenderable@@", 4, lo, hi));
+    CHECK(!rtti_class_is(img.vtable, ".?AVCGUIClientRenderable@@", 0, lo, hi)); // another subobject
+    CHECK(!rtti_class_is(img.vtable, ".?AVCStudiomodelPanel@@", 4, lo, hi));
+    CHECK(!rtti_class_is(img.vtable, ".?AVCGUIClientRenderable@@", 4, lo + 64, hi)); // outside the image
+    img.col[0] = 1; // not an x86 locator
+    CHECK(!rtti_class_is(img.vtable, ".?AVCGUIClientRenderable@@", 4, lo, hi));
+    img.col[0] = 0;
+    std::strcpy(img.scope_name, "CEngineClient::LoadModel");
+    img.scope[2] = 0xC7; img.scope[3] = 0x01;
+    const std::uint32_t text = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(img.scope_name));
+    std::memcpy(img.scope + 4, &text, 4);
+    CHECK(scope_name_is(img.scope, 2, "CEngineClient::LoadModel", lo, hi));
+    CHECK(!scope_name_is(img.scope, 2, "CModelRender::DestroyInstance", lo, hi));
+    CHECK(!scope_name_is(img.scope, 0, "CEngineClient::LoadModel", lo, hi));
+    CHECK(!scope_name_is(img.scope, 2, "CEngineClient::LoadModel", lo, lo + 16)); // the text outside the image
+
+    SECTION("scenes: the store");
+    HudOverlay hud;
+    SceneStore store;
+    const Owner a = 41, b = 42;
+    CHECK(hud.set_scene(a, "lp", 0.25f, 0.2f, 0.5f, 0.6f) == HudSet::ok);
+    CHECK(hud.find(a, "lp")->kind == HudKind::scene && hud.find(a, "lp")->w == 0.5f);
+    CHECK(hud.set_scene(a, "bad", 0.25f, 0.2f, 0.0f, 0.6f) == HudSet::invalid && hud.set_scene(a, "", 0, 0, 1, 1) == HudSet::invalid);
+    CHECK(hud.set_clickable(a, "lp", true));
+    std::string hit;
+    Owner hit_owner = 0;
+    CHECK(hud.hit_test(0.5f, 0.5f, hit, hit_owner) && hit == "lp" && hit_owner == a); // clickable like a box
+    CHECK(!hud.set_rotation(a, "lp", 10)); // not turned
+    Scene* s = store.add(a, "lp");
+    CHECK(s && s->owner == a && s->fov == 40 && !s->camera_set && !s->lights_set && store.add(a, "lp") == s);
+    CHECK(!store.add(a, "") && store.find(b, "lp") == nullptr);
+    const float at[3] = {1, 2, 3}, turned[3] = {0, 90, 0}, far_away[3] = {2e5f, 0, 0};
+    const float not_finite[3] = {std::numeric_limits<float>::quiet_NaN(), 0, 0};
+    CHECK(store.set_object(a, "lp", "lock", nullptr, at, turned, 1) == SceneResult::no_object); // a new object needs a model
+    CHECK(store.set_object(a, "lp", "lock", "models/x.txt", at, turned, 1) == SceneResult::invalid);
+    CHECK(store.set_object(a, "lp", "lock", "models/lock.mdl", far_away, turned, 1) == SceneResult::invalid);
+    CHECK(store.set_object(a, "lp", "lock", "models/lock.mdl", not_finite, turned, 1) == SceneResult::invalid);
+    CHECK(store.set_object(a, "lp", "lock", "models/lock.mdl", at, turned, 0.001f) == SceneResult::invalid);
+    CHECK(store.set_object(a, "nope", "lock", "models/lock.mdl", at, turned, 1) == SceneResult::no_scene);
+    CHECK(store.set_object(a, "lp", "lock", "models/lock.mdl", at, turned, 2) == SceneResult::ok);
+    SceneObject* o = store.object(a, "lp", "lock");
+    CHECK(o && o->model == "models/lock.mdl" && o->origin[2] == 3 && o->angles[1] == 90 && o->scale == 2 && o->sequence == 0 && o->rate == 1);
+    CHECK(store.animate(a, "lp", "lock", "turn", 0.5f, -1, SceneLoop::hold) == SceneResult::ok);
+    CHECK(o->sequence == -1 && o->sequence_name == "turn" && o->rate == 0.5f && o->loop == SceneLoop::hold && o->cycle == 0);
+    CHECK(store.animate(a, "lp", "lock", "3", -1.0f, -1, SceneLoop::model) == SceneResult::ok);
+    CHECK(o->sequence == 3 && o->sequence_name.empty() && o->cycle == 1.0f); // backwards starts at the end
+    CHECK(store.animate(a, "lp", "lock", nullptr, 0, 0.4f, SceneLoop::model) == SceneResult::ok && o->sequence == 3 && o->cycle == 0.4f && o->rate == 0);
+    CHECK(store.animate(a, "lp", "lock", "1", 17.0f, -1, SceneLoop::model) == SceneResult::invalid);
+    CHECK(store.animate(a, "lp", "lock", "1", 1.0f, 1.5f, SceneLoop::model) == SceneResult::invalid);
+    CHECK(store.animate(a, "lp", "lock", "99999", 1.0f, -1, SceneLoop::model) == SceneResult::invalid);
+    CHECK(store.animate(a, "lp", "lock", "", 1.0f, -1, SceneLoop::model) == SceneResult::invalid);
+    CHECK(store.animate(a, "lp", "nobody", "1", 1.0f, -1, SceneLoop::model) == SceneResult::no_object);
+    CHECK(store.set_cycle(a, "lp", "lock", 0.75f) == SceneResult::ok && o->cycle == 0.75f);
+    CHECK(store.set_cycle(a, "lp", "lock", 1.5f) == SceneResult::invalid && store.set_cycle(a, "lp", "lock", -0.1f) == SceneResult::invalid);
+    CHECK(store.set_skin(a, "lp", "lock", 2, -1) == SceneResult::ok && o->skin == 2 && o->body == 0);
+    CHECK(store.set_skin(a, "lp", "lock", -1, 5) == SceneResult::ok && o->skin == 2 && o->body == 5);
+    CHECK(store.set_skin(a, "lp", "lock", 300, -1) == SceneResult::invalid);
+    // Moving keeps the model; another model starts over.
+    CHECK(store.set_object(a, "lp", "lock", nullptr, turned, nullptr, 1) == SceneResult::ok && o->origin[1] == 90 && o->angles[1] == 90 && o->skin == 2);
+    CHECK(store.set_object(a, "lp", "lock", "models/lock.mdl", nullptr, nullptr, 1) == SceneResult::ok && o->skin == 2 && o->cycle == 0.75f);
+    CHECK(store.set_object(a, "lp", "lock", "models/other.mdl", nullptr, nullptr, 1) == SceneResult::ok && o->skin == 0 && o->cycle == 0 &&
+          o->sequence == 0 && o->model == "models/other.mdl");
+    // Camera, projection, lights, colours.
+    CHECK(store.set_camera(a, "lp", at, nullptr) == SceneResult::ok && s->camera_set && s->camera[1] == 2 && s->camera_angles[1] == 0);
+    CHECK(store.set_camera(a, "lp", far_away, nullptr) == SceneResult::invalid && s->camera[0] == 1);
+    CHECK(store.set_camera(a, "lp", nullptr, nullptr) == SceneResult::ok && !s->camera_set);
+    CHECK(store.set_projection(a, "lp", 30, 0, 0.5f, 500) == SceneResult::ok && s->fov == 30 && s->znear == 0.5f);
+    CHECK(store.set_projection(a, "lp", 0.5f, 0, 1, 10) == SceneResult::invalid && store.set_projection(a, "lp", 40, -1, 1, 10) == SceneResult::invalid &&
+          store.set_projection(a, "lp", 40, 0, 10, 10) == SceneResult::invalid && store.set_projection(a, "lp", 200, 0, 1, 10) == SceneResult::invalid);
+    CHECK(store.set_projection(a, "lp", 40, 32, 1, 100) == SceneResult::ok && s->ortho == 32);
+    // the checks the Python side runs before scene_set / scene_camera change anything.
+    CHECK(valid_scene_projection(40, 0, 1, 4096) && valid_scene_projection(1, 0, 0.01f, 0.02f) && valid_scene_projection(170, 1e5f, 1, 2e5f));
+    CHECK(!valid_scene_projection(0.5f, 0, 1, 10) && !valid_scene_projection(171, 0, 1, 10) && !valid_scene_projection(40, -1, 1, 10) &&
+          !valid_scene_projection(40, 0, 0.001f, 10) && !valid_scene_projection(40, 0, 10, 10) && !valid_scene_projection(40, 0, 1, 3e5f) &&
+          !valid_scene_projection(std::numeric_limits<float>::quiet_NaN(), 0, 1, 10));
+    CHECK(valid_scene_vector(at) && !valid_scene_vector(far_away) && !valid_scene_vector(not_finite) && !valid_scene_vector(nullptr));
+    CHECK(store.set_light(a, "lp", 4, at, 0xFFFFFFFFu, 0, 1) == SceneResult::invalid && !s->lights_set);
+    // a refused light (bad range, intensity or position) keeps the automatic light.
+    CHECK(store.set_light(a, "lp", 0, at, 0xFFFFFFFFu, 0, 17) == SceneResult::invalid && !s->lights_set);
+    CHECK(store.set_light(a, "lp", 0, far_away, 0xFFFFFFFFu, 0, 1) == SceneResult::invalid && !s->lights_set);
+    CHECK(store.set_light(a, "lp", 0, at, 0xFFFFFFFFu, -5, 1) == SceneResult::invalid && !s->lights_set);
+    CHECK(store.set_light(a, "lp", 1, at, 0xFF8000FFu, 300, 2) == SceneResult::ok && s->lights_set && s->lights[1].on && !s->lights[0].on &&
+          s->lights[1].color == 0xFF8000FFu && s->lights[1].intensity == 2);
+    CHECK(store.set_light(a, "lp", 0, at, 0xFFFFFFFFu, -1, 1) == SceneResult::invalid && store.set_light(a, "lp", 0, at, 0xFFFFFFFFu, 0, 17) == SceneResult::invalid);
+    CHECK(store.set_light(a, "lp", 1, nullptr, 0, 0, 0) == SceneResult::ok && !s->lights[1].on && s->lights_set);
+    CHECK(store.set_ambient(a, "lp", 0x102030FFu) == SceneResult::ok && s->ambient == 0x102030FFu);
+    CHECK(store.set_clear(a, "lp", true, 0x000000C0u) == SceneResult::ok && s->clear && s->clear_color == 0x000000C0u);
+    CHECK(store.set_tint(a, "lp", 0xFFFFFF80u) == SceneResult::ok && s->tint == 0xFFFFFF80u);
+    CHECK(store.set_visible(a, "lp", nullptr, false) == SceneResult::ok && !s->visible);
+    CHECK(store.set_visible(a, "lp", "lock", false) == SceneResult::ok && !o->visible);
+    CHECK(store.set_visible(a, "lp", "nobody", false) == SceneResult::no_object && store.set_ambient(b, "lp", 0) == SceneResult::no_scene);
+    // Limits: 16 objects a scene, 16 scenes.
+    for (int i = 0; i < max_scene_objects - 1; ++i)
+        CHECK(store.set_object(a, "lp", ("o" + std::to_string(i)).c_str(), "models/lock.mdl", nullptr, nullptr, 1) == SceneResult::ok);
+    CHECK(store.set_object(a, "lp", "one_too_many", "models/lock.mdl", nullptr, nullptr, 1) == SceneResult::full);
+    CHECK(store.remove_object(a, "lp", "o3") == SceneResult::ok && store.remove_object(a, "lp", "o3") == SceneResult::no_object);
+    CHECK(store.set_object(a, "lp", "one_too_many", "models/lock.mdl", nullptr, nullptr, 1) == SceneResult::ok);
+    for (int i = 1; i < max_scenes; ++i) CHECK(store.add(b, ("s" + std::to_string(i)).c_str()) != nullptr);
+    CHECK(store.add(b, "s99") == nullptr && store.scenes().size() == static_cast<std::size_t>(max_scenes));
+    // A scene ends with its HUD element (removed, made another kind, its owner gone).
+    s = nullptr; o = nullptr; // the vector may move
+    store.sync(hud);
+    CHECK(store.scenes().size() == 1 && store.find(a, "lp") != nullptr);
+    CHECK(hud.set_box(a, "lp", 0.1f, 0.1f, 0.1f, 0.1f, 0xFFFFFFFFu, 0) == HudSet::ok);
+    store.sync(hud);
+    CHECK(store.scenes().empty() && store.graveyard().empty()); // no engine objects were made offline
+    CHECK(hud.set_scene(a, "lp", 0.25f, 0.2f, 0.5f, 0.6f) == HudSet::ok && hud.find(a, "lp")->kind == HudKind::scene); // a box can become a scene
+    CHECK(store.add(a, "lp") && store.remove(a, "lp") && !store.remove(a, "lp"));
+
+    SECTION("scenes: the engine's model table");
+    {
+        SceneModelBudget budget;
+        // Names the engine has already never take a slot: always allowed, never counted as added.
+        CHECK(budget.allow("models/a.mdl", engine_model_slots, true));
+        budget.loaded("models/a.mdl", true);
+        CHECK(budget.has("MODELS/A.MDL") && budget.names() == 1 && budget.added() == 0);
+        // A new name: allowed below the engine limit; counted once, whatever the case.
+        CHECK(budget.allow("models/b.mdl", scene_model_table_limit - 1, false));
+        budget.loaded("models/b.mdl", false);
+        budget.loaded("Models/B.mdl", false);
+        CHECK(budget.added() == 1 && budget.names() == 2);
+        // At the engine limit a new name is refused, but one BLSE loaded before is not.
+        CHECK(!budget.allow("models/c.mdl", scene_model_table_limit, false));
+        CHECK(budget.allow("models/b.mdl", engine_model_slots, false) && budget.allow("models/c.mdl", engine_model_slots, true));
+        // An unreadable table (-1): only BLSE's own limit counts.
+        CHECK(budget.allow("models/c.mdl", -1, false));
+        for (int i = 0; budget.added() < static_cast<std::size_t>(max_scene_new_models); ++i)
+            budget.loaded("models/n" + std::to_string(i) + ".mdl", false);
+        CHECK(!budget.allow("models/c.mdl", -1, false) && !budget.allow("models/c.mdl", 10, false));
+        CHECK(budget.allow("models/n7.mdl", -1, false) && budget.allow("models/c.mdl", 10, true)); // no new slot: still fine
+        budget.refused();
+        CHECK(budget.refused_count() == 1);
+        // Removing scenes and objects releases nothing (the engine keeps the slots); an engine restart does.
+        SceneStore models;
+        CHECK(hud.set_scene(a, "shop", 0.1f, 0.1f, 0.3f, 0.3f) == HudSet::ok && models.add(a, "shop"));
+        CHECK(models.set_object(a, "shop", "coat", "models/b.mdl", nullptr, nullptr, 1) == SceneResult::ok);
+        CHECK(models.remove_object(a, "shop", "coat") == SceneResult::ok && models.remove(a, "shop"));
+        CHECK(budget.has("models/b.mdl") && budget.added() == static_cast<std::size_t>(max_scene_new_models));
+        hud.remove(a, "shop");
+        budget.reset();
+        CHECK(budget.added() == 0 && budget.names() == 0 && budget.refused_count() == 0 && budget.allow("models/c.mdl", -1, false));
+        CHECK(std::string(describe(SceneResult::model_limit)).find("768 of 1024") != std::string::npos);
+    }
+    {
+        // Body groups from the file (scene_bodygroups no longer loads the model).
+        std::vector<unsigned char> mdl(0x400, 0);
+        auto put = [&](std::size_t at, std::int32_t v) { std::memcpy(&mdl[at], &v, 4); };
+        std::memcpy(&mdl[0], "IDST", 4);
+        put(4, 2531);
+        put(0x8C, 0x400);       // length
+        put(0x138, 3);          // skin families
+        put(0x140, 2);          // body parts
+        put(0x144, 0x200);      // their table, 16 bytes each: name offset (from the entry), count, base
+        put(0x200, 0x100); put(0x204, 2); put(0x208, 1);
+        put(0x210, 0x0F8); put(0x214, 4); put(0x218, 2);
+        std::memcpy(&mdl[0x300], "body", 5);
+        std::memcpy(&mdl[0x308], "head", 5);
+        std::vector<SceneBodyGroup> groups;
+        int skins = 0;
+        CHECK(studio_body_groups(mdl.data(), mdl.size(), groups, skins) && skins == 3 && groups.size() == 2 && groups[0].name == "body" &&
+              groups[0].count == 2 && groups[1].name == "head" && groups[1].count == 4);
+        // A name at the very end of the data is read without running past it.
+        put(0x210, 0x400 - 0x210 - 2); mdl[0x3FE] = 'x'; mdl[0x3FF] = 'y';
+        CHECK(studio_body_groups(mdl.data(), mdl.size(), groups, skins) && groups.size() == 2 && groups[1].name == "xy");
+        put(0x8C, 0x401); // the length past the file
+        CHECK(!studio_body_groups(mdl.data(), mdl.size(), groups, skins) && groups.empty() && skins == 0);
+        put(0x8C, 0x400);
+        put(0x140, 40); // the table runs past the length
+        CHECK(!studio_body_groups(mdl.data(), mdl.size(), groups, skins));
+        put(0x140, 2);
+        mdl[0] = 'X';
+        CHECK(!studio_body_groups(mdl.data(), mdl.size(), groups, skins) && !studio_body_groups(mdl.data(), 0x100, groups, skins) &&
+              !studio_body_groups(nullptr, 0, groups, skins));
+    }
+
+    SECTION("scenes: the API without the game");
+    const char* reason = nullptr;
+    CHECK(!scenes_available(&reason) && reason && *reason);
+    CHECK(scene_set(a, "probe", 0.1f, 0.1f, 0.3f, 0.3f) == SceneResult::ok);
+    CHECK(hud_overlay().find(a, "probe") && hud_overlay().find(a, "probe")->kind == HudKind::scene && scene_store().find(a, "probe"));
+    CHECK(scene_set(a, "probe", 0.1f, 0.1f, 2.0f, 0.3f) == SceneResult::invalid);
+    const GameFileFunctions fns = {scenefs::open, scenefs::close, scenefs::read, scenefs::size, scenefs::find_first, scenefs::find_next, scenefs::find_close};
+    set_game_file_functions(&fns, GetCurrentThreadId());
+    CHECK(scene_model(a, "probe", "pick", "models/weapons/lockpicks/world/missing.mdl", nullptr, nullptr, 1) == SceneResult::missing_model);
+    CHECK(scene_model(a, "probe", "pick", "models/props/not_a_model.mdl", nullptr, nullptr, 1) == SceneResult::not_studio);
+    CHECK(scene_store().object(a, "probe", "pick") == nullptr); // nothing changed
+    CHECK(scene_model(a, "probe", "pick", "models/weapons/lockpicks/world/w_lockpicks.mdl", at, nullptr, 1) == SceneResult::ok);
+    CHECK(scene_store().object(a, "probe", "pick") && !scene_store().object(a, "probe", "pick")->native); // stored; the engine side waits
+    CHECK(scene_model(a, "nope", "pick", "models/weapons/lockpicks/world/w_lockpicks.mdl", at, nullptr, 1) == SceneResult::no_scene);
+    set_game_file_functions(nullptr, 0);
+    CHECK(scene_animate(a, "probe", "pick", "idle", 1, -1, SceneLoop::loop) == SceneResult::ok); // resolved when drawn
+    float cycle = -1;
+    int sequence = 0;
+    std::string seq_name;
+    CHECK(scene_object_state(a, "probe", "pick", cycle, sequence, seq_name, finished) == SceneResult::ok && cycle == 0 && sequence == -1 && seq_name == "idle");
+    CHECK(scene_body_group(a, "probe", "pick", "body", 0) == SceneResult::unavailable);
+    std::vector<SceneSequence> sequences;
+    CHECK(scene_sequences("models/weapons/lockpicks/world/w_lockpicks.mdl", sequences) == SceneResult::unavailable && sequences.empty());
+    CHECK(scene_sequences("nope.txt", sequences) == SceneResult::invalid);
+    CHECK(scene_remove(a, "probe", "pick") == SceneResult::ok && scene_remove(a, "probe", "pick") == SceneResult::no_object);
+    CHECK(scene_remove(a, "probe", nullptr) == SceneResult::ok && !hud_overlay().find(a, "probe") && !scene_store().find(a, "probe"));
+    CHECK(scene_remove(a, "probe", nullptr) == SceneResult::no_scene);
+    CHECK(scene_set(a, "probe2", 0.1f, 0.1f, 0.3f, 0.3f) == SceneResult::ok);
+    hud_overlay().remove_owner(a); // a plugin unloads, Python restarts
+    scenes_tick();
+    CHECK(!scene_store().find(a, "probe2"));
+    std::size_t scene_n = 9, objects_n = 9, natives_n = 9;
+    scene_counts(scene_n, objects_n, natives_n);
+    CHECK(scene_n == 0 && objects_n == 0 && natives_n == 0);
+    scenes_engine_restart(); // nothing to drop: no crash
+    scenes_client_shutdown();
+
+    SECTION("scenes: light from the world");
+    {
+        auto close_to = [](float x, float y) { return std::fabs(x - y) < 1e-3f; };
+        SceneWorldTurn turn = SceneWorldTurn::world;
+        CHECK(parse_scene_turn(nullptr, turn) && turn == SceneWorldTurn::view && parse_scene_turn("World", turn) && turn == SceneWorldTurn::world);
+        CHECK(parse_scene_turn("", turn) && turn == SceneWorldTurn::view && !parse_scene_turn("camera", turn));
+        CHECK(std::string(scene_turn_name(SceneWorldTurn::world)) == "world" && std::string(scene_turn_name(SceneWorldTurn::view)) == "view");
+        CHECK(valid_world_light(1, 1, 10) && valid_world_light(0, 0, 1) && valid_world_light(1, 16, 60));
+        CHECK(!valid_world_light(1.1f, 1, 10) && !valid_world_light(-0.1f, 1, 10) && !valid_world_light(1, 17, 10) && !valid_world_light(1, 1, 0.5f) &&
+              !valid_world_light(1, 1, 61) && !valid_world_light(std::numeric_limits<float>::quiet_NaN(), 1, 10));
+        const float x_axis[3] = {1, 0, 0};
+        float v[3];
+        turn_about_z(x_axis, 90, v);
+        CHECK(close_to(v[0], 0) && close_to(v[1], 1) && close_to(v[2], 0)); // yaw 90: +X turns to +Y, as Source's yaw
+        // A cube lit only from +X (red): turned 90 degrees the light comes from +Y, 180 from -X, 45
+        // half from +X and half from +Y; up and down stay.
+        float cube[6][3] = {}, out[6][3];
+        cube[0][0] = 1; cube[4][2] = 0.5f;
+        turn_cube(cube, 90, out);
+        CHECK(close_to(out[2][0], 1) && close_to(out[0][0], 0) && close_to(out[1][0], 0) && close_to(out[3][0], 0) && close_to(out[4][2], 0.5f) && close_to(out[5][2], 0));
+        turn_cube(cube, 180, out);
+        CHECK(close_to(out[1][0], 1) && close_to(out[0][0], 0));
+        turn_cube(cube, 45, out);
+        CHECK(close_to(out[0][0], 0.5f) && close_to(out[2][0], 0.5f) && close_to(out[1][0], 0) && close_to(out[3][0], 0));
+        turn_cube(cube, 0, out);
+        CHECK(std::memcmp(out, cube, sizeof(cube)) == 0 || (close_to(out[0][0], 1) && close_to(out[4][2], 0.5f)));
+        std::memcpy(out, cube, sizeof(cube));
+        turn_cube(out, 90, out); // in place
+        CHECK(close_to(out[2][0], 1) && close_to(out[0][0], 0));
+        // A world cube (or total) added to the scene's: turned and scaled, the rest kept.
+        float sum[6][3] = {};
+        sum[2][1] = 0.25f;
+        add_turned_cube(sum, cube, 90, 2.0f);
+        CHECK(close_to(sum[2][0], 2) && close_to(sum[2][1], 0.25f) && close_to(sum[0][0], 0) && close_to(sum[4][2], 1));
+        add_turned_cube(sum, cube, 0, 0.0f); // strength 0: unchanged
+        CHECK(close_to(sum[2][0], 2) && close_to(sum[0][0], 0));
+        // The cube drawn follows the samples smoothly.
+        float follow[6][3] = {}, target[6][3];
+        for (auto& side : target) for (float& c : side) c = 1;
+        follow_cube(follow, target, 0.0, 0.15f);
+        CHECK(follow[0][0] == 0);
+        follow_cube(follow, target, 0.15, 0.15f);
+        CHECK(close_to(follow[0][0], 1.0f - std::exp(-1.0f)) && close_to(follow[5][2], follow[0][0]));
+        follow_cube(follow, target, 0.01, 0.0f);
+        CHECK(follow[3][1] == 1);
+        // Brightness: the cube's average and each light at its distance; a sky light in full.
+        float lights[3][22] = {};
+        const int point_type = 1, sky_type = 3, other_type = 5;
+        lights[0][0] = 100; lights[0][3] = lights[0][4] = lights[0][5] = 1; lights[0][18] = 0.0004f; // 1 / (0.0004 * 100^2) = 1/4
+        std::memcpy(&lights[0][10], &point_type, 4);
+        lights[1][3] = lights[1][4] = lights[1][5] = 0.5f;
+        std::memcpy(&lights[1][10], &sky_type, 4);
+        std::memcpy(&lights[2][10], &other_type, 4);
+        lights[2][3] = 9;
+        CHECK(close_to(world_brightness(target, nullptr, 0), 1.0f));
+        CHECK(close_to(world_brightness(target, lights, 1), 1.25f) && close_to(world_brightness(target, lights, 3), 1.75f));
+        float dark[6][3] = {};
+        CHECK(world_brightness(dark, nullptr, 0) == 0);
+        // A world light moved into the scene: turned, at the anchor, scaled; radius 0 reaches.
+        float scene_light[22];
+        lights[0][6] = 1; lights[0][3] = lights[0][4] = lights[0][5] = 2;
+        const float anchor[3] = {1, 2, 3};
+        CHECK(world_light_in_scene(lights[0], anchor, 90, 0.5f, scene_light));
+        int type = -1;
+        std::memcpy(&type, &scene_light[10], 4);
+        CHECK(type == 1 && close_to(scene_light[0], 1) && close_to(scene_light[1], 102) && close_to(scene_light[2], 3) && close_to(scene_light[3], 1) &&
+              close_to(scene_light[7], 1) && close_to(scene_light[15], 612) && close_to(scene_light[18], 0.0004f));
+        lights[0][15] = 300; // a radius of its own stays
+        CHECK(world_light_in_scene(lights[0], anchor, 0, 1, scene_light) && scene_light[15] == 300 && close_to(scene_light[0], 101));
+        // The sky shining down becomes a far point light above the anchor without falloff.
+        lights[1][8] = -1;
+        CHECK(world_light_in_scene(lights[1], anchor, 30, 2, scene_light));
+        std::memcpy(&type, &scene_light[10], 4);
+        CHECK(type == 1 && close_to(scene_light[0], 1) && close_to(scene_light[1], 2) && close_to(scene_light[2], 3 + 4096) && close_to(scene_light[3], 1) &&
+              scene_light[16] == 1 && scene_light[17] == 0 && scene_light[18] == 0 && scene_light[15] > 4096);
+        CHECK(!world_light_in_scene(lights[2], anchor, 0, 1, scene_light)); // another kind: not used
+        lights[0][1] = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!world_light_in_scene(lights[0], anchor, 0, 1, scene_light));
+
+        // The store: unset is off; a new spot drops the sample, other values keep it.
+        SceneStore ws;
+        CHECK(ws.set_world_light(5, "w", SceneWorldSource::player, 0, nullptr, 1, 1, 10, SceneWorldTurn::view) == SceneResult::no_scene);
+        Scene* sc = ws.add(5, "w");
+        CHECK(sc && sc->world.source == SceneWorldSource::off && !sc->world.active && sc->world.mix == 1 && sc->world.rate == 10);
+        CHECK(ws.set_world_light(5, "w", SceneWorldSource::player, 0, nullptr, 1.5f, 1, 10, SceneWorldTurn::view) == SceneResult::invalid);
+        CHECK(ws.set_world_light(5, "w", SceneWorldSource::player, 0, nullptr, 1, 1, 100, SceneWorldTurn::view) == SceneResult::invalid);
+        CHECK(ws.set_world_light(5, "w", SceneWorldSource::entity, 0, nullptr, 1, 1, 10, SceneWorldTurn::view) == SceneResult::invalid);
+        CHECK(ws.set_world_light(5, "w", SceneWorldSource::point, 0, nullptr, 1, 1, 10, SceneWorldTurn::view) == SceneResult::invalid);
+        CHECK(ws.set_world_light(5, "w", SceneWorldSource::point, 0, far_away, 1, 1, 10, SceneWorldTurn::view) == SceneResult::invalid);
+        CHECK(ws.set_world_light(5, "w", static_cast<SceneWorldSource>(7), 0, nullptr, 1, 1, 10, SceneWorldTurn::view) == SceneResult::invalid);
+        CHECK(sc->world.source == SceneWorldSource::off); // nothing changed by a refusal
+        CHECK(ws.set_world_light(5, "w", SceneWorldSource::player, 0, nullptr, 0.7f, 2, 5, SceneWorldTurn::world) == SceneResult::ok);
+        CHECK(sc->world.source == SceneWorldSource::player && sc->world.mix == 0.7f && sc->world.scale == 2 && sc->world.rate == 5 &&
+              sc->world.turn == SceneWorldTurn::world);
+        sc->world.active = true; sc->world.sampled = 99; sc->world.light_count = 2; // as after a sample
+        CHECK(ws.set_world_light(5, "w", SceneWorldSource::player, 0, nullptr, 0.3f, 1, 10, SceneWorldTurn::view) == SceneResult::ok);
+        CHECK(sc->world.active && sc->world.sampled == 99 && sc->world.mix == 0.3f && sc->world.turn == SceneWorldTurn::view);
+        CHECK(ws.set_world_light(5, "w", SceneWorldSource::entity, 1234, nullptr, 1, 1, 10, SceneWorldTurn::view) == SceneResult::ok);
+        CHECK(!sc->world.active && sc->world.sampled == 0 && sc->world.light_count == 0 && sc->world.entity == 1234);
+        CHECK(ws.set_world_light(5, "w", SceneWorldSource::point, 0, at, 1, 1, 10, SceneWorldTurn::view) == SceneResult::ok);
+        CHECK(sc->world.source == SceneWorldSource::point && sc->world.entity == 0 && sc->world.point[2] == 3);
+        sc->world.active = true;
+        CHECK(ws.set_world_light(5, "w", SceneWorldSource::point, 0, sc->world.point, 0.5f, 1, 10, SceneWorldTurn::view) == SceneResult::ok &&
+              sc->world.active && sc->world.point[1] == 2); // the same point (even its own array): kept
+        CHECK(ws.set_world_light(5, "w", SceneWorldSource::point, 0, turned, 0.5f, 1, 10, SceneWorldTurn::view) == SceneResult::ok && !sc->world.active);
+        CHECK(ws.set_world_light(5, "w", SceneWorldSource::off, 0, nullptr, 0, 0, 0, SceneWorldTurn::view) == SceneResult::ok);
+        CHECK(sc->world.source == SceneWorldSource::off && sc->world.mix == 1 && sc->world.rate == 10);
+        // Offline the engine side is not there: the feature says so, scenes are not affected.
+        const char* why = nullptr;
+        CHECK(!scene_world_light_available(&why) && why && *why);
+    }
+
+    SECTION("scenes: plugin API layout");
+    CHECK(offsetof(BLSE_HostAPI, scene_set) == offsetof(BLSE_HostAPI, add_anim_event_filter) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_camera) == offsetof(BLSE_HostAPI, scene_set) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_projection) == offsetof(BLSE_HostAPI, scene_camera) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_light) == offsetof(BLSE_HostAPI, scene_projection) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_color) == offsetof(BLSE_HostAPI, scene_light) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_model) == offsetof(BLSE_HostAPI, scene_color) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_animate) == offsetof(BLSE_HostAPI, scene_model) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_cycle) == offsetof(BLSE_HostAPI, scene_animate) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_state) == offsetof(BLSE_HostAPI, scene_cycle) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_skin) == offsetof(BLSE_HostAPI, scene_state) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_body_group) == offsetof(BLSE_HostAPI, scene_skin) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_visible) == offsetof(BLSE_HostAPI, scene_body_group) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_remove) == offsetof(BLSE_HostAPI, scene_visible) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_sequences) == offsetof(BLSE_HostAPI, scene_remove) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_available) == offsetof(BLSE_HostAPI, scene_sequences) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_world_light) == offsetof(BLSE_HostAPI, scene_available) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, scene_world_light_state) == offsetof(BLSE_HostAPI, scene_world_light) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, fx_start) == offsetof(BLSE_HostAPI, scene_world_light_state) + sizeof(void*));
+    CHECK(sizeof(BLSE_SceneWorldLightState) == 252 && offsetof(BLSE_SceneWorldLightState, cube) == 32 &&
+          offsetof(BLSE_SceneWorldLightState, lights) == 104 && offsetof(BLSE_SceneWorldLightState, point) == 112 &&
+          offsetof(BLSE_SceneWorldLightState, status) == 124);
+    CHECK(BLSE_SCENE_WORLD_OFF == static_cast<int>(SceneWorldSource::off) && BLSE_SCENE_WORLD_PLAYER == static_cast<int>(SceneWorldSource::player) &&
+          BLSE_SCENE_WORLD_ENTITY == static_cast<int>(SceneWorldSource::entity) && BLSE_SCENE_WORLD_POINT == static_cast<int>(SceneWorldSource::point) &&
+          BLSE_SCENE_TURN_VIEW == static_cast<int>(SceneWorldTurn::view) && BLSE_SCENE_TURN_WORLD == static_cast<int>(SceneWorldTurn::world));
+    CHECK(sizeof(BLSE_SceneState) == 236 && offsetof(BLSE_SceneState, name) == 44 && offsetof(BLSE_SceneState, model) == 108);
+    CHECK(BLSE_SCENE_MODEL == static_cast<int>(SceneLoop::model) && BLSE_SCENE_LOOP == static_cast<int>(SceneLoop::loop) &&
+          BLSE_SCENE_HOLD == static_cast<int>(SceneLoop::hold));
+
+    SECTION("effects: plugin API layout and the API without the game");
+    CHECK(offsetof(BLSE_HostAPI, fx_move) == offsetof(BLSE_HostAPI, fx_start) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, fx_options) == offsetof(BLSE_HostAPI, fx_move) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, fx_stop) == offsetof(BLSE_HostAPI, fx_options) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, fx_list) == offsetof(BLSE_HostAPI, fx_stop) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, precache_particle) == offsetof(BLSE_HostAPI, fx_list) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, view_model) == offsetof(BLSE_HostAPI, precache_particle) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, screen_effect) == offsetof(BLSE_HostAPI, view_model) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, screen_effect_alpha) == offsetof(BLSE_HostAPI, screen_effect) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, fx_available) == offsetof(BLSE_HostAPI, screen_effect_alpha) + sizeof(void*));
+    // 0.7: skill attempts and the cursor pointer come after the effects.
+    CHECK(offsetof(BLSE_HostAPI, take_skill_attempts) == offsetof(BLSE_HostAPI, fx_available) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, skill_info) == offsetof(BLSE_HostAPI, take_skill_attempts) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, skill_result) == offsetof(BLSE_HostAPI, skill_info) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_cursor_pointer) == offsetof(BLSE_HostAPI, skill_result) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, time_scale) == offsetof(BLSE_HostAPI, hud_cursor_pointer) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, time_scale_current) == offsetof(BLSE_HostAPI, time_scale) + sizeof(void*));
+    // 0.7: the camera hold in first person and hiding the game's HUD come after the game speed.
+    CHECK(offsetof(BLSE_HostAPI, camera_override_ex) == offsetof(BLSE_HostAPI, time_scale_current) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hide_game_hud) == offsetof(BLSE_HostAPI, camera_override_ex) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, game_hud_hidden) == offsetof(BLSE_HostAPI, hide_game_hud) + sizeof(void*) &&
+          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, game_hud_hidden) + sizeof(void*));
+    CHECK(BLSE_CAMERA_KEEP_MODE == 1);
+    CHECK(sizeof(BLSE_SkillInfo) == 40 + 64 + 128 + 128 + 128 + 64 && offsetof(BLSE_SkillInfo, classname) == 40 &&
+          offsetof(BLSE_SkillInfo, taken_by) == 40 + 64 + 128 + 128 + 128);
+    CHECK(sizeof(BLSE_FxPlace) == 48 && offsetof(BLSE_FxPlace, entity) == 32 && offsetof(BLSE_FxPlace, screen) == 44);
+    CHECK(sizeof(BLSE_FxOptions) == 36 && offsetof(BLSE_FxOptions, rgb) == 20 && offsetof(BLSE_FxOptions, life) == 28 &&
+          offsetof(BLSE_FxOptions, until_death) == 32);
+    CHECK(BLSE_FX_WORLD == static_cast<int>(FxPlaceKind::world) && BLSE_FX_SCREEN == static_cast<int>(FxPlaceKind::screen) &&
+          BLSE_FX_TREE_COLORS == static_cast<int>(FxAttach::tree_colors) && BLSE_FX_RANDOM == static_cast<int>(FxScreen::random));
+    {
+        // No game: nothing is made, nothing crashes, and the reasons say why.
+        const char* why = nullptr;
+        CHECK(!fx_available(FxPlaceKind::world, &why) && why && *why);
+        CHECK(!fx_available(FxPlaceKind::screen, &why) && why && *why);
+        CHECK(fx_precache("fire") != FxResult::ok);
+        CHECK(fx_precache(" bad") == FxResult::invalid);
+        CHECK(fx_view_model(0) == 0 && fx_view_model(5) == 0);
+        FxPlace p;
+        CHECK(fx_manager().start(1, "w", "fire", p, FxOptions()) == FxResult::unavailable);
+        CHECK(screen_overlay_set(1, "o", "effects/redvision", 1, 0, 0, 0xFFFFFF, frame_full, 0) == OverlayResult::unavailable);
+        CHECK(screen_overlay_set(1, "o", "../x", 1, 0, 0, 0xFFFFFF, frame_full, 0) == OverlayResult::invalid);
+        CHECK(screen_overlay_set(1, "o", "effects/redvision", 1, 0.5f, 0, 0xFFFFFF, frame_full, 0) == OverlayResult::invalid); // blur is a radius
+        CHECK(screen_overlay_set(1, "o", "effects/redvision", 1, 0, 0, 0xFFFFFF, 3, 0) == OverlayResult::invalid);
+        CHECK(BLSE_FX_FRAME_NONE == frame_none && BLSE_FX_FRAME_FULL == frame_full && BLSE_FX_FRAME_DELAY == frame_delay);
+        CHECK(!screen_overlay_remove(1, "o") && screen_overlay_ids(1).empty());
+        fx_remove_owner(1);
+        fx_engine_restart(); // forgets the material system and every overlay's material (no game: nothing to touch)
+        CHECK(!screen_overlays_available() && screen_overlay_ids(1).empty());
+    }
+    {
+        // Engine Fixes hooks client.dll's particle simulate (0x100af150) through hook_function at the first
+        // level load: BLSE's byte checks accept a function whose start another plugin hooked through BLSE
+        // (the recorded original bytes stand in for the jump), and nothing else.
+        static unsigned char hooked[16] = {0x83, 0xEC, 0x44, 0x53, 0x56, 0x8B, 0xF1, 0x57, 0xC6, 0x44, 0x24, 0x0F, 0x00, 0x8B, 0x46, 0x0C};
+        unsigned char expected[16];
+        std::memcpy(expected, hooked, sizeof(hooked));
+        CHECK(code_or_recorded_hook(hooked, expected, nullptr, sizeof(hooked)));
+        hooked[0] = 0xE9; hooked[1] = 0x11; hooked[2] = 0x22; hooked[3] = 0x33; hooked[4] = 0x44; // a plugin's jump
+        CHECK(!code_or_recorded_hook(hooked, expected, nullptr, sizeof(hooked)));        // not recorded: refused
+        Patch hook;
+        hook.address = reinterpret_cast<std::uintptr_t>(hooked);
+        hook.size = 5;
+        hook.owner = 4242;
+        hook.kind = PatchKind::inline_hook;
+        hook.label = "engine_fixes";
+        hook.original.assign(expected, expected + 5);
+        CHECK(patch_registry().claim(hook));
+        CHECK(code_or_recorded_hook(hooked, expected, nullptr, sizeof(hooked)));         // recorded: accepted
+        CHECK(code_or_recorded_hook(hooked + 5, expected + 5, nullptr, 11));           // a range after the hook
+        const unsigned char masked[16] = {0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        CHECK(code_or_recorded_hook(hooked, expected, masked, sizeof(hooked)));
+        hooked[9] = 0x00;                                                             // a changed byte after the prefix
+        CHECK(!code_or_recorded_hook(hooked, expected, nullptr, sizeof(hooked)));
+        hooked[9] = 0x44;
+        Patch other = hook;                                                          // no original bytes: not trusted
+        CHECK(patch_registry().release(hook.address, hook.owner));
+        other.original.clear();
+        CHECK(patch_registry().claim(other));
+        CHECK(!code_or_recorded_hook(hooked, expected, nullptr, sizeof(hooked)));
+        CHECK(patch_registry().release(other.address, other.owner));
+        CHECK(!code_or_recorded_hook(nullptr, expected, nullptr, 4) && !code_or_recorded_hook(hooked, expected, nullptr, 300));
+        // a record whose address is in no loaded module (its DLL was unloaded; another one may
+        // be loaded there) is not trusted.
+        std::vector<unsigned char> heap(hooked, hooked + sizeof(hooked));
+        Patch stale = hook;
+        stale.address = reinterpret_cast<std::uintptr_t>(heap.data());
+        CHECK(patch_registry().claim(stale));
+        CHECK(!code_or_recorded_hook(heap.data(), expected, nullptr, sizeof(hooked)));
+        unsigned char copy[16];
+        std::memcpy(copy, heap.data(), sizeof(copy));
+        CHECK(patch_registry().restore_original(stale.address, copy, sizeof(copy)) == 0);
+        CHECK(patch_registry().release(stale.address, stale.owner));
+    }
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0); // a crash must not swallow the output
     test_message_bus();
@@ -5368,6 +6444,7 @@ int main() {
     test_model_anims();
     test_item_classes();
     test_outfits();
+    test_scenes();
     test_json_limits();
     test_menus_camera_sound();
     test_input();

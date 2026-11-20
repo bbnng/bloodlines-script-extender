@@ -209,5 +209,3 @@ You can do much more with folders and text files alone:
 | New guns, blood packs and other items | [New items and weapons](python/items.md#new-items-and-weapons) |
 
 When you want things to **happen** (react when the player enters a level, kills someone, picks something up; show text on screen; add console commands), you need a small Python script. [Getting started with Python mods](python/getting-started.md) starts from zero.
-
-A complete example mod folder is `examples/mods/blse_sample` (in the release zip: `SDK/examples/mods/blse_sample`).

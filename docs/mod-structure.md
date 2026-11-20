@@ -27,12 +27,12 @@ Vampire The Masquerade - Bloodlines/   The game folder: the one with Vampire.exe
                         blse/           What BLSE reads: scripts, plugins, merges, new items
                             scripts/    The mod's Python scripts (.py)
                                 my_mod.py
-                    sprint/             The Sprint download: a mod that is one plugin
+                    other_mod/          A mod that is one native plugin
                         mod.ini         Its name and version
-                        sprint.ini      Its settings, which you can edit (the mod writes it)
+                        other_mod.ini   Its settings, which players can edit
                         blse/
                             plugins/    The mod's native plugins (.dll)
-                                sprint.dll
+                                other_mod.dll
                 translations/           Mods' texts in other languages
                     sprint_english.txt
                     sprint_german.txt

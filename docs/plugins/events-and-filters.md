@@ -102,7 +102,7 @@ Topic `BLSE_MSG_LEVEL_SHUTDOWN`. Published just before the current level ends (e
 
 ### blse.level_change
 
-Topic `BLSE_MSG_LEVEL_CHANGE` (b0.5.48). A level change was asked for (a door or exit, a taxi, a script); it happens on a later frame, before `blse.level_shutdown`. Payload: the map, the landmark (`""` if none). Delivered to native subscribers at once, to Python at the next safe point (still before the change). A companion mod uses it to decide who goes along.
+Topic `BLSE_MSG_LEVEL_CHANGE` (b0.5.48). A level change was asked for (a door or exit, a taxi, a script); it happens on a later frame, before `blse.level_shutdown`. Payload: the map, the landmark (`""` if none). Delivered to native subscribers at once, to Python at the next safe point (still before the change). A companion mod uses it to decide who goes along. Only changes that reach the engine are published, once each (BLSE hooks engine.dll's ChangeLevel at its entry, so a mod that hooks the interface slot, like CaineWorld, which delays walk-throughs until its fade ends and drops repeats, comes first).
 
 ### blse.game_frame
 
@@ -136,6 +136,8 @@ Listed under [Saving, loading and player targets](#saving-loading-and-player-tar
 ### blse.engine_restart
 
 Topic `BLSE_MSG_ENGINE_RESTART`. Published after the game restarted its engine in-process (the console command `_restart` does this). Payload: a `uint32_t` restart number (1, 2, ...), 4 bytes in the machine's byte order (not text). Python state from before the restart is gone; plugins keep theirs.
+
+The game loaded some of its DLLs again: `vampire.dll` always (already loaded when this message comes) and `client.dll` (loaded after it), and with some launchers (the GOG `Vampire.exe`) also `engine.dll` and `filesystem_stdio.dll`, often at another address. Addresses, interfaces and hooks your plugin took from a DLL that was loaded again are gone: get them again (`GetModuleHandle`, `CreateInterface`) and hook again; do not call or read the old ones. BLSE does this for its own parts (mod folders, key input, console variables, sounds); `blse.log` says `engine restart: engine.dll loaded again (old -> new)` when it happened. When engine.dll was loaded again, BLSE's key functions (`key_state`, `press_key`) report "unavailable" and its sounds do not play in this handler; they work again once `client.dll` is loaded. Console variables already work here.
 
 ```c
 uint32_t number = 0;

@@ -531,6 +531,8 @@ static void BLSE_CALL on_state(const char *topic, const void *payload, size_t si
 
 Messages `BLSE_MSG_ANIM_STARTED`, `BLSE_MSG_ANIM_ENDED`, `BLSE_MSG_ANIM_CHOSEN` (delivered at once, inside the game's own code: the same restrictions). Behaviour as in [the Python reference](../python/animation.md).
 
+Since 0.7 (check `BLSE_HOST_HAS(host, add_anim_event_filter)`): rules also apply to gestures, melee attacks, knockback flights and the player's own animations; `add_animation_filter_ex` filters those too; `set_anim_event_rule`, `add_anim_event_filter` and `BLSE_MSG_ANIM_EVENT` see, block and change the events a model's sequences fire (footsteps, sounds, weapon events). See [add_animation_filter_ex](#add_animation_filter_ex) and [Model animation events](#model-animation-events).
+
 All animation functions: main thread, while a level runs; entities with a model (characters, props).
 
 ### list_sequences, lookup_sequence
@@ -597,10 +599,11 @@ A rule: when an NPC's AI picks a sequence for `activity`, use one of `sequences`
 
 When to use it: new idle animations for one NPC, a different walk for every cop.
 
-- `who`: `"*"` (every NPC), `"#<handle>"` (one entity), `"model:<part of the model path>"`, a classname or a targetname.
-- `activity`: a name such as `"ACT_WALK"`, or its number.
+- `who`: `"*"` (every NPC), `"#<handle>"` (one entity), `"model:<part of the model path>"`, a classname or a targetname. The player is matched only by its classname `"player"`, its name or its handle, never by `"*"` or `"model:"`.
+- `activity`: a name such as `"ACT_WALK"`, or its number. Since 0.7 a rule applies wherever the game picks a sequence for that activity: an NPC's activity change, a gesture (`AddGesture`), the melee attack a character makes, the next sequence of a knockback flight (`ACT_KNOCKBACK_FLYING_IDLE`, `_LAND`, `_WALL_HIT`, `_WALL_FALL`, `_WALL_LAND`) and the player's own animations (third person). See [the Python reference](../python/animation.md#where-rules-apply).
 - `sequences`: sequence names separated by commas or spaces; one is chosen at random each time (only those the model has). `NULL` or `""` removes the rule.
 - A plugin's rules end when it declines to load or is disabled after a crash. Returns 1 or 0.
+- Called from `BLSE_PluginLoad` (or a script's top), before BLSE's animation support has started: the rule is kept and applied a moment later, and the call returns 1. A rule naming an activity waits for the first level (the game registers the names then); a number applies at once. An unknown activity is then dropped with a line in `blse.log`. The same holds for `add_animation_filter(_ex)`, `set_anim_event_rule` and `add_anim_event_filter`.
 
 ```c
 /* every NPC named guard_1 idles with one of two sequences the mod added (add_model_animations) */
@@ -615,6 +618,75 @@ int add_animation_filter(void *context, BLSE_AnimationFilterFn filter, void *use
 ```
 
 Your function sees every pick after the rules and decides the sequence. (b0.5.49) Called with the entity's handle, the activity asked for, the activity after the game's weapon translation, and the sequence chosen so far; it returns the sequence number to use (return `sequence` to keep the choice; an invalid number also keeps it). It runs for every NPC's activity change: keep it fast, and do not start animations, spawn or remove entities in it. A crash disables the plugin. Returns 1, or 0 if `filter` is `NULL`.
+
+### add_animation_filter_ex
+
+```c
+#define BLSE_ANIM_PICK_ACTIVITY 0x01u  /* kind 0: an NPC's activity change (add_animation_filter's) */
+#define BLSE_ANIM_PICK_GESTURE  0x02u  /* kind 1: a gesture over the body (AddGesture) */
+#define BLSE_ANIM_PICK_MELEE    0x04u  /* kind 2: the melee attack a character makes */
+#define BLSE_ANIM_PICK_KNOCKBACK 0x08u /* kind 3: the next sequence of a knockback flight */
+#define BLSE_ANIM_PICK_PLAYER   0x10u  /* kind 4: the player's own animations */
+#define BLSE_ANIM_PICK_VIEWMODEL 0x20u /* kind 5: first person, the weapon's and the hands' view models */
+#define BLSE_ANIM_PICK_ALL      0x3fu
+typedef int (BLSE_CALL *BLSE_AnimationFilterExFn)(void *user, uint32_t entity, int activity, int translated, int sequence, int kind);
+int add_animation_filter_ex(void *context, BLSE_AnimationFilterExFn filter, void *user, unsigned kinds);
+```
+
+Like `add_animation_filter`, at every place in `kinds` (check `BLSE_HOST_HAS(host, add_animation_filter_ex)`). `kind` tells your function which one it is (the numbers in the comments above). `activity` and `translated` are the same number for gestures, melee attacks and knockback flights; for player combo follow-ups, `activity` is ACT_MELEE_ATTACK and `translated` names the weapon; for the player setter, `activity` is the activity the game asked for and `translated` the one it turned it into (by weapon, crouching). Return the sequence to use; `sequence`, -1 or an invalid number keeps the choice. For NPC melee attacks your function runs only when the game found an attack that can hit (the game checks the reach of each attack: a replacement with another reach may miss). Player swings at air and player by-name combo follow-ups also reach kind 2 when the game supplied a valid sequence. Same restrictions as `add_animation_filter` (inside the game's code: fast, no new animations or entities). Returns 1, or 0 if `filter` is `NULL`, `kinds` is 0 or has unknown bits, or none of the kinds is available on this game build (each is checked by its bytes; one that is not is logged and skipped).
+
+Kind 5, `BLSE_ANIM_PICK_VIEWMODEL` (0.7): what you see in first person, picked each time a weapon sends an animation (draw, idle, fire, reload, swing, holster). Your function is called twice per animation:
+
+- the weapon: `entity` is the weapon's handle (classname `item_w_...`; in first person its model is its `v_` model, and `sequence` is a number in that model); `activity` and `translated` are both the activity the weapon sent;
+- the clan hands: `entity` is the hands view model's handle (classname `viewmodel`); `activity` is the weapon's activity, `translated` the hands' own activity; `sequence` is a number in the hands model.
+
+The game's own choice is made first (the hands follow the weapon's random variant), then rules (only the first-person `who` forms `viewmodel`, `viewmodel:<text>`, `hands`, `hands:<text>`; see [Python: first person](../python/animation.md#first-person-the-weapon-and-the-hands)), then filters. A returned number must be below the model's count **and below 2048** (the view model's sequence is sent in 11 bits), else the choice is kept. The sequence's length sets the weapon's timing and its events (muzzle flash, sounds, reload completion) come with it. Both picks are hooked together or not at all: if the game's code differs, kind 5 is logged unavailable and the other kinds keep working.
+
+Kind 5 is hooked only when a first-person rule exists, a filter asks for this bit, or Python's `report_viewmodel_picks` is on. If first person is not available on a game build, a call asking only for `BLSE_ANIM_PICK_VIEWMODEL` returns 0, so ask for it in a call of its own when you want to know. `BLSE_MSG_ANIM_CHOSEN` reports kind-5 picks only while kind 5 is in use as above (same seven fields), so a plugin that only listens sees no first-person events by itself.
+
+```c
+/* the player swings the game's heavy attack every time it attacks with a melee weapon */
+static int BLSE_CALL heavy(void *user, uint32_t entity, int activity, int translated, int sequence, int kind) {
+    const BLSE_HostAPI *host = (const BLSE_HostAPI *)user;
+    if (kind == 2 && entity == player_handle) {          /* BLSE_ANIM_PICK_MELEE's kind */
+        int s = host->lookup_sequence(host->context, entity, "melee_heavy_1");
+        if (s >= 0) return s;
+    }
+    return sequence;
+}
+host->add_animation_filter_ex(host->context, heavy, (void *)host, BLSE_ANIM_PICK_MELEE);
+```
+
+(`melee_heavy_1` stands for a sequence name of your model: list them with `list_sequences`.)
+
+### Model animation events
+
+```c
+typedef struct BLSE_AnimEvent {
+    uint32_t struct_size;   /* sizeof(BLSE_AnimEvent), set by BLSE */
+    int event;              /* the event's number; a filter may change it */
+    float cycle;            /* where in the sequence it fires, 0..1 */
+    int sequence;           /* the sequence that fires it */
+    int layer;              /* -1 the entity's sequence, 0..3 a gesture layer */
+    char options[64];       /* its options text; a filter may change it (NUL-terminated) */
+} BLSE_AnimEvent;
+typedef int (BLSE_CALL *BLSE_AnimEventFilterFn)(void *user, uint32_t entity, BLSE_AnimEvent *event);
+int set_anim_event_rule(void *context, const char *who, int event, const char *action);
+int add_anim_event_filter(void *context, BLSE_AnimEventFilterFn filter, void *user);
+```
+
+A model's sequences fire events at points of their cycle: NPC footsteps (2050-2053), script events (1000-1010: the end of a scripted sequence, a named output it fires, sounds), weapon events (3000-3999) and VTMB's own (2070/2071 switch a physics chain, 4005 sets a sequence, 4100-4102 attach models). BLSE shows them to plugins before the game handles them. Only the server's events: numbers from 5000 up are the client's (its sounds, muzzle flashes, effects) and never reach the server, so they cannot be seen or blocked here. The player's footsteps come from the game's movement code, not from events. See [the Python reference](../python/animation.md#model-animation-events) for the event numbers and examples.
+
+- `set_anim_event_rule(context, who, event, action)`: when an entity matching `who` fires `event` (0 to 999999), `action` happens: `"block"` (the game does not handle it), `"<number>"` (handled as that event instead), `"<number> <options>"` (with these options too, at most 63 characters) or `"* <options>"` (the same event, these options). `who` as for `set_animation_rule`, but `"*"` and `"model:"` match every entity with a model, the player and props included. `NULL` or `""` removes the rule; a later rule for the same `who` and event replaces it; one entity's (`"#<handle>"`) ends with the level; a plugin's end when it is disabled. Returns 1, or 0 for an invalid action or event, or if the events cannot be hooked on this game build.
+- `add_anim_event_filter(context, filter, user)`: your function sees every event after the rules, with the entity's handle. Change `event->event` or `event->options` to change what the game handles; return 0 to block it. Runs inside the game's code: keep it fast, never start animations or spawn entities. A crash disables the plugin. Returns 1, or 0 as above.
+- Message `BLSE_MSG_ANIM_EVENT` (`blse.anim_event`): handle, classname, name, sequence number, sequence name, event number, options, cycle (`"0.500"`), and `kept`, `changed` or `blocked`. The number and options are the model's, before any change.
+- Nothing is hooked until the first rule, filter or subscriber. Events of gesture layers are seen too (`layer` 0 to 3) when that part of the game's code is as analyzed.
+
+```c
+/* a quiet NPC: Smith's footsteps (normal and heavy, left and right) make no sound */
+for (int e = 2050; e <= 2053; ++e)
+    host->set_anim_event_rule(host->context, "Smith", e, "block");
+```
 
 ### activity_id, activity_name
 
@@ -631,7 +703,8 @@ Topics `BLSE_MSG_ANIM_STARTED`, `BLSE_MSG_ANIM_ENDED`, `BLSE_MSG_ANIM_CHOSEN` (b
 
 - `blse.anim_started`: an entity's sequence was (re)started. Payload, seven fields: handle (decimal), classname, name, sequence number, sequence name, the sequence's activity name (`""` none), the previous sequence's name (`""` none).
 - `blse.anim_ended`: a sequence ended. The same first six fields, then `finished` (it reached its end) or `interrupted` (another sequence replaced it first). A looping sequence never finishes: it ends when another one replaces it.
-- `blse.anim_chosen`: an NPC's AI picked a sequence for an activity. Payload: handle, classname, name, the activity asked for, the activity after the game's translation, the sequence's name, and `1` if a rule or filter changed the game's choice (else `0`). Frequent: subscribe only while you need it.
+- `blse.anim_chosen`: an NPC's AI picked a sequence for an activity. Payload: handle, classname, name, the activity asked for, the activity after the game's translation, the sequence's name, and `1` if a rule or filter changed the game's choice (else `0`). Frequent: subscribe only while you need it. Since 0.7 also for gestures, melee attacks, knockback flights and the player (the same seven fields).
+- `blse.anim_event` (0.7): see [Model animation events](#model-animation-events).
 
 ### add_model_animations, model_animations
 
@@ -1084,6 +1157,16 @@ int camera_override(void *context, const float *origin, const float *angles);
 - `origin`, `angles`: the view to use; `NULL` keeps the game's for that one.
 - Both `NULL` ends *your plugin's* override (another plugin's stays). It also ends when the level ends or your plugin is disabled or unloaded.
 - Returns 1 or 0.
+- With a position, BLSE switches to third person meanwhile (the player's character is seen), and back afterwards.
+
+Since 0.7 (check `BLSE_HOST_HAS(host, camera_override_ex)`): `int camera_override_ex(void *context, const float *origin, const float *angles, int flags)`. Flags 0 is `camera_override`; `BLSE_CAMERA_KEEP_MODE` keeps the view mode the player has (no switch to third person): to hold the view still in first person while a full-screen interface is up, with no flash. In first person the character is not drawn, and the hands and weapon are drawn at the placed view. Unknown flags: 0.
+
+```c
+float eye[3], look[3];
+if (host->camera_view(host->context, eye, look) == 1)
+    host->camera_override_ex(host->context, eye, look, BLSE_CAMERA_KEEP_MODE);   /* hold the view */
+/* later */ host->camera_override_ex(host->context, NULL, NULL, 0);
+```
 
 ```c
 const float eye[3] = {0.0f, 0.0f, 512.0f}, down[3] = {90.0f, 0.0f, 0.0f};
@@ -1256,3 +1339,64 @@ Topic `BLSE_MSG_COMPANION`. Payload, five fields: what happened, the NPC's handl
 - `lost`: it died or was removed; it is no longer a companion.
 
 Delivered to native subscribers at once, to Python at the next safe point. For hits between companions and enemies see [`blse.hit`](events-and-filters.md#blsehit).
+
+## Lockpicking and other skill attempts
+
+(0.7. Check `BLSE_HOST_HAS(host, skill_result)`.) Replaces the game's timed lockpicking with your own (a minigame, an instant unlock, a tool of your mod's): door knobs, padlocks, container locks and electronic door locks. How it works, what stays the game's (the key, "need lockpicks", the Intrusion alert, `OnSkillAttemptBegin`) and the rules: [the Python reference](../python/world.md#lockpicking-and-other-skill-attempts). All three run on the main thread only.
+
+Why BLSE is needed for this: the timed attempt lives inside the player's own code (`BeginSkillAttempt`, a per-frame update, `EndSkillAttempt`), and the lock's state and its result handlers are inside the game's objects. Two lockpicking mods hooking it themselves would fight over the same attempt; BLSE gives each class to one owner.
+
+**`take_skill_attempts(context, classes)`**: takes the player's attempts on these classes, comma-separated (`"prop_doorknob, prop_padlock"`), `"*"` for every skill entity (all locks, and also computers, keypads and hacking panels, whose start opens the game's own screen), `NULL` or `""` to stop. Each call replaces your earlier one. When two mods take the same class, the one that took it first gets the attempts. Call it at load: the take-over is kept and applies once BLSE has hooked the game. Returns 1, 0 (a bad name, not the main thread; logged), -1 (not available on this game build). Your take-over ends when your plugin unloads or is disabled after a crash; an attempt you hold then ends as `"cancel"`.
+
+**`skill_info(context, entity, &info)`**: fills a `BLSE_SkillInfo` with the lock's state (`entity` its index or handle): `difficulty` (0-10 in the game's maps), `skill`, `roll` (below 3 = locked), `attempts`, `locked`, `requires_key`, `has_key` (the player carries the key named in `key`), `active` (the player's attempt is on it), `taken` and `taken_by` (`"python"` or a plugin's name), `classname`, `name`, `model`. Returns 1, 0 (not a lock), -1 (not available).
+
+**`skill_result(context, entity, result)`**: `"success"` (unlocked, `OnSkillSuccess`), `"fail"` (`OnSkillFail`), `"botch"` (`OnSkillBotch`), through the game's own handler with the player; or `"cancel"` (no result). Each ends the player's attempt on that lock if there is one. Returns 1, 0 (logged), -1.
+
+Events (`blse_api.h`): `BLSE_MSG_SKILL_ATTEMPT` (`blse.skill_attempt`): the player started an attempt on a lock a mod took. Payload, NUL-separated: handle, classname, targetname, model, skill type, difficulty, who holds it. `BLSE_MSG_SKILL_ATTEMPT_END` (`blse.skill_attempt_end`): handle and reason (`success`, `fail`, `botch`, `cancel`, `use` when the player pressed Use again, or `game` when the game ended it: damage, a cutscene, a level change, the lock could no longer be tried). Every subscriber gets every attempt, also those another mod holds: act only on yours (`taken_by` in `skill_info`, or the payload's last field, is your DLL's file name without `.dll`). The game refuses to save during an attempt; as a safety (a save would keep the player held still but not the attempt), end yours (`"cancel"`) on `BLSE_MSG_BEFORE_SAVE`. Delivered to native subscribers at once, to Python at the next safe point.
+
+```c
+static void BLSE_CALL on_attempt(const char *topic, const void *data, size_t size, void *user) {
+    BLSE_HostAPI *h = (BLSE_HostAPI *)user;
+    uint32_t entity = (uint32_t)strtoul((const char *)data, NULL, 10);
+    BLSE_SkillInfo info;
+    if (h->skill_info(h->context, entity, &info) != 1 || strcmp(info.taken_by, "my_lockpick") != 0)
+        return;                                           /* another mod's attempt (my_lockpick.dll is this plugin) */
+    if (info.difficulty <= 5)
+        h->skill_result(h->context, entity, "success");   /* easy locks open at once */
+    else
+        h->skill_result(h->context, entity, "cancel");
+}
+/* in BLSE_PluginLoad: */
+if (BLSE_HOST_HAS(host, skill_result) && host->take_skill_attempts(host->context, "prop_doorknob") == 1)
+    host->subscribe(host->context, BLSE_MSG_SKILL_ATTEMPT, on_attempt, (void *)host);
+```
+
+## Game speed
+
+(0.7. Check `BLSE_HOST_HAS(host, time_scale_current)`.) Slows the whole game down or nearly stops it: slow motion, or a still world while your minigame is open. What slows (everything the game simulates) and what keeps real speed (the HUD overlay, 3D scenes, sounds, BLSE's events): [the Python reference](../python/world.md#game-speed).
+
+Why BLSE is needed for this: the engine has one speed setting (`host_timescale`). Two mods setting it themselves would overwrite each other, and a mod that forgets one way out (damage, a quickload, a crash) would leave the game slowed for good. BLSE keeps one request per mod, applies the slowest, and drops requests by itself.
+
+**`time_scale(context, scale)`**: asks for a speed for your plugin: `0.3f` slow motion, `0.001f` nearly stopped (the smallest; the engine ignores 0), up to `10.0f`; `1.0f` ends your request. The slowest request of all mods applies; when none is left, the speed from before the first one is set again. Your request ends by itself at every level end (a level change, loading a save) and when your plugin is unloaded or crashes. Main thread only. Returns 1, or 0 if refused (logged: outside 0.001-10, not on the main thread, no game running).
+
+**`time_scale_current(context)`**: the speed the game runs at now, as a `float` (1.0 if it cannot be read).
+
+A lockpicking screen that stops the world while it is open, if the player's settings ask for it:
+
+```c
+static int g_stop_time = 1; /* from your mod's ini */
+
+static void open_lock_screen(const BLSE_HostAPI *host) {
+    if (g_stop_time && BLSE_HOST_HAS(host, time_scale_current))
+        host->time_scale(host->context, 0.001f);
+    /* ... show the screen ... */
+}
+
+static void close_lock_screen(const BLSE_HostAPI *host) {
+    if (BLSE_HOST_HAS(host, time_scale_current))
+        host->time_scale(host->context, 1.0f); /* ends the request; other mods' requests still apply */
+    /* ... hide the screen ... */
+}
+```
+
+Close the screen (and end the request) on every `BLSE_MSG_SKILL_ATTEMPT_END`; a level end ends the request anyway.

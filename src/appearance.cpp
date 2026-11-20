@@ -1343,6 +1343,8 @@ bool install_eye_drawing(const char** reason) {
     return true;
 }
 
+const void* appearance_original_draw_model() { return reinterpret_cast<const void*>(draw_model_original); }
+
 bool install_material_drawing(void* engine_dll, void* client_dll, const char** reason) {
     if (reason) *reason = "";
     client_hooked = false;
@@ -1376,7 +1378,7 @@ bool install_material_drawing(void* engine_dll, void* client_dll, const char** r
         studio_render = reinterpret_cast<void* const*>(engine + rva_studio_render);
         void* replacement = reinterpret_cast<void*>(&hook_draw_model);
         if (!write_protected(&vtable[slot_draw_model], &replacement, sizeof(replacement))) return fail("could not change engine.dll's model drawing");
-        claim_internal_patch(&vtable[slot_draw_model], sizeof(void*), PatchKind::pointer, "per-entity materials");
+        claim_internal_patch(&vtable[slot_draw_model], sizeof(void*), PatchKind::pointer, "per-entity materials", &now);
     }
     engine_patched = true;
     // client.dll: which entity is drawn (again after every engine restart).

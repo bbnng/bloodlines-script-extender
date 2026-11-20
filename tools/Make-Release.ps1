@@ -2,8 +2,8 @@
 .SYNOPSIS
   Builds BLSE (with all offline tests) and packages a release zip in build\release.
 
-  The package contains only BLSE's own files: the runtime, the plugin SDK (header, example plugins,
-  scripts and mod folders as sources) and the public documentation. It installs no mods. No game
+  The package contains only BLSE's own files: the runtime, the plugin SDK (the header and example
+  plugins as sources) and the public documentation. It installs no mods. No game
   files, test fixtures or development notes.
 #>
 param([switch]$SkipBuild)
@@ -41,13 +41,7 @@ Set-Content -LiteralPath (Join-Path $stage 'Bin\loader\blse\mods\put mod folders
     'the order (a later line wins). Delete a folder to remove that mod.',
     'Only install plugins you trust: they run with the same rights as the game.')
 
-# The package installs no mods: the example mods are source in the SDK only (the Companion and
-# Sprint mods are released as separate downloads, tools\Make-DemoMods.ps1).
-# Example mod folders (whereami, killcount, companion, sprint, blse_sample, guardtalk): SDK examples.
-foreach ($file in Get-ChildItem -Recurse -File examples\mods) {
-    $relative = $file.FullName.Substring((Resolve-Path examples\mods).Path.Length + 1)
-    Put "examples\mods\$relative" "SDK\examples\mods\$relative"
-}
+# The package installs no mods and ships no example mods.
 
 # SDK
 Put 'include\blse_api.h' 'SDK\include\blse_api.h'
@@ -59,10 +53,6 @@ Set-Content -LiteralPath (Join-Path $stage 'SDK\README.txt') -Encoding ascii -Va
     'examples\*.cpp       Small native plugins. Build one from an x86 Visual Studio command prompt:',
     '                       cl /nologo /EHsc /LD /MT /Iinclude examples\hello_plugin.cpp /Fehello.dll',
     '                     and put the DLL in Bin\loader\blse\mods\<your mod>\blse\plugins.',
-    'examples\mods\       Mod folders (copy one to Bin\loader\blse\mods). whereami, killcount, companion',
-    '                     and sprint: Python mods (blse\scripts). blse_sample: a new file, a merge, a map',
-    '                     entity patch, a BLSE script and a game Python module. guardtalk: a',
-    '                     conversation, a reply in an existing one and a journal quest.',
 
     '',
     'Documentation is in the docs folder of this package: docs\README.md is the index.')
@@ -72,6 +62,7 @@ Set-Content -LiteralPath (Join-Path $stage 'SDK\README.txt') -Encoding ascii -Va
 # Nothing else from docs/ is shipped.
 Put 'README.md' 'README.md'
 Put 'LICENSE' 'LICENSE'   # the name README.md links to
+Put 'CHANGELOG.md' 'CHANGELOG.md'
 Put 'docs\README.md' 'docs\README.md'
 Put 'docs\installing.md' 'docs\installing.md'
 Put 'docs\start-here.md' 'docs\start-here.md'       # linked from README.md and the Python pages

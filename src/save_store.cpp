@@ -254,7 +254,7 @@ bool install_pickle_line_fix(void* vampire, const char* profile, const py::Api& 
     if (!same) return false;
     void* replacement = reinterpret_cast<void*>(&blse_readline);
     if (!write_protected(entry, &replacement, sizeof(replacement))) return false;
-    claim_internal_patch(entry, sizeof(replacement), PatchKind::pointer, "saved G: lines longer than 127 characters");
+    claim_internal_patch(entry, sizeof(replacement), PatchKind::pointer, "saved G: lines longer than 127 characters", &now);
     return true;
 }
 }

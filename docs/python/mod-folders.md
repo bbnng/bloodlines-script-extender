@@ -338,10 +338,18 @@ Calls `function(map, entities)` at every map start with the map's name and entit
 
 Typed in the game's console: shows BLSE's version, the number of plugins, whether Python runs, the log's path, and the mod folders in load order with their versions, the mods switched off with the reason, and the number of conflicts.
 
+### Console command `file_trace`
+
+For when the game does not use a file from your mod folder. Type `file_trace` and part of the path, for example `file_trace sound/character/my_npc`. From then on, `blse.log` gets one line for each time the game looks up a file whose path contains that text: what it asked (`Open`, `Size`, `FileExists`, `GetLocalPath`), the exact name it used, the result, and the mod file it got, if any:
+
+```
+files: trace: FileExists("sound/character/my_npc/line1_col_e.mp3", "") -> 1, mod file C:\...\mods\my_mod\sound\character\my_npc\line1_col_e.mp3 (thread 1234)
+```
+
+If no line appears, the game never asked for that file under that name. Capital letters and `\` versus `/` do not matter. The trace stops after 500 lines; `file_trace` with no text stops it earlier. Nothing is saved: after a restart of the game it is off.
+
 Parsing entity text into lists, and wrapping functions of the game's Python modules (by wrapping `__builtin__.__import__`), need no game hook, so BLSE leaves them to scripts and libraries.
 
 ## Removing a mod, and saves
 
 Delete its folder: the game reads its own files again. Nothing of the file layer is stored in saves, but a save can refer to things by name: an item from the mod in the inventory, a model on an entity, a quest the mod added, entities a map patch added, an NPC given one of the mod's conversations, objects of the mod's Python modules kept in `G`. Those are missing when the mod is gone, and an item of a class the mod added makes the game crash when it loads that save ([Items](items.md#new-items-and-weapons)). Tell players to keep the mod while they play a game they started with it.
-
-An example mod folder is in `examples/mods/blse_sample` (in the release: `SDK/examples/mods/blse_sample`).

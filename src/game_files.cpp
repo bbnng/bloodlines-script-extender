@@ -3,6 +3,7 @@
 #include "game_files.h"
 #include "module_check.h"
 #include "mod_files.h"
+#include "log.h"
 #include <cstring>
 namespace blse {
 namespace {
@@ -30,6 +31,7 @@ void* file_system = nullptr;
 void* fn[26] = {};
 bool find_ok = false; // the find functions matched too
 bool tried = false;
+HMODULE bound_fs = nullptr; // the filesystem_stdio.dll the pointers above come from
 DWORD files_thread = 0;
 const GameFileFunctions* test_fns = nullptr;
 
@@ -54,11 +56,21 @@ void* vtable_of(void* o) {
 
 bool bind() {
     if (test_fns) return true;
+    HMODULE fs = GetModuleHandleW(L"filesystem_stdio.dll");
+    // Some launchers (Vampire.exe e195b0a6...) unload and reload filesystem_stdio.dll on an engine
+    // restart, often at another address: everything taken from the old copy is gone.
+    if ((file_system || tried) && fs != bound_fs) {
+        if (file_system) log::write("game files: the file system was loaded again (engine restart); connecting to the new one");
+        file_system = nullptr;
+        tried = false;
+        find_ok = false;
+        std::memset(fn, 0, sizeof(fn));
+    }
     if (file_system) return GetCurrentThreadId() == files_thread;
     if (tried) return false;
-    HMODULE fs = GetModuleHandleW(L"filesystem_stdio.dll");
     if (!fs) return false; // not loaded yet: tried again later
     tried = true;
+    bound_fs = fs;
     auto create = reinterpret_cast<CreateInterfaceFn>(GetProcAddress(fs, "CreateInterface"));
     int code = 0;
     void* iface = create ? create("VBaseFileSystem002", &code) : nullptr;
@@ -69,7 +81,18 @@ bool bind() {
         {fs_read, code_read, sizeof(code_read)}, {fs_size, code_size, sizeof(code_size)}};
     for (const auto& c : basic) {
         void* f = slot(vtable, c.slot);
-        if (!is_module_code(fs, f) || !code_or_hooked(f, c.code, c.size)) return false;
+        if (is_module_code(fs, f)) {
+            if (!code_or_hooked(f, c.code, c.size)) return false; // not the function BLSE knows
+        } else if (is_code(f)) {
+            // Another mod replaced the table entry (Engine Fixes does for Open, Close and Read): its
+            // function takes the same arguments and passes the call on, so BLSE calls it like the game.
+            char who[MAX_PATH] = "";
+            if (!GetModuleFileNameA(module_of(f), who, MAX_PATH)) who[0] = 0;
+            const char* name = std::strrchr(who, '\\');
+            log::writef("game files: the file system's function %d is replaced by %s; BLSE calls through it", c.slot, name ? name + 1 : who);
+        } else {
+            return false;
+        }
         fn[c.slot] = f;
     }
     const struct { int slot; const unsigned char* code; std::size_t size; } finds[] = {
@@ -131,6 +154,35 @@ void copy_name(const char* s, char (&out)[260]) {
     }
 }
 bool valid_path(const char* path) { return path && *path && std::strlen(path) < 260; }
+char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
+// '*' and '?' wildcard match, case-insensitive (Windows file names). As in Windows, a pattern
+// ending in ".*" also matches a name without that dot: "*.*" is every name, "readme.*" finds
+// "readme" (the game's own search returns names without an extension for such a pattern).
+bool wildcard_match(const char* pattern, const char* name) {
+    const char* star = nullptr;
+    const char* resume = nullptr;
+    while (*name) {
+        if (*pattern == '*') { star = pattern++; resume = name; continue; }
+        if (*pattern && (*pattern == '?' || lower(*pattern) == lower(*name))) { ++pattern; ++name; continue; }
+        if (!star) return false;
+        pattern = star + 1;
+        name = ++resume;
+    }
+    if (pattern[0] == '.' && pattern[1] == '*') pattern += 2;
+    while (*pattern == '*') ++pattern;
+    return !*pattern;
+}
+// A name Windows allows: no control characters (the game's FindNext returned "\x02" in game).
+bool plain_name(const char* name) {
+    for (const char* p = name; *p; ++p) if (static_cast<unsigned char>(*p) < 0x20) return false;
+    return true;
+}
+// The name part of a wildcard ("vdata/items/*.txt" -> "*.txt").
+const char* name_part(const char* path) {
+    const char* last = path;
+    for (const char* p = path; *p; ++p) if (*p == '/' || *p == '\\') last = p + 1;
+    return last;
+}
 }
 
 bool game_files_available() { return bind(); }
@@ -159,11 +211,14 @@ bool find_game_files(const char* wildcard, std::vector<std::string>& out) {
     if (!valid_path(wildcard) || !bind() || (!test_fns && (!find_ok || GetCurrentThreadId() != files_thread))) return false;
     int handle = -1;
     char name[260];
+    const char* pattern = name_part(wildcard);
     copy_name(find_first_raw(wildcard, &handle), name);
     bool any = name[0] != 0;
     std::set<std::string> seen; // lower-cased names already listed
     for (int i = 0; any && i < 65536 && out.size() < 8192; ++i) {
-        if (std::strcmp(name, ".") && std::strcmp(name, "..")) {
+        // The game's FindNext also returns leftover names that do not match (seen in game: a .txt
+        // and a control character after the .mdl asked for), so each name is checked here.
+        if (std::strcmp(name, ".") && std::strcmp(name, "..") && plain_name(name) && wildcard_match(pattern, name)) {
             std::string key = name;
             for (char& c : key) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
             if (seen.insert(key).second) out.push_back(name);

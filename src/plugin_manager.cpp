@@ -35,7 +35,15 @@
 #include "damage.h"
 #include "companions.h"
 #include "animation.h"
+#include "anim_events.h"
 #include "draw_callbacks.h"
+#include "scene_view.h"
+#include "fx.h"
+#include "fx_screen.h"
+#include "skill_attempts.h"
+#include "time_scale.h"
+#include "game_hud.h"
+#include "log.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -162,6 +170,14 @@ const std::vector<PluginManager::Release>& PluginManager::releases() {
          [](PluginManager&, Session& s) { remove_menu_labels(s.owner); }},
         {{"camera view", unload_or_crash, nullptr, game_state},
          [](PluginManager&, Session& s) { clear_camera_view_of(s.owner); }},
+        {{"particle effects and screen overlays", unload_or_crash, nullptr, game_state},
+         [](PluginManager&, Session& s) { fx_remove_owner(s.owner); }},
+        {{"skill attempt take-overs (an attempt it holds ends without a result)", unload_or_crash, nullptr, game_state},
+         [](PluginManager&, Session& s) { skill_attempts_remove_owner(s.owner); }},
+        {{"game speed request (the speed is set again without it)", unload_or_crash, nullptr, game_state},
+         [](PluginManager&, Session& s) { try { time_scale_remove_owner(s.owner); } catch (...) {} }},
+        {{"game HUD hide request (the HUD comes back without it)", unload_or_crash, nullptr, game_state},
+         [](PluginManager&, Session& s) { try { game_hud_remove_owner(s.owner); } catch (...) {} }},
         {{"item data changes", unload_or_crash, nullptr, game_state},
          [](PluginManager&, Session& s) { try { reset_items_of(s.owner); } catch (...) {} }},
         // Only when the DLL is unloaded: these point into it.
@@ -172,7 +188,7 @@ const std::vector<PluginManager::Release>& PluginManager::releases() {
              auto mine = [gone](const auto& record) { return record->session == gone; };
              auto drop = [&mine](auto& v) { v.erase(std::remove_if(v.begin(), v.end(), mine), v.end()); };
              drop(m.commands_); drop(m.filters_); drop(m.discipline_filters_); drop(m.dialog_filters_);
-             drop(m.text_filters_); drop(m.functions_); drop(m.input_filters_); drop(m.animation_filters_);
+             drop(m.text_filters_); drop(m.functions_); drop(m.input_filters_); drop(m.animation_filters_); drop(m.animation_filters_ex_); drop(m.anim_event_filters_);
              drop(m.clan_filters_); drop(m.draws_); drop(m.device_listeners_);
          }},
         {{"game patches", PluginManager::ending_declined, still_running, own_records},
@@ -846,7 +862,15 @@ LoadResult PluginManager::load(const std::wstring& path, DWORD* system_error) {
               set_button_sound, clear_button_sounds, play_ui_sound,
               add_draw_callback, remove_draw_callback, d3d9_device, add_device_callback,
               add_model_animations, model_animations, add_item_class, list_item_classes,
-              add_outfit, wear_outfit, worn_outfit, list_outfits, set_player_model, player_model, info_.build_edited};
+              add_outfit, wear_outfit, worn_outfit, list_outfits, set_player_model, player_model, info_.build_edited,
+              add_animation_filter_ex, set_anim_event_rule, add_anim_event_filter,
+              scene_set, scene_camera, scene_projection, scene_light, scene_color, scene_model, scene_animate, scene_cycle,
+              scene_state, scene_skin, scene_body_group, scene_visible, scene_remove, scene_sequences, scene_available,
+              scene_world_light, scene_world_light_state,
+              fx_start, fx_move, fx_options, fx_stop, fx_list, precache_particle, view_model, screen_effect, screen_effect_alpha,
+              fx_available,
+              take_skill_attempts, skill_info, skill_result, hud_cursor_pointer, time_scale, time_scale_current,
+              camera_override_ex, hide_game_hud, game_hud_hidden};
     const BLSE_HostAPI* api = &s->api;
     int accepted = 0;
     bool ok = true;
@@ -2766,6 +2790,77 @@ int PluginManager::run_animation_filter(void* user, uint32_t entity, int activit
     }
     return result;
 }
+// ---------------------------------------------------------------- More animation choices, model animation events
+int BLSE_CALL PluginManager::add_animation_filter_ex(void* ctx, BLSE_AnimationFilterExFn filter, void* user, unsigned kinds) {
+    HostCallScope host_call_("add_animation_filter_ex");
+    auto* s = session(ctx);
+    if (!s || s->crashed || !filter || !kinds || (kinds & ~BLSE_ANIM_PICK_ALL)) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        m.animation_filters_ex_.reserve(m.animation_filters_ex_.size() + 1);
+        auto n = std::make_unique<NativeAnimationFilterEx>(NativeAnimationFilterEx{filter, user, s});
+        if (!blse::add_animation_filter_ex(s->owner, run_animation_filter_ex, n.get(), kinds)) return 0;
+        m.animation_filters_ex_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+int PluginManager::run_animation_filter_ex(void* user, uint32_t entity, int activity, int translated, int sequence, int kind) {
+    const auto* n = static_cast<const NativeAnimationFilterEx*>(user);
+    if (n->session->crashed) return sequence;
+    int result = sequence;
+    auto call = [&] { result = n->filter(n->user, entity, activity, translated, sequence, kind); };
+    const Checkpoint before = n->session->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) {
+        n->session->manager->disable(*n->session, "its animation filter", fault, before);
+        return sequence;
+    }
+    return result;
+}
+int BLSE_CALL PluginManager::set_anim_event_rule(void* ctx, const char* who, int event, const char* action) {
+    HostCallScope host_call_("set_anim_event_rule");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return blse::set_anim_event_rule(s->owner, who, event, action) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::add_anim_event_filter(void* ctx, BLSE_AnimEventFilterFn filter, void* user) {
+    HostCallScope host_call_("add_anim_event_filter");
+    auto* s = session(ctx);
+    if (!s || s->crashed || !filter) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        m.anim_event_filters_.reserve(m.anim_event_filters_.size() + 1);
+        auto n = std::make_unique<NativeAnimEventFilter>(NativeAnimEventFilter{filter, user, s});
+        if (!blse::add_anim_event_filter(s->owner, run_anim_event_filter, n.get())) return 0;
+        m.anim_event_filters_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+// The plugin sees a BLSE_AnimEvent copy; its event number and options come back if it keeps the event.
+bool PluginManager::run_anim_event_filter(void* user, uint32_t entity, AnimEventInfo& event) {
+    const auto* n = static_cast<const NativeAnimEventFilter*>(user);
+    if (n->session->crashed) return true;
+    BLSE_AnimEvent e = {};
+    e.struct_size = sizeof(BLSE_AnimEvent);
+    e.event = event.event;
+    e.cycle = event.cycle;
+    e.sequence = event.sequence;
+    e.layer = event.layer;
+    std::memcpy(e.options, event.options, sizeof(e.options));
+    int keep = 1;
+    auto call = [&] { keep = n->filter(n->user, entity, &e); };
+    const Checkpoint before = n->session->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) {
+        n->session->manager->disable(*n->session, "its animation event filter", fault, before);
+        return true;
+    }
+    if (!keep) return false;
+    e.options[sizeof(e.options) - 1] = 0;
+    event.event = e.event;
+    std::memcpy(event.options, e.options, sizeof(event.options));
+    return true;
+}
 int BLSE_CALL PluginManager::add_model_animations(void* ctx, const char* target, const char* anim, uint32_t flags) {
     HostCallScope host_call_("add_model_animations");
     auto* s = session(ctx);
@@ -3008,5 +3103,438 @@ void PluginManager::run_device_event(void* user, int event, void* device) {
     const Checkpoint before = s->manager->checkpoint();
     Fault fault;
     if (!guarded(call, fault)) s->manager->disable(*s, event == BLSE_DEVICE_LOST ? "its device-lost callback" : "its device-reset callback", fault, before);
+}
+
+// ---------------------------------------------------------------- 3D scenes (scene_view.h)
+namespace {
+int scene_ok(SceneResult r) { return r == SceneResult::ok ? 1 : 0; }
+}
+int BLSE_CALL PluginManager::scene_set(void* ctx, const char* id, float x, float y, float w, float h) {
+    HostCallScope host_call_("scene_set");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return scene_ok(blse::scene_set(s->owner, id, x, y, w, h)); } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_camera(void* ctx, const char* id, const float* position, const float* angles) {
+    HostCallScope host_call_("scene_camera");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return scene_ok(scene_store().set_camera(s->owner, id, position, angles)); } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_projection(void* ctx, const char* id, float fov, float ortho, float znear, float zfar) {
+    HostCallScope host_call_("scene_projection");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return scene_ok(scene_store().set_projection(s->owner, id, fov, ortho, znear, zfar)); } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_light(void* ctx, const char* id, int n, const float* position, uint32_t color, float range, float intensity) {
+    HostCallScope host_call_("scene_light");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return scene_ok(scene_store().set_light(s->owner, id, n, position, color, range, intensity)); } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_color(void* ctx, const char* id, int what, uint32_t color) {
+    HostCallScope host_call_("scene_color");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try {
+        SceneStore& store = scene_store();
+        switch (what) {
+        case BLSE_SCENE_AMBIENT: return scene_ok(store.set_ambient(s->owner, id, color));
+        case BLSE_SCENE_CLEAR: return scene_ok(store.set_clear(s->owner, id, true, color));
+        case BLSE_SCENE_CLEAR_OFF: return scene_ok(store.set_clear(s->owner, id, false, color));
+        case BLSE_SCENE_TINT: return scene_ok(store.set_tint(s->owner, id, color));
+        default: return 0;
+        }
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_model(void* ctx, const char* id, const char* object, const char* model, const float* origin, const float* angles,
+                                         float scale) {
+    HostCallScope host_call_("scene_model");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try {
+        const SceneObject* existing = scene_store().object(s->owner, id, object);
+        if (!(scale > 0)) scale = existing ? existing->scale : 1.0f;
+        return scene_ok(blse::scene_model(s->owner, id, object, model, origin, angles, scale));
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_animate(void* ctx, const char* id, const char* object, const char* sequence, float rate, float cycle, int mode) {
+    HostCallScope host_call_("scene_animate");
+    auto* s = session(ctx);
+    if (!s || s->crashed || mode < BLSE_SCENE_MODEL || mode > BLSE_SCENE_HOLD) return 0;
+    try { return scene_ok(blse::scene_animate(s->owner, id, object, sequence, rate, cycle, static_cast<SceneLoop>(mode))); } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_cycle(void* ctx, const char* id, const char* object, float cycle) {
+    HostCallScope host_call_("scene_cycle");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return scene_ok(scene_store().set_cycle(s->owner, id, object, cycle)); } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_state(void* ctx, const char* id, const char* object, BLSE_SceneState* out) {
+    HostCallScope host_call_("scene_state");
+    auto* s = session(ctx);
+    if (!s || s->crashed || !out || out->struct_size < sizeof(BLSE_SceneState)) return 0;
+    try {
+        float cycle = 0;
+        int sequence = 0;
+        bool finished = false;
+        std::string name;
+        if (blse::scene_object_state(s->owner, id, object, cycle, sequence, name, finished) != SceneResult::ok) return 0;
+        const SceneObject* o = scene_store().object(s->owner, id, object);
+        if (!o) return 0;
+        const uint32_t size = out->struct_size;
+        std::memset(out, 0, sizeof(BLSE_SceneState));
+        out->struct_size = size;
+        out->sequence = sequence;
+        out->cycle = cycle;
+        out->rate = o->rate;
+        out->mode = static_cast<int>(o->loop);
+        out->finished = finished ? 1 : 0;
+        out->skin = o->skin;
+        out->body = o->body;
+        out->scale = o->scale;
+        out->visible = o->visible ? 1 : 0;
+        out->loaded = o->native ? 1 : 0;
+        strncpy_s(out->name, name.c_str(), _TRUNCATE);
+        strncpy_s(out->model, o->model.c_str(), _TRUNCATE);
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_skin(void* ctx, const char* id, const char* object, int skin, int body) {
+    HostCallScope host_call_("scene_skin");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return scene_ok(blse::scene_skin(s->owner, id, object, skin, body)); } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_body_group(void* ctx, const char* id, const char* object, const char* group, int value) {
+    HostCallScope host_call_("scene_body_group");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return scene_ok(blse::scene_body_group(s->owner, id, object, group, value)); } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_visible(void* ctx, const char* id, const char* object, int visible) {
+    HostCallScope host_call_("scene_visible");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return scene_ok(scene_store().set_visible(s->owner, id, object, visible != 0)); } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_remove(void* ctx, const char* id, const char* object) {
+    HostCallScope host_call_("scene_remove");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return scene_ok(blse::scene_remove(s->owner, id, object)); } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_sequences(void* ctx, const char* model, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("scene_sequences");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        std::vector<SceneSequence> list;
+        if (blse::scene_sequences(model, list) != SceneResult::ok) return 0;
+        std::string text;
+        char line[200];
+        for (const auto& q : list) {
+            sprintf_s(line, "%d\t%.127s\t%.3f\t%d\n", q.index, q.name.c_str(), static_cast<double>(q.duration), q.loops ? 1 : 0);
+            text += line;
+        }
+        copy_out(text, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_available(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("scene_available");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        const char* reason = "";
+        const bool ok = scenes_available(&reason);
+        copy_out(reason ? reason : "", buffer, capacity, size);
+        return ok ? 1 : 0;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_world_light(void* ctx, const char* id, int source, uint32_t entity, const float* point, float mix, float scale,
+                                               float rate, int turn) {
+    HostCallScope host_call_("scene_world_light");
+    auto* s = session(ctx);
+    if (!s || s->crashed || source < BLSE_SCENE_WORLD_OFF || source > BLSE_SCENE_WORLD_POINT || (turn != BLSE_SCENE_TURN_VIEW && turn != BLSE_SCENE_TURN_WORLD))
+        return 0;
+    try {
+        return scene_ok(scene_store().set_world_light(s->owner, id, static_cast<SceneWorldSource>(source), entity, point, mix, scale, rate,
+                                                      static_cast<SceneWorldTurn>(turn)));
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::scene_world_light_state(void* ctx, const char* id, BLSE_SceneWorldLightState* out) {
+    HostCallScope host_call_("scene_world_light_state");
+    auto* s = session(ctx);
+    if (!s || s->crashed || !out || out->struct_size < sizeof(BLSE_SceneWorldLightState)) return 0;
+    try {
+        const Scene* scene = scene_store().find(s->owner, id);
+        if (!scene) return 0;
+        const SceneWorldLight& w = scene->world;
+        const uint32_t size = out->struct_size;
+        std::memset(out, 0, sizeof(BLSE_SceneWorldLightState));
+        out->struct_size = size;
+        out->source = static_cast<int>(w.source);
+        out->entity = w.entity;
+        out->mix = w.mix; out->scale = w.scale; out->rate = w.rate;
+        out->turn = static_cast<int>(w.turn);
+        out->active = w.source != SceneWorldSource::off && w.active ? 1 : 0;
+        std::memcpy(out->cube, w.shown_set ? w.shown : w.cube, sizeof(out->cube));
+        out->lights = out->active ? w.light_count : 0;
+        out->brightness = out->active ? world_brightness(w.shown_set ? w.shown : w.cube, w.lights, w.light_count) : 0.0f;
+        std::memcpy(out->point, w.where, sizeof(out->point));
+        const char* status = w.source == SceneWorldSource::off ? "off" : w.status.c_str();
+        const char* why = nullptr;
+        if (w.source != SceneWorldSource::off && !scene_world_light_available(&why) && why && *why) status = why;
+        strncpy_s(out->status, status, _TRUNCATE);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+// ---------------------------------------------------------------- particle effects (fx.h, fx_screen.h)
+namespace {
+bool fx_place_of(const BLSE_FxPlace* in, FxPlace& out) {
+    if (!in || in->struct_size < sizeof(BLSE_FxPlace)) return false;
+    if (in->kind < BLSE_FX_WORLD || in->kind > BLSE_FX_SCREEN || in->attach < BLSE_FX_ORIGIN || in->attach > BLSE_FX_TREE_COLORS ||
+        in->screen < BLSE_FX_CENTER || in->screen > BLSE_FX_RANDOM)
+        return false;
+    out.kind = static_cast<FxPlaceKind>(in->kind);
+    for (int i = 0; i < 3; ++i) { out.position[i] = in->position[i]; out.angles[i] = in->angles[i]; }
+    out.entity = in->entity;
+    out.attach = static_cast<FxAttach>(in->attach);
+    out.name = in->name ? in->name : "";
+    out.screen = static_cast<FxScreen>(in->screen);
+    return true;
+}
+bool fx_options_of(const BLSE_FxOptions* in, FxOptions& out) {
+    if (!in) return true;
+    if (in->struct_size < sizeof(BLSE_FxOptions)) return false;
+    out.rate_set = (in->set & BLSE_FX_SET_RATE) != 0;
+    out.size_set = (in->set & BLSE_FX_SET_SIZE) != 0;
+    out.alpha_set = (in->set & BLSE_FX_SET_ALPHA) != 0;
+    out.color_set = (in->set & BLSE_FX_SET_COLOR) != 0;
+    if (out.rate_set) out.rate = in->rate;
+    if (out.size_set) out.size = in->size;
+    if (out.alpha_set) out.alpha = in->alpha;
+    if (out.color_set) out.rgb = in->rgb;
+    out.third_person = in->third_person != 0;
+    out.life = in->life;
+    out.until_death = in->until_death != 0;
+    return valid_fx_options(out);
+}
+int fx_ok(FxResult r, const char* fn, const char* id) {
+    if (r == FxResult::ok) return 1;
+    log::writef("fx: %s('%s'): %s", fn, id ? id : "", describe(r));
+    return 0;
+}
+}
+int BLSE_CALL PluginManager::fx_start(void* ctx, const char* id, const char* definition, const BLSE_FxPlace* place, const BLSE_FxOptions* options) {
+    HostCallScope host_call_("fx_start");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try {
+        FxPlace p;
+        FxOptions o;
+        if (!fx_place_of(place, p) || !fx_options_of(options, o)) return 0;
+        return fx_ok(fx_manager().start(s->owner, id, definition, p, o), "fx_start", id);
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::fx_move(void* ctx, const char* id, const BLSE_FxPlace* place) {
+    HostCallScope host_call_("fx_move");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try {
+        FxPlace p;
+        if (!fx_place_of(place, p)) return 0;
+        return fx_ok(fx_manager().move(s->owner, id, p), "fx_move", id);
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::fx_options(void* ctx, const char* id, const BLSE_FxOptions* options) {
+    HostCallScope host_call_("fx_options");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try {
+        FxOptions o;
+        if (!fx_options_of(options, o)) return 0;
+        return fx_ok(fx_manager().set_options(s->owner, id, o), "fx_options", id);
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::fx_stop(void* ctx, const char* id, int now) {
+    HostCallScope host_call_("fx_stop");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return fx_manager().stop(s->owner, id, now != 0) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::fx_list(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("fx_list");
+    clear_out(buffer, capacity, size);
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try {
+        std::string text;
+        for (const auto& id : fx_manager().list(s->owner)) { text += id; text += '\n'; }
+        for (const auto& id : screen_overlay_ids(s->owner)) { text += "overlay:"; text += id; text += '\n'; }
+        copy_out(text, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::precache_particle(void* ctx, const char* definition) {
+    HostCallScope host_call_("precache_particle");
+    if (!session(ctx)) return 0;
+    try { return fx_ok(fx_precache(definition), "precache_particle", definition); } catch (...) { return 0; }
+}
+uint32_t BLSE_CALL PluginManager::view_model(void* ctx, int index) {
+    HostCallScope host_call_("view_model");
+    if (!session(ctx)) return 0;
+    try { return fx_view_model(index); } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::screen_effect(void* ctx, const char* id, const char* material, float alpha, float blur, float expand, uint32_t rgb, int frame,
+                                           int order) {
+    HostCallScope host_call_("screen_effect");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try {
+        const OverlayResult r = screen_overlay_set(s->owner, id, material, alpha, blur, expand, rgb, frame, order);
+        if (r != OverlayResult::ok) log::writef("fx: screen_effect('%s'): %s", id ? id : "", describe(r));
+        return r == OverlayResult::ok ? 1 : 0;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::screen_effect_alpha(void* ctx, const char* id, float alpha) {
+    HostCallScope host_call_("screen_effect_alpha");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return screen_overlay_alpha(s->owner, id, alpha) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::fx_available(void* ctx, int kind, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("fx_available");
+    clear_out(buffer, capacity, size);
+    if (!session(ctx)) return 0;
+    try {
+        const char* reason = "";
+        bool ok = false;
+        if (kind == BLSE_FX_OVERLAY) ok = screen_overlays_available(&reason);
+        else if (kind >= BLSE_FX_WORLD && kind <= BLSE_FX_SCREEN) ok = blse::fx_available(static_cast<FxPlaceKind>(kind), &reason);
+        else reason = "unknown kind";
+        copy_out(reason ? reason : "", buffer, capacity, size);
+        return ok ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+// Skill attempts (0.7)
+namespace {
+void copy_field(char* out, std::size_t capacity, const std::string& text) {
+    std::size_t n = text.size() < capacity - 1 ? text.size() : capacity - 1;
+    std::memcpy(out, text.data(), n);
+    out[n] = 0;
+}
+std::string skill_owner_name(Owner owner) {
+    const char* n = PluginManager::plugin_name(owner);
+    return n ? n : "";
+}
+}
+
+int BLSE_CALL PluginManager::take_skill_attempts(void* ctx, const char* classes) {
+    HostCallScope host_call_("take_skill_attempts");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try {
+        set_skill_owner_namer(skill_owner_name);
+        std::string why;
+        if (blse::take_skill_attempts(s->owner, split_class_list(classes), &why)) return 1;
+        if (why == "not available for this game build") return -1;
+        plugin_log(("take_skill_attempts refused: " + why).c_str());
+    } catch (...) {}
+    return 0;
+}
+
+int BLSE_CALL PluginManager::skill_info(void* ctx, uint32_t entity, BLSE_SkillInfo* out) {
+    HostCallScope host_call_("skill_info");
+    if (!session(ctx) || !out) return 0;
+    if (!skill_attempts_available()) return -1;
+    std::memset(out, 0, sizeof(*out));
+    try {
+        SkillInfo i;
+        if (!blse::skill_info(entity, i)) return 0;
+        out->handle = i.handle;
+        out->difficulty = i.difficulty;
+        out->skill = i.skill;
+        out->roll = i.roll;
+        out->attempts = i.attempts;
+        out->locked = i.locked;
+        out->requires_key = i.requires_key;
+        out->has_key = i.has_key;
+        out->active = i.active;
+        out->taken = i.taken;
+        copy_field(out->classname, sizeof(out->classname), i.classname);
+        copy_field(out->name, sizeof(out->name), i.name);
+        copy_field(out->model, sizeof(out->model), i.model);
+        copy_field(out->key, sizeof(out->key), i.key);
+        copy_field(out->taken_by, sizeof(out->taken_by), i.taken_by);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::skill_result(void* ctx, uint32_t entity, const char* result) {
+    HostCallScope host_call_("skill_result");
+    if (!session(ctx)) return 0;
+    if (!skill_attempts_available()) return -1;
+    try {
+        std::string why;
+        if (blse::skill_result(entity, result, &why)) return 1;
+        plugin_log(("skill_result refused: " + why).c_str());
+    } catch (...) {}
+    return 0;
+}
+
+int BLSE_CALL PluginManager::hud_cursor_pointer(void* ctx, int shown) {
+    HostCallScope host_call_("hud_cursor_pointer");
+    auto* s = session(ctx);
+    return s && set_cursor_pointer(s->owner, shown != 0) ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::time_scale(void* ctx, float scale) {
+    HostCallScope host_call_("time_scale");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try {
+        std::string why;
+        if (set_time_scale(s->owner, scale, &why)) return 1;
+        plugin_log(("time_scale refused: " + why).c_str());
+    } catch (...) {}
+    return 0;
+}
+
+float BLSE_CALL PluginManager::time_scale_current(void* ctx) {
+    HostCallScope host_call_("time_scale_current");
+    if (!session(ctx)) return 1.0f;
+    try { return blse::time_scale_current(); } catch (...) { return 1.0f; }
+}
+
+// ---------------------------------------------------------------- camera hold in first person, the game's HUD (0.7)
+int BLSE_CALL PluginManager::camera_override_ex(void* ctx, const float* origin, const float* angles, int flags) {
+    HostCallScope host_call_("camera_override_ex");
+    auto* s = session(ctx);
+    if (!s || (flags & ~BLSE_CAMERA_KEEP_MODE)) return 0;
+    if (!origin && !angles) { clear_camera_view_of(s->owner); return 1; } // only its own
+    try { return set_camera_view(s->owner, origin, angles, (flags & BLSE_CAMERA_KEEP_MODE) != 0) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::hide_game_hud(void* ctx, int hide) {
+    HostCallScope host_call_("hide_game_hud");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try {
+        std::string why;
+        if (set_game_hud_hidden(s->owner, hide != 0, &why)) return 1;
+        plugin_log(("hide_game_hud refused: " + why).c_str());
+    } catch (...) {}
+    return 0;
+}
+
+int BLSE_CALL PluginManager::game_hud_hidden(void* ctx) {
+    HostCallScope host_call_("game_hud_hidden");
+    if (!session(ctx)) return 0;
+    return blse::game_hud_hidden() ? 1 : 0;
 }
 }

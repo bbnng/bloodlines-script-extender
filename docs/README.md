@@ -36,7 +36,9 @@ Python mods are `.py` files (the game's Python 2.1) in a mod folder's `blse/scri
 | [Animation](python/animation.md) | A model's sequences, playing one on any NPC, the current animation, start and end events, rules for an activity, new animations for the game's models, swinging bones |
 | [Companions](python/companions.md) | NPCs that go with the player through level changes and fight beside them |
 | [Saved data, settings and translations](python/data.md) | Save-game data, values on entities, the shared database, JSON, `.ini` settings, translated text |
-| [Interface: text and the HUD overlay](python/interface.md) | On-screen text; text, boxes, images, shapes and text fields drawn over the game |
+| [Interface: text and the HUD overlay](python/interface.md) | On-screen text; hiding the game's HUD; text, boxes, images, shapes and text fields drawn over the game |
+| [Effects](python/effects.md) | Particle effects in the world, on bones and on the screen; full-screen overlays drawn like the Disciplines' looks |
+| [3D scenes](python/scenes.md) | Game models drawn in a HUD rectangle with their own camera and lights: lockpicking screens, item previews; lit like a spot in the world |
 | [Screens and windows](python/screens.md) | The game's own screens: reading, restyling and adding to them; mods' windows, button sounds, blocked screens |
 | [Keys and the mouse](python/input.md) | Key and control state, blocking and pressing keys, the mouse cursor in play |
 | [Mod folders](python/mod-folders.md) | Mods as folders of game files, the load order (`mods/loadorder.txt`), merging data files, changing a map's entities, new items and animations without code |
@@ -50,8 +52,10 @@ Plugins are 32-bit DLLs that use the C API in `include/blse_api.h`. Use one when
 | [Getting started](plugins/getting-started.md) | The plugin contract, plugin information, the host API, messaging, building, examples |
 | [Events, filters and game rules](plugins/events-and-filters.md) | Events, character creation, damage and Discipline filters, stat changes, dialogue, keys |
 | [The world, saved data and settings](plugins/world-and-data.md) | Save-game data, settings, world functions, NPC AI, animation, models and appearance, player outfits, camera, sound |
-| [Interface](plugins/interface.md) | On-screen text, game screens, the HUD overlay, translated text |
+| [Interface](plugins/interface.md) | On-screen text, game screens, the HUD overlay, hiding the game's HUD, translated text |
 | [Drawing with Direct3D 9](plugins/drawing.md) | Draw callbacks before and after the HUD overlay, the game's device, device loss (b0.5.49) |
+| [Effects](plugins/effects.md) | Particle effects and screen overlays, the C side |
+| [3D scenes](plugins/scenes.md) | Game models in a HUD rectangle, the C side |
 | [Hooks and crash reports](plugins/hooks-and-crashes.md) | Hooking game code through BLSE, plugin crashes, reading a crash log |
 | [Working with the game's Python](plugins/python-bridge.md) | Calling the game's scripting from a plugin, adding Python functions, console commands |
 | [Conversations](plugins/conversations.md) | Conversations and replies from plugins |

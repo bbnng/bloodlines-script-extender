@@ -366,7 +366,7 @@ BLSE uses it to know who calls: which plugin owns a subscription, a console comm
 ```c
 const char *runtime_version;
 const char *build_profile;
-const char *build_edited; /* 0.6.3, at the end of BLSE_HostAPI */
+const char *build_edited; /* 0.6.3, in BLSE_HostAPI after player_model */
 ```
 
 Strings that describe the running BLSE and game. (0.2; `build_edited` 0.6.3)
@@ -495,6 +495,12 @@ Every field, grouped by subject, with the page where it is described in full. "S
 | `add_item_class`, `item_classes` | b0.5.49 | New item classes |
 | `add_outfit`, `wear_outfit`, `worn_outfit`, `list_outfits`, `set_player_model`, `player_model` | 0.6 | Player outfits |
 | [`build_edited`](#runtime_version-build_profile) | 0.6.3 | Which game DLLs a patch edited in place |
+| [`add_animation_filter_ex`](world-and-data.md#add_animation_filter_ex), [`set_anim_event_rule`, `add_anim_event_filter`](world-and-data.md#model-animation-events) | 0.7 | Animation choices at gestures, melee attacks, knockback flights and the player; model animation events |
+| [`take_skill_attempts`, `skill_info`, `skill_result`](world-and-data.md#lockpicking-and-other-skill-attempts) | 0.7 | Replacing the game's lockpicking with a mod's own (after the effects fields) |
+| [`hud_cursor_pointer`](interface.md#hud-overlay) | 0.7 | Hiding the mouse pointer in cursor mode |
+| [`time_scale`, `time_scale_current`](world-and-data.md#game-speed) | 0.7 | Slow motion and a near stop, shared by mods |
+| [`camera_override_ex`](world-and-data.md#camera_view-camera_override) | 0.7 | The camera hold, also in first person |
+| [`hide_game_hud`, `game_hud_hidden`](interface.md#hide_game_hud-game_hud_hidden) | 0.7 | Hiding the game's HUD, shared by mods |
 
 ### Conversations ([conversations.md](conversations.md))
 

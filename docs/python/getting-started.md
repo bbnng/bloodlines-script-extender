@@ -93,7 +93,6 @@ Things to know:
 - Mods are loaded before the main menu. The game's own objects (`__main__.G`, entities) do not exist yet, so do that work in a handler such as `blse.level_init` or `blse.game_loaded`.
 - Keep a mod's state in `G` (the game's saved globals) when it should be saved with the game, or use [values on entities](data.md#values-on-entities) and the [shared database](data.md#the-shared-database).
 - Start the names of your topics, entity values, files and console commands with your mod's name so mods do not collide.
-- Working examples: the mod folders `examples/mods/killcount`, `whereami`, `companion`, `sprint` (with its settings file `examples/mods/sprint/sprint.ini`), `blse_sample` and `guardtalk` (the release zip has them under `SDK/examples`).
 
 ## How scripts are loaded
 
@@ -106,8 +105,6 @@ Put a mod's `.py` files in its mod folder's `blse/scripts/` (`Bin/loader/blse/mo
 - An error in one script prints its traceback to the game console, is logged in `blse.log`, and does not stop the other scripts. `SystemExit` is ignored.
 - After an engine restart the game discards all Python state; BLSE runs the scripts again, so they re-subscribe and re-add their commands.
 - Files must be plain Python 2.1; Windows or Unix line endings and a UTF-8 BOM are accepted; size limit 4 MiB.
-
-`examples/mods/killcount/blse/scripts/killcount.py` counts the NPCs the player kills (from `OnDeath` entity outputs), keeps the counts in `G` and adds the `killcount` console command. `examples/mods/whereami/blse/scripts/whereami.py` is another complete example: it tracks level transitions, keeps a counter in `G` (saved with the game) and adds the `whereami` console command.
 
 Game scripts that want to work without BLSE installed can guard the import:
 

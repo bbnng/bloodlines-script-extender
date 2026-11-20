@@ -149,9 +149,9 @@ static void test_keyvalues() {
     CHECK(qt.size() == 3 && qt[0].children[2].children.size() == 3 && qt[0].children[2].children[2].key == "Note");
     CHECK(qt.size() == 3 && qt[1].key == "Quest" && qt[1].children[0].value == "My_Quest");
     CHECK(qt.size() == 3 && qt[2].key == "Version" && qt[2].value == "2");
-    // The guardtalk example's quest merge file (b0.5.48: journal quests are merge files), with its
+    // A mod's quest merge file (b0.5.48: journal quests are merge files), with its
     // comments, merged into a game-style table: the game's quest stays first, the mod's is added.
-    if (FILE* f = std::fopen("examples\\mods\\guardtalk\\blse\\merge\\vdata\\system\\quests_santamonica.txt", "rb")) {
+    if (FILE* f = std::fopen("tests\\data\\quests_santamonica_merge.txt", "rb")) {
         std::string example;
         char chunk[4096];
         for (std::size_t n; (n = std::fread(chunk, 1, sizeof(chunk), f)) > 0;) example.append(chunk, n);
@@ -161,7 +161,7 @@ static void test_keyvalues() {
         CHECK(parse_keyvalues(text, kv) && kv.size() == 1 && kv[0].children.size() == 3 && kv[0].children[2].key == "Quest" &&
               kv[0].children[2].children[0].value == "GuardTalk_Pass" && kv[0].children[2].children.size() == 4);
     } else {
-        CHECK(!"examples\\mods\\guardtalk quest merge file not found (run from the repository root)");
+        CHECK(!"tests\\data\\quests_santamonica_merge.txt not found (run from the repository root)");
     }
     // A @match that finds nothing adds the block (without the @match).
     text = quests;
@@ -419,6 +419,27 @@ static void test_layer() {
     mod_remove_filters(7);
     CHECK(read_file(mod_files_test_resolve("dlg/a.dlg"), text) && text == "{1}{Hello}\r\n{2}{World}\r\n");
     CHECK(mod_provide_file("scripts/new.txt", nullptr, 0) && mod_files_test_resolve("scripts/new.txt") == "scripts/new.txt");
+    // an engine restart that loaded filesystem_stdio.dll again.
+    {
+        const void* old_fs = reinterpret_cast<const void*>(0x10000000);
+        const void* new_fs = reinterpret_cast<const void*>(0x24000000);
+        CHECK(!mod_files_fs_loaded_again(nullptr, new_fs, false) && !mod_files_fs_loaded_again(old_fs, old_fs, false));
+        CHECK(mod_files_fs_loaded_again(old_fs, new_fs, false) && mod_files_fs_loaded_again(old_fs, nullptr, false));
+        CHECK(mod_files_fs_loaded_again(old_fs, old_fs, true)); // the same address, the original code back
+        CHECK(mod_provide_file("scripts/kept.txt", "kept", 4) && mod_add_file_filter(7, "dlg/*.dlg", upper_filter, nullptr));
+        bool cleared = false;
+        CHECK(!mod_files_reload_seen());
+        CHECK(!mod_files_test_reload(old_fs, old_fs, false, &cleared) && !cleared && !mod_files_reload_seen()); // Steam: hooks in place, kept
+        CHECK(mod_files_test_reload(old_fs, new_fs, false, &cleared) && cleared && mod_files_reload_seen() && !mod_files_reload_seen());
+        CHECK(mod_files_test_reload(old_fs, old_fs, true, &cleared) && cleared && mod_files_reload_seen());
+        // The layer's own data survives: mod files, merges, provided files and filters are served again.
+        CHECK(ends(mod_files_test_resolve("vdata/items/x.txt"), "\\mods\\Beta\\vdata\\items\\x.txt"));
+        CHECK(read_file(mod_files_test_resolve("scripts/kept.txt"), text) && text == "kept");
+        CHECK(read_file(mod_files_test_resolve("dlg/a.dlg"), text) && text == "{1}{HELLO}\r\n{2}{WORLD}\r\n");
+        CHECK(read_file(mod_files_test_resolve("vdata/system/list.txt"), text) && text == "\"List\"\r\n{\r\n\t\"a\"\t\"9\"\r\n\t\"b\"\t\"2\"\r\n}\r\n");
+        mod_remove_filters(7);
+        CHECK(mod_provide_file("scripts/kept.txt", nullptr, 0));
+    }
     // Map entities: Beta's patch file, then a filter; other maps untouched.
     const char* lump = "{\n\"classname\" \"worldspawn\"\n}\n{\n\"classname\" \"npc_vhuman\"\n\"targetname\" \"bum1\"\n}\n";
     const char* other = mod_patch_map_entities("othermap", lump);

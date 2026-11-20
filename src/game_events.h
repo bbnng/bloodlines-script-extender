@@ -2,6 +2,7 @@
 #define BLSE_GAME_EVENTS_H
 #include "message_bus.h"
 #include <windows.h>
+#include <cstdint>
 namespace blse {
 // Publishes game events by wrapping methods of the server game interface that the engine
 // obtains from vampire.dll with CreateInterface("ServerGameDLL002"). The vtable is located
@@ -27,9 +28,18 @@ void set_game_loaded_callback(void (*callback)(const char* map));
 // game's own LevelInit/LevelShutdown (where it creates or destroys the level's entities).
 bool level_running();
 GameEventsResult install_game_events(HMODULE vampire_dll, MessageBus& bus, DWORD main_thread, void (*log)(const char*));
-// blse.level_change (b0.5.48): engine.dll's IVEngineServer::ChangeLevel (VEngineServer014 slot 9,
-// recognized by its "changelevel2 %s %s" text). After install_game_events; once per process.
-bool install_level_change_event(HMODULE engine_dll);
+// blse.level_change (b0.5.48): engine.dll's IVEngineServer::ChangeLevel (VEngineServer014 slot 9),
+// hooked at its entry (5 bytes), not in the slot, so a mod that hooks the slot (CaineWorld) keeps
+// working in any load order and BLSE reports only the changes that reach the engine. Found through
+// the slot, or, when another mod's hook is there, by its code in engine.dll; recognized by its
+// layout and its "changelevel %s" / "changelevel2 %s %s" texts. After install_game_events, at every
+// engine start: a hook still in place is kept; one an engine.dll reload removed (the GOG launcher
+// reloads engine.dll at an engine restart) goes in again. Null when installed, else why not.
+const char* install_level_change_event(HMODULE engine_dll);
+// Exposed for tests: the load-independent bytes of ChangeLevel's first 0x40 (analyzed build:
+// engine.dll 0x108a50) and the addresses in it (the frame counter, the last change's frame, texts).
+struct ChangeLevelLayout { std::uint32_t frame = 0, last = 0, text1 = 0, text2 = 0; };
+bool change_level_layout(const unsigned char* code, ChangeLevelLayout& out);
 // Exposed for tests: follows up to 4 `jmp rel32` thunks from `code`; null if unreadable.
 const void* follow_jumps(const void* code);
 // True if the first `length` bytes of `code` contain a pointer to the NUL-terminated `text`

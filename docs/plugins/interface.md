@@ -68,7 +68,7 @@ Shows a short message through the game's own text messages. (b0.5.16)
 
 When to use it: tell the player something happened ("Your sire would be proud.", "Blood restored").
 
-- `text`: UTF-8, up to about 190 bytes (longer text is cut). Any characters are safe (`%` is escaped for the game's formatting). A word starting with `#` is replaced if the game has a localization entry of that name.
+- `text`: UTF-8, up to about 190 bytes (longer text is cut). Any characters are safe (`%` is escaped for the game's formatting; on screen a `%s`-like directive gets a separator shown as a dot, see the Python reference). Text that starts with `#` is replaced by the game's message of that name from its message table (`scripts/titles.txt`), if there is one; only the first character counts.
 - `kind`: `BLSE_TEXT_CENTER` (4) in the middle of the screen for a few seconds, `BLSE_TEXT_TOP` (3) a line at the top left in the HUD's small-caps font (several lines stack), `BLSE_TEXT_CONSOLE` (2) a line in the console.
 - Returns 1 if sent, 0 if no level is running, `kind` is invalid, `text` is `NULL`, or the build is not recognized. Main thread.
 
@@ -449,6 +449,8 @@ int translate_text(void *context, const char *text, char *buffer, size_t capacit
 
 Since b0.5.24: `hud_box(context, id, x, y, w, h, color, border)` (border 0 = no outline), `hud_image(context, id, material, x, y, w, h, color)`, `hud_clickable(context, id, clickable)` and `hud_cursor(context, on)`. Clicks in cursor mode are published as `BLSE_MSG_HUD_CLICK` (`blse.hud_click`); its last field is the element's owner, your plugin's name for your elements. Cursor mode is on while any mod asks for it and ends at level shutdown; a disabled plugin's request is dropped. See [the Python reference](../python/interface.md#boxes-images-and-clicks).
 
+Since 0.7 (check `BLSE_HOST_HAS(host, hud_cursor_pointer)`): `hud_cursor_pointer(context, shown)` with `shown` 0 hides the pointer BLSE draws while your plugin has cursor mode on (1 shows it again). The mouse still moves freely and clicks are still reported; the pointer is drawn while any mod in cursor mode wants it. The game's own menus and screens (the Esc menu, the console, the inventory, a conversation) always show their pointer. Returns 1, or 0 if cursor mode is not available. Your choice is kept when you turn cursor mode off and on again, but not past a level change (which ends cursor mode): call it again after `hud_cursor` in the new level.
+
 b0.5.36: `hud_multiline(context, id, multiline)` and `hud_hint(context, id, hint)`; inputs take up to 1023 characters.
 
 b0.5.49 (appended to `BLSE_HostAPI`; check `struct_size` before use): `hud_line(context, id, x0, y0, x1, y1, color, width)` (width 1..32 pixels), `hud_polygon(context, id, xy, count, color, border, strip)` (`xy` holds `count` x, y pairs; strip 0 = a filled convex polygon of 3..128 points, strip 1 = a strip of quads, an even count 4..128, for rings and arcs), `hud_rotate(context, id, degrees)` (boxes and images, clockwise around the centre) and `hud_font(context, id, face, weight, flags)` (text and inputs; `face` NULL or "" = the default font, weight 100..900, flags `BLSE_FONT_ITALIC | BLSE_FONT_UNDERLINE | BLSE_FONT_STRIKEOUT`). Shape points may lie between -1 and 2 (fractions of the screen). All return 1 or 0. See [the Python reference](../python/interface.md#lines-shapes-rotation-and-fonts).
@@ -632,6 +634,21 @@ The screen in pixels as the HUD overlay last drew it. (b0.5.49) Returns 1, or 0 
 int w = 0, h = 0;
 float aspect = host->screen_size(host->context, &w, &h) && w ? (float)h / (float)w : 0.75f;
 ```
+
+### hide_game_hud, game_hud_hidden
+
+```c
+int hide_game_hud(void *context, int hide);
+int game_hud_hidden(void *context);
+```
+
+(0.7; check `BLSE_HOST_HAS(host, hide_game_hud)`.) `hide_game_hud(ctx, 1)` hides the game's own HUD while your full-screen interface is up, at once, with no fade; `hide_game_hud(ctx, 0)` withdraws your request. The HUD stays hidden while any mod asks and comes back when the last one lets go; your request also ends when your plugin unloads or crashes, and at every level end (also loading a save). Hiding needs a running level. Main thread. Returns 1, or 0 if refused (logged). `game_hud_hidden` returns 1 if some mod has it hidden.
+
+What hides: the health ankh, the blood bar, the stealth meter, the Disciplines, the use icon, info texts, timers and the subtitles. The dialogue, signs and credits stay, and so do BLSE's HUD overlay, scenes and effects. Details: [the Python reference](../python/interface.md#hiding-the-games-hud).
+
+To keep it hidden through level changes and loads (a "no HUD" option), call `hide_game_hud(ctx, 1)` again in your `BLSE_MSG_LEVEL_INIT` handler: it comes at every level change and every load.
+
+Don't hide the HUD yourself (through `hidehud`, `cl_drawhud` or client.dll's HUD manager): two mods doing that each on their own bring it back while the other still needs it hidden.
 
 ### set_chargen_clan_rule, add_chargen_clan_filter
 

@@ -1,3 +1,4 @@
+#include "scene_view.h"
 #include "menu_contents.h"
 #include "menu_sounds.h"
 #include "camera_sound.h"
@@ -1622,6 +1623,7 @@ void destroy_everything() {
 void __fastcall hook_client_shutdown(void* self, void* edx) {
     if (on_menu_thread()) {
         try { destroy_everything(); } catch (...) {}
+        try { scenes_client_shutdown(); } catch (...) {} // scene renderables are client.dll objects
     }
     original_client_shutdown(self, edx);
 }
@@ -1641,7 +1643,7 @@ const char* install_client_shutdown_hook(void* client) {
     original_client_shutdown = reinterpret_cast<ClientShutdownFn>(now);
     void* replacement = reinterpret_cast<void*>(&hook_client_shutdown);
     if (!write_protected(slot, &replacement, sizeof(replacement))) return "client.dll's interface could not be made writable";
-    claim_internal_patch(slot, sizeof(void*), PatchKind::pointer, "mod panels removed before client.dll unloads");
+    claim_internal_patch(slot, sizeof(void*), PatchKind::pointer, "mod panels removed before client.dll unloads", &now);
     return nullptr;
 }
 

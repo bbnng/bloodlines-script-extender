@@ -7,6 +7,7 @@
 #include "log.h"
 #include "mod_paths.h"
 #include "module_check.h"
+#include "patch_registry.h"
 #include <windows.h>
 #include <algorithm>
 #include <cstdarg>
@@ -73,6 +74,8 @@ struct State {
     InlineHook hooks[hook_count];
     void* original[hook_count] = {};
     bool hooked = false, hook_failed = false;
+    HMODULE examined = nullptr; // the filesystem_stdio.dll install_hooks last looked at (hooked or failed)
+    bool reload_seen = false;   // a reload was found since mod_files_reload_seen() last asked
     CloseFn fs_close = nullptr;
     ReadFn fs_read = nullptr;
     SizeFn fs_size = nullptr;
@@ -90,6 +93,10 @@ struct State {
     unsigned off_thread_notes = 0;
     std::string patched_entities;
     std::set<std::string> served_logged; // paths whose first use by the game was logged (guarded by `lock`)
+    // console file_trace: every hooked call whose path contains trace_text (lower case, '/')
+    volatile LONG trace_on = 0;
+    volatile LONG trace_lines = 0;
+    char trace_text[64] = {}; // guarded by `lock`
 };
 State* st = nullptr;
 
@@ -480,6 +487,34 @@ void note_served(const char* name, const char* options, const char* target, bool
     else note("mods: the game read %s from %s", key, target);
 }
 
+// Console file_trace: one log line per file-system call whose path contains the traced text, so a
+// mod author sees what the game asks for, under which name, and what it got (at most 500 lines).
+constexpr LONG trace_limit = 500;
+void trace(const char* call, const char* name, const char* extra, const char* target, long result) {
+    State& s = *st;
+    if (!s.trace_on || !name) return;
+    char text[sizeof(s.trace_text)];
+    {
+        Lock lock(s);
+        std::memcpy(text, s.trace_text, sizeof(text));
+    }
+    char low[max_game_path + 1];
+    std::size_t n = 0;
+    for (; name[n] && n < max_game_path; ++n) {
+        const char c = name[n] == '\\' ? '/' : name[n];
+        low[n] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    low[n] = 0;
+    if (!text[0] || !std::strstr(low, text)) return;
+    const LONG line = InterlockedIncrement(&s.trace_lines);
+    if (line > trace_limit) {
+        if (line == trace_limit + 1) note("files: trace: %ld lines, stopped (file_trace <text> starts again)", trace_limit);
+        return;
+    }
+    note("files: trace: %s(\"%s\"%s%s%s) -> %ld%s%s (thread %lu)", call, name, extra ? ", \"" : "", extra ? extra : "", extra ? "\"" : "",
+         result, target ? ", mod file " : "", target ? target : "", GetCurrentThreadId());
+}
+
 // The detours call hooks[i].original(): it is set before the jump is written. s.original[i] is
 // filled only after install() returns, so another thread could enter a detour before it exists.
 void* __fastcall hook_open(void* fs, void* edx, const char* name, const char* options, const char* path_id) {
@@ -488,13 +523,16 @@ void* __fastcall hook_open(void* fs, void* edx, const char* name, const char* op
     if (!reading(options)) {
         void* w = orig(fs, edx, name, options, path_id);
         try { note_served(name, options, nullptr, w != nullptr); } catch (...) {}
+        try { trace("Open", name, options, nullptr, w != nullptr); } catch (...) {}
         return w;
     }
     std::string scratch;
     const char* target = resolve(name, scratch);
     void* h = target ? orig(fs, edx, target, options, path_id) : nullptr;
     try { note_served(name, options, target, h != nullptr); } catch (...) {}
-    return h ? h : orig(fs, edx, name, options, path_id);
+    void* r = h ? h : orig(fs, edx, name, options, path_id);
+    try { trace("Open", name, options, h ? target : nullptr, r != nullptr); } catch (...) {}
+    return r;
 }
 unsigned __fastcall hook_size_name(void* fs, void* edx, const char* name) {
     auto orig = reinterpret_cast<SizeNameFn>(st->hooks[h_size_name].original());
@@ -504,23 +542,36 @@ unsigned __fastcall hook_size_name(void* fs, void* edx, const char* name) {
     if (target) {
         const unsigned n = orig(fs, edx, target);
         // 0 is also "not found": an empty mod file keeps its size (not the game file's).
-        if (n || GetFileAttributesA(target) != INVALID_FILE_ATTRIBUTES) return n;
+        if (n || GetFileAttributesA(target) != INVALID_FILE_ATTRIBUTES) {
+            try { trace("Size", name, nullptr, target, static_cast<long>(n)); } catch (...) {}
+            return n;
+        }
     }
-    return orig(fs, edx, name);
+    const unsigned n = orig(fs, edx, name);
+    try { trace("Size", name, nullptr, nullptr, static_cast<long>(n)); } catch (...) {}
+    return n;
 }
 bool __fastcall hook_exists(void* fs, void* edx, const char* name, const char* path_id) {
     auto orig = reinterpret_cast<ExistsFn>(st->hooks[h_exists].original());
     learn(fs);
     std::string scratch;
     const char* target = resolve(name, scratch);
-    return (target && orig(fs, edx, target, path_id)) || orig(fs, edx, name, path_id);
+    const bool mod = target && orig(fs, edx, target, path_id);
+    const bool r = mod || orig(fs, edx, name, path_id);
+    try { trace("FileExists", name, path_id, mod ? target : nullptr, r); } catch (...) {}
+    return r;
 }
 int __fastcall hook_local_len(void* fs, void* edx, const char* name) {
     learn(fs);
     std::string scratch;
     const char* target = resolve(name, scratch);
-    if (target && GetFileAttributesA(target) != INVALID_FILE_ATTRIBUTES) return static_cast<int>(std::strlen(target));
-    return reinterpret_cast<LocalLenFn>(st->hooks[h_local_len].original())(fs, edx, name);
+    if (target && GetFileAttributesA(target) != INVALID_FILE_ATTRIBUTES) {
+        try { trace("GetLocalPathLen", name, nullptr, target, static_cast<long>(std::strlen(target))); } catch (...) {}
+        return static_cast<int>(std::strlen(target));
+    }
+    const int n = reinterpret_cast<LocalLenFn>(st->hooks[h_local_len].original())(fs, edx, name);
+    try { trace("GetLocalPathLen", name, nullptr, nullptr, n); } catch (...) {}
+    return n;
 }
 char* __fastcall hook_local_path(void* fs, void* edx, const char* name, char* out) {
     learn(fs);
@@ -530,9 +581,12 @@ char* __fastcall hook_local_path(void* fs, void* edx, const char* name, char* ou
         std::size_t i = 0;
         for (; target[i]; ++i) out[i] = target[i] == '\\' ? '/' : target[i]; // as the original writes it
         out[i] = 0;
+        try { trace("GetLocalPath", name, nullptr, target, 1); } catch (...) {}
         return out;
     }
-    return reinterpret_cast<LocalPathFn>(st->hooks[h_local_path].original())(fs, edx, name, out);
+    char* r = reinterpret_cast<LocalPathFn>(st->hooks[h_local_path].original())(fs, edx, name, out);
+    try { trace("GetLocalPath", name, r, nullptr, r != nullptr); } catch (...) {}
+    return r;
 }
 void* const detours[hook_count] = {reinterpret_cast<void*>(&hook_open), reinterpret_cast<void*>(&hook_size_name),
                                     reinterpret_cast<void*>(&hook_exists), reinterpret_cast<void*>(&hook_local_len),
@@ -553,6 +607,7 @@ bool install_hooks(State& s) {
     if (s.hook_failed) return false;
     HMODULE fs = GetModuleHandleW(L"filesystem_stdio.dll");
     if (!fs) return false; // not loaded yet: tried again later
+    s.examined = fs;
     const auto base = reinterpret_cast<std::uintptr_t>(fs);
     auto** vtable = reinterpret_cast<void**>(base + rva_vtable);
     const char* why = nullptr;
@@ -592,6 +647,46 @@ bool install_hooks(State& s) {
     }
     s.hooked = true;
     return true;
+}
+
+// an engine restart can load filesystem_stdio.dll again (the GOG
+// Vampire.exe does), at another address or at the same one. The hooks went with the old copy. Their
+// state is forgotten without writing to memory (the old module is gone; at the same address the new
+// copy has its own original code), the old patch records go, and the hooks are made again on the new
+// copy. The mod index, merges, provided files and filters are BLSE's own data and stay. `now` is the
+// file system loaded now; `code_back`: the hooked Open has its original bytes again. Main thread.
+bool reconnect_file_system(State& s, HMODULE now, bool code_back) {
+    if (s.fake && !s.examined) return false;
+    if (!mod_files_fs_loaded_again(s.examined, now, code_back)) return false;
+    const HMODULE old = s.examined;
+    const bool wanted = s.hooked || !s.index.empty() || s.dynamic != 0;
+    for (int i = 0; i < hook_count; ++i) {
+        if (void* t = s.hooks[i].target()) patch_registry().release(reinterpret_cast<std::uintptr_t>(t), internal_owner);
+        s.hooks[i] = InlineHook(); // the old trampolines are leaked, like every hook's
+        s.original[i] = nullptr;
+    }
+    s.fs = nullptr;
+    s.examined = nullptr;
+    s.fs_object = nullptr; // learned again (or found through CreateInterface by mod_files_mount_search_paths)
+    s.vtable = nullptr;
+    s.fs_close = nullptr;
+    s.fs_read = nullptr;
+    s.fs_size = nullptr;
+    s.hooked = s.hook_failed = false;
+    s.reload_seen = true;
+    if (!s.fake) patch_registry().forget_moved(); // records of unloaded DLLs could overlap the new copy
+    if (!wanted) return true;
+    if (install_hooks(s)) note("mods: filesystem_stdio.dll was loaded again (%p -> %p): the mod folders are hooked again", static_cast<void*>(old),
+                               static_cast<void*>(now));
+    else note("mods: filesystem_stdio.dll was loaded again (%p -> %p): the mod folders are off until the game is started again",
+              static_cast<void*>(old), static_cast<void*>(now));
+    return true;
+}
+void reconnect_file_system(State& s) {
+    if (s.fake || !s.examined) return;
+    HMODULE now = GetModuleHandleW(L"filesystem_stdio.dll");
+    const bool back = now && now == s.examined && s.hooked && code_is(s.hooks[h_open].target(), hook_specs[h_open].code, hook_specs[h_open].check);
+    reconnect_file_system(s, now, back);
 }
 
 void self_root(std::wstring& root) {
@@ -700,6 +795,7 @@ void start(State& s, const std::wstring& root) {
 void mod_files_start(const std::wstring& root) {
     State& s = state();
     if (s.started) {
+        reconnect_file_system(s); // an engine restart loaded filesystem_stdio.dll again
         if (!s.index.empty() && !s.hooked) install_hooks(s); // filesystem_stdio was not loaded at the first call
         return;
     }
@@ -707,6 +803,47 @@ void mod_files_start(const std::wstring& root) {
     if (r.empty()) self_root(r);
     if (r.empty()) return;
     try { start(s, r); } catch (...) { note("mods: internal error while reading the mod folders"); }
+}
+
+bool mod_files_fs_loaded_again(const void* examined, const void* now, bool original_code_back) {
+    return examined && (now != examined || original_code_back);
+}
+
+void mod_files_filesystem_reloaded() {
+    if (!st || !st->started) return;
+    try { reconnect_file_system(*st); } catch (...) { note("mods: internal error while hooking the reloaded file system"); }
+}
+
+bool mod_files_reload_seen() {
+    if (!st) return false;
+    const bool seen = st->reload_seen;
+    st->reload_seen = false;
+    return seen;
+}
+
+void mod_files_trace(const char* text, void (*print)(const char*)) {
+    State& s = state();
+    char low[sizeof(s.trace_text)] = {};
+    std::size_t n = 0;
+    while (text && (*text == ' ' || *text == '\t')) ++text;
+    for (; text && text[n] && n + 1 < sizeof(low); ++n) {
+        const char c = text[n] == '\\' ? '/' : text[n];
+        low[n] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    while (n && (low[n - 1] == ' ' || low[n - 1] == '\t')) low[--n] = 0;
+    const bool stop = !low[0] || !std::strcmp(low, "off");
+    {
+        Lock lock(s);
+        std::memcpy(s.trace_text, stop ? "" : low, stop ? 1 : sizeof(low));
+        InterlockedExchange(&s.trace_lines, 0);
+        InterlockedExchange(&s.trace_on, stop ? 0 : 1);
+    }
+    char line[160];
+    if (stop) std::snprintf(line, sizeof(line), "file_trace: off");
+    else std::snprintf(line, sizeof(line), "file_trace: logging every file the game looks up whose path contains \"%s\" (blse.log, up to %ld lines)",
+                       low, trace_limit);
+    note("files: %s", line);
+    if (print) print(line);
 }
 
 void mod_files_report(void (*logfn)(const char*)) {
@@ -1024,6 +1161,29 @@ std::string mod_files_test_resolve(const char* name) {
     std::string scratch;
     const char* t = resolve(name, scratch);
     return t ? std::string(t) : std::string(name ? name : "");
+}
+
+bool mod_files_test_reload(const void* examined, const void* now, bool original_code_back, bool* cleared) {
+    if (cleared) *cleared = false;
+    if (!st || !st->fake) return false;
+    State& s = *st;
+    // What install_hooks leaves on the real file system (dummy pointers: never called in tests).
+    static int dummy = 0;
+    s.examined = s.fs = static_cast<HMODULE>(const_cast<void*>(examined));
+    s.fs_object = &dummy;
+    s.vtable = reinterpret_cast<void**>(&dummy);
+    for (auto& o : s.original) o = &dummy;
+    s.hooked = true;
+    const bool forgot = reconnect_file_system(s, static_cast<HMODULE>(const_cast<void*>(now)), original_code_back);
+    bool none = !s.fs && !s.examined && !s.fs_object && !s.vtable && !s.fs_close && !s.fs_read && !s.fs_size && !s.hooked && !s.hook_failed;
+    for (const auto* o : s.original) none = none && !o;
+    if (cleared) *cleared = none;
+    s.examined = s.fs = nullptr; // back to the plain fake layer
+    s.fs_object = nullptr;
+    s.vtable = nullptr;
+    for (auto& o : s.original) o = nullptr;
+    s.hooked = false;
+    return forgot;
 }
 
 void mod_files_test_reset() {

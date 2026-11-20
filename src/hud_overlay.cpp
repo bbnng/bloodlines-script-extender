@@ -7,6 +7,7 @@
 #include "menus.h"
 #include "frame_stats.h"
 #include "draw_callbacks.h"
+#include "scene_view.h"
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
@@ -510,6 +511,10 @@ void draw_elements(void* surface) {
             continue;
         }
         if (e.kind == HudKind::line || e.kind == HudKind::polygon) { draw_shape(vt, surface, e, wide, tall); continue; }
+        if (e.kind == HudKind::scene) { // models with their own camera; guarded by scene_view itself
+            draw_scene(surface, e.owner, e.id.c_str(), x0, y0, static_cast<int>((e.x + e.w) * wide), static_cast<int>((e.y + e.h) * tall), wide, tall);
+            continue;
+        }
         if (e.text.empty()) { e.text_wide = e.text_tall = 0; continue; }
         const std::uint32_t font = element_font(surface, e);
         if (!font) continue;
@@ -529,7 +534,7 @@ void draw_elements(void* surface) {
                 rect(vt, surface, slot_filled_rect, left, top + th * 11 / 20, left + tw, top + th * 11 / 20 + bar);
         }
     }
-    if (cursor && !hidden) draw_cursor(vt, surface, wide, tall); // game screens show their own pointer
+    if (cursor && !hidden && cursor_pointer_shown()) draw_cursor(vt, surface, wide, tall); // game screens show their own pointer
 }
 
 bool draw_guarded(void* surface) {
@@ -720,6 +725,16 @@ HudSet HudOverlay::set_image(Owner owner, const char* id, const char* material, 
     if (!e) return r;
     e->kind = HudKind::image; e->text.clear(); e->material = material; e->points.clear();
     e->x = x; e->y = y; e->w = w; e->h = h; e->color = color; e->border = 0;
+    return HudSet::ok;
+}
+
+HudSet HudOverlay::set_scene(Owner owner, const char* id, float x, float y, float w, float h) {
+    if (!valid_id(id) || !fraction(x) || !fraction(y) || !extent(w) || !extent(h)) return HudSet::invalid;
+    HudSet r;
+    HudElement* e = find_or_add(owner, id, r);
+    if (!e) return r;
+    e->kind = HudKind::scene; e->text.clear(); e->material.clear(); e->points.clear(); e->angle = 0;
+    e->x = x; e->y = y; e->w = w; e->h = h; e->color = 0; e->border = 0;
     return HudSet::ok;
 }
 

@@ -164,11 +164,9 @@ blse.extend_dialog('jack_tutorial.dlg', [(10001, 'A guard? Talk nice to him.', '
 blse.add_dialog_reply('jack_tutorial.dlg', 11, ('Seen the guard?', 10001))
 ```
 
-Giving an existing NPC a conversation: `blse.set_keyvalue(npc, 'dialogname', name)` ([world](world.md)). The name is saved with the NPC: a save made afterwards still names the mod's conversation; without the mod the NPC has nothing to say (the game logs "Could not load dialog file").
+Giving an existing NPC a conversation: `blse.set_keyvalue(npc, 'dialogname', name)` ([world](world.md)). Its voice files are made ready at that moment (the game does it only when an NPC appears, and plays no sound it has not prepared): add the voice files to your mod folder before the conversation is given. The name is saved with the NPC: a save made afterwards still names the mod's conversation; without the mod the NPC has nothing to say (the game logs "Could not load dialog file").
 
 A conversation can also be a real .dlg file in a [mod folder](mod-folders.md) (`<mod>/dlg/mymod/guard.dlg`), and nodes can be added to a game file with a `.dlg.append` merge file; a reply under one of the game's NPC lines always needs `add_dialog_reply`, because the game lists the replies that follow an NPC line by number.
-
-`examples/mods/guardtalk` is a complete example mod folder (a spawned NPC with its own conversation, a reply in Jack's tutorial conversation, and a quest).
 
 ### A row as a tuple
 

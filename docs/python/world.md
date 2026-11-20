@@ -8,7 +8,9 @@ Come here when your mod needs to:
 - give the player items or take them away (a shop, a reward, a crafting recipe);
 - find the NPCs around the player (an area effect, a radar);
 - read or change a game setting (`fps_max`, `r_drawviewmodel`) or read one of the game's files;
-- place the camera for a cut scene, change the field of view, or play a sound.
+- place the camera for a cut scene, change the field of view, or play a sound;
+- replace the game's lockpicking with a minigame of your own ([Lockpicking and other skill attempts](#lockpicking-and-other-skill-attempts));
+- slow the game down or nearly stop it, for slow motion or while a minigame is open ([Game speed](#game-speed)).
 
 NPCs' behaviour (who they fight, where they walk) is on its own page, [NPC AI](npc-ai.md); how characters look, in [Models and appearance](appearance.md).
 
@@ -494,7 +496,7 @@ if s and s[0] < 30:
 | `blse.get_fov()` | The player's field of view in degrees; `0` is the game's default (as it normally is); `None` outside a level |
 | `blse.set_fov(degrees)` | Sets it (1..179; `0` restores the default); 1 or 0. The game sets it itself when zooming |
 | `blse.camera_view()` | `(x, y, z, pitch, yaw, roll)`: where the last frame was rendered from, in first and third person (b0.5.31); `None` outside a level |
-| `blse.set_camera_view(x, y, z[, pitch, yaw, roll])` | Renders the game from this point (and with these angles; left out: the player's own; all three or none, else `ValueError`) until `clear_camera_view()`, the level ends or Python restarts (b0.5.32). Only the picture moves: the player still walks and aims as before, so it suits cut scenes and fixed cameras, not playing. While the camera has its own position the game is in third person (switched with its own toggle, and back afterwards), so the player's character is seen |
+| `blse.set_camera_view(x, y, z[, pitch, yaw, roll[, keep_mode]])` | Renders the game from this point (and with these angles; left out: the player's own; all three or none, else `ValueError`) until `clear_camera_view()`, the level ends or Python restarts (b0.5.32). Only the picture moves: the player still walks and aims as before, so it suits cut scenes and fixed cameras, not playing. While the camera has its own position the game is in third person (switched with its own toggle, and back afterwards), so the player's character is seen; `keep_mode` 1 (0.7) keeps first person |
 | `blse.set_camera_angles(pitch, yaw, roll)` | Renders with these angles from the player's own view point (b0.5.32). Walking with the picture turned away from where the player faces feels wrong: for moments, not for play |
 | `blse.clear_camera_view()` | The game's own view again (b0.5.32) |
 
@@ -553,7 +555,7 @@ Returns six numbers, or `None` outside a level.
 ### `blse.set_camera_view`
 
 ```python
-blse.set_camera_view(x, y, z[, pitch, yaw, roll])   # -> 1 or 0
+blse.set_camera_view(x, y, z[, pitch, yaw, roll[, keep_mode]])   # -> 1 or 0
 ```
 
 (b0.5.32) Draws the game from a camera you place, until you call `clear_camera_view()`, the level ends, or Python restarts.
@@ -562,11 +564,21 @@ When to use it: a cut scene, a security-camera view, a fixed camera looking at a
 
 - `x, y, z`: the camera's position.
 - `pitch, yaw, roll` (optional): the direction it looks. Give all three or none (giving one or two raises `ValueError`). Left out: the camera keeps the player's own view direction.
+- `keep_mode` (optional, 0.7; needs the three angles before it): `1` keeps the view mode the player has. See below.
 - Values must be ordinary numbers (not infinite, smaller than 10 million).
 
 Returns `1` if the camera is placed, `0` if not.
 
 Only the picture moves: the player still walks and aims as before, so this suits cut scenes and fixed cameras, not playing. While the camera has its own position, BLSE switches the game to third person (with the game's own toggle) so the player's character can be seen, and back to first person afterwards if it switched.
+
+With `keep_mode` 1 (0.7) there is no switch: the view mode stays as the player has it. Use it to hold the view still in first person, for example while your lock screen is open, so the game's own camera moves (the slide toward a door knob during lockpicking) don't show and there is no flash from switching modes. In first person the player's character is not drawn, and the hands and weapon are drawn at the placed view. If an earlier call switched to third person, BLSE switches back.
+
+```python
+v = blse.camera_view()                                          # where the player looks now
+blse.set_camera_view(v[0], v[1], v[2], v[3], v[4], v[5], 1)    # hold it, in first person
+# ... later
+blse.clear_camera_view()
+```
 
 ```python
 blse.set_camera_view(512, -300, 120, 10, 90, 0)    # look at the scene
@@ -713,3 +725,176 @@ Returns the length as a number (`1.5`), or `None` if the file is not found or is
 ```python
 seconds = blse.sound_length('mymod/line_01.wav')
 ```
+
+## Lockpicking and other skill attempts
+
+(0.7.) When the player uses a locked door with lockpicks, the game runs a timed **skill attempt**: the character fiddles with the lock for a while, then the game rolls dice against the lock's difficulty. With these functions a mod replaces that timed attempt with something of its own, such as a lockpicking minigame, and then tells the game how it ended.
+
+Every lock in the game works this way: door knobs (`prop_doorknob`), padlocks (`prop_padlock`), locks on containers (`item_container_lock`) and electronic door locks (`prop_doorknob_electronic`). The game calls them all **skill entities**. A few other things are skill entities too: hackable panels (`prop_hacking`), keypads (`prop_keypad`) and computer terminals. They have no key, so `skill_info` gives them an empty `key` and `has_key` 0. Taking `'*'` also takes these, and their start is not a lock's: a computer's start opens the computer's own screen and a hacking panel's starts its own hacking, and your mod's screen would come on top of the game's. Take them only if your mod handles them; this has not been tested in game.
+
+A first example: every locked door opens at once, without the game's waiting (a cheat, but it shows the whole flow).
+
+```python
+import blse
+
+def on_attempt(topic, data):
+    entity = int(data.split('\0')[0])
+    blse.skill_result(entity, 'success')   # unlocked; the map's OnSkillSuccess outputs fire
+
+blse.take_skill_attempts(['prop_doorknob'])
+blse.subscribe('blse.skill_attempt', on_attempt)
+```
+
+**What stays the game's, what becomes yours**
+
+When the player uses a lock your mod took, the game still does all of its own checks and its start, in this order:
+
+1. **Unlocked, or the player carries the key:** the game handles it as always (the key opens the door). Your mod never sees these.
+2. **Can the player try?** The game's own rules: a lock that needs a key stays shut, and without lockpicks the game says it needs lockpicks. Your mod never sees these either.
+3. **The start:** the game raises its **Intrusion** alert (owners who see you picking their lock react) and fires the lock's `OnSkillAttemptBegin` output.
+4. **The timed attempt:** this is the part your mod replaces. The game's waiting, its lockpick animation and its dice roll do not happen, so neither does what comes with each roll: the lock's `OnSkillAttemptCycle` output does not fire, and a botch does not show the game's own botch message. Instead BLSE sends `blse.skill_attempt`.
+5. **The end:** your mod calls `blse.skill_result`. `'success'` unlocks the lock and fires `OnSkillSuccess`, so doors that maps or quests watch keep working. `'fail'` and `'botch'` fire `OnSkillFail` and `OnSkillBotch`. `'cancel'` ends the attempt with no result (the player gave up).
+
+During the attempt the game holds the player still: the view does not turn and the player does not walk, as in the game's own lockpicking. The Esc menu does not end the attempt; it is still running when the menu closes.
+
+The attempt can also end without your mod:
+
+- **The player presses Use again:** the game's own way to stop. BLSE sends `blse.skill_attempt_end` with the reason `'use'`.
+- **The game ends it:** the player is hurt, a cutscene starts, the level changes, or the lock can no longer be tried (the player's lockpicks are taken away, or a map or another mod unlocks the lock): the reason is `'game'`.
+
+Close your screen when you get either one.
+
+**Read this first**
+
+- **Only while a level runs, on the main thread.** Outside a level the functions return `0` or `None`.
+- **Take only the classes you handle.** Another mod may take the others. When two mods take the same class, the one that took it first gets the attempts (Python mods share one place in that order: coordinate in your mod's own data if two Python mods take locks).
+- **Always end the attempt.** Until your mod calls `skill_result` (or the game ends it), the player is in the middle of an attempt and stands still. Call `skill_result(entity, 'cancel')` when the player leaves your screen.
+- **No saving during an attempt.** The game itself refuses to save while the player is in an attempt (quicksave does nothing; tested in game). Should a save still happen (a map's own autosave), it would keep the player held still but not the attempt, so the loaded game would have a player who cannot walk until they use the lock again. As a safety, end your attempt in [`blse.before_save`](events.md#blsebefore_save): `skill_result(entity, 'cancel')`, as the example below does.
+- **Your scripts starting again** (after an engine restart, `_restart`) drop Python's take-over, and an attempt Python held ends as `'cancel'`. Your script's start takes the classes again.
+- **Unavailable on a game build BLSE does not recognize**: `blse.skill_attempts_available()` is `0`, `take_skill_attempts` returns `0` and the game keeps its own lockpicking.
+
+### `blse.take_skill_attempts`
+
+```python
+blse.take_skill_attempts(classes)   # -> 1 or 0
+```
+
+Takes the player's attempts on these classes, or stops.
+
+- `classes`: a list of class names (`['prop_doorknob', 'prop_padlock']`), the same as one string (`'prop_doorknob, prop_padlock'`), `'*'` for every skill entity (all locks, and also computers, keypads and hacking panels: see above), or `None` (or `[]`) to stop. Each call replaces Python's earlier one.
+- Call it when your script starts: the take-over is kept and applies once BLSE has hooked the game (also when your script runs before that).
+- Returns `1`; `0` if this game build does not support it (the reason goes to `blse.log`). A bad class name raises `ValueError`.
+
+`blse.taken_skill_classes()` returns the list Python takes now. `blse.skill_attempts_available()` returns `1` if this game build supports all of this.
+
+### `blse.skill_info`
+
+```python
+blse.skill_info(entity)   # -> dict, or None
+```
+
+A lock's state, any time (also while no attempt runs). `entity`: its index or handle. `None` if the entity is not a lock.
+
+| Key | Meaning |
+|---|---|
+| `'entity'` | Its handle |
+| `'class'`, `'name'`, `'model'` | Its class, targetname and model (a door knob's model tells which knob it is: use it to pick how your lock looks) |
+| `'difficulty'` | How hard it is to pick. The game's maps use 0 to 10: 0 is an open door, most locked doors are 3 to 8, and 10 are the hardest |
+| `'skill'` | Which skill the game uses for it. Every lock in the game's maps says `1` |
+| `'locked'` | `1` while it is locked |
+| `'roll'` | The game's last roll for it: below 3 means locked (the game's `Lock` input sets 1, `Unlock` 3) |
+| `'attempts'` | How many attempts the game counted on it |
+| `'key'` | The name of the key item that opens it (`''` none) |
+| `'has_key'` | `1` if the player carries that key |
+| `'requires_key'` | `1` if only the key opens it (it cannot be picked) |
+| `'active'` | `1` while the player's current attempt is on this lock |
+| `'taken'`, `'taken_by'` | `1` and `'python'` (or a plugin's name) while a mod holds that attempt |
+
+### `blse.skill_result`
+
+```python
+blse.skill_result(entity, result)   # -> 1 or 0
+```
+
+Ends an attempt with a result, through the game's own code.
+
+| `result` | What the game does |
+|---|---|
+| `'success'` | The lock opens (its roll becomes 3) and its `OnSkillSuccess` output fires |
+| `'fail'` | It stays locked (roll 1) and `OnSkillFail` fires |
+| `'botch'` | It stays locked (roll 0) and `OnSkillBotch` fires |
+| `'cancel'` | No result: the attempt just ends |
+
+Each of them also ends the player's attempt on that lock, when there is one (the game puts the player's weapon back and frees them). `'success'`, `'fail'` and `'botch'` also work on a lock without an attempt: a quest that opens a door with a story event, for example.
+
+Returns `1`, or `0` if the entity is not a lock or no level runs (the reason goes to `blse.log`). Another word for `result` raises `ValueError`.
+
+### The events `blse.skill_attempt` and `blse.skill_attempt_end`
+
+`blse.skill_attempt`: the player started an attempt on a lock your mod took. Open your screen here. Payload, in order (`data.split('\0')`):
+
+- the lock's handle (pass it to `skill_info` and `skill_result`);
+- its class, targetname and model;
+- its skill type and difficulty;
+- who holds the attempt: `'python'` or a plugin's name.
+
+`blse.skill_attempt_end`: that attempt ended. Payload: the handle, then the reason: `'success'`, `'fail'`, `'botch'` or `'cancel'` (from `skill_result`, or `'cancel'` when its owner went away), `'use'` (the player pressed Use again) or `'game'` (the game ended it, also when the lock can no longer be tried).
+
+### A lockpicking screen
+
+The shape of a full mod: take the doors, open a screen on each attempt, end it with the result.
+
+```python
+import blse
+
+state = {'lock': 0}
+
+def on_attempt(topic, data):
+    f = data.split('\0')
+    if f[6] != 'python':
+        return
+    state['lock'] = int(f[0])
+    info = blse.skill_info(state['lock'])
+    open_my_screen(info['difficulty'], info['model'])   # the mod's own minigame
+
+def on_end(topic, data):
+    if int(data.split('\0')[0]) == state['lock']:
+        state['lock'] = 0
+        close_my_screen()
+
+def finished(opened):        # called by the minigame
+    if state['lock']:
+        blse.skill_result(state['lock'], opened and 'success' or 'cancel')
+
+def on_before_save(topic, data):   # safety: the game does not save during an attempt anyway
+    if state['lock']:
+        blse.skill_result(state['lock'], 'cancel')
+
+blse.take_skill_attempts(['prop_doorknob', 'prop_padlock', 'item_container_lock'])
+blse.subscribe('blse.skill_attempt', on_attempt)
+blse.subscribe('blse.skill_attempt_end', on_end)
+blse.subscribe('blse.before_save', on_before_save)
+```
+
+A 3D lock for such a screen: see [3D scenes](scenes.md). To hide the mouse pointer while the mouse steers the pick: `blse.hud_cursor(1, 0)` ([cursor mode](interface.md#blsehud_cursor)).
+
+## Game speed
+
+(0.7.) `blse.time_scale` slows the whole game down, or nearly stops it: for slow motion, or while your lockpicking screen is open so that nobody walks in on the player.
+
+```python
+blse.time_scale(0.3)     # slow motion: the world runs at 30%
+blse.time_scale(0.001)   # nearly stopped (the smallest value)
+blse.time_scale(1)       # your request ends: normal speed again
+speed = blse.time_scale()  # the speed the game runs at now, e.g. 0.3
+```
+
+**What slows down:** everything the game simulates: NPCs, their animations, physics, fires, timers, the player too. **What keeps real speed:** the HUD overlay, [3D scenes](scenes.md), sounds, and BLSE's events (`blse.game_frame` keeps coming; each frame just covers less game time). So a minigame drawn with the overlay runs normally while the world around the player stands still.
+
+**Several mods:** each plugin asks for one speed of its own, and all Python scripts together share one request: the last `time_scale` call from any script replaces it, and `time_scale(1)` from any script ends it. The slowest request applies. When the last request ends, BLSE sets back the speed from before the first one (normally 1, or what the player set in the console).
+
+**Requests end by themselves** at every level end (a level change, loading a save), when your scripts start again (`_restart`, an engine restart), and for a plugin when it is unloaded or crashes. So a missed case in your mod cannot leave the game in slow motion for good. If you want slow motion again after a level change, ask again.
+
+`blse.time_scale(scale)` returns `1`, or `0` if it was refused (logged; outside a running game's main thread). A number outside 0.001 to 10 raises `ValueError`. The engine ignores 0, which is why the smallest value is 0.001: at that speed one second of game time takes about 17 minutes. Values above 1 speed the game up.
+
+BLSE sets the engine's `host_timescale` setting; the game reads it every frame. Do not set `host_timescale` yourself with `set_cvar`: BLSE would not know about it, and the next request would overwrite it.

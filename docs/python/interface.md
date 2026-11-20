@@ -60,7 +60,7 @@ blse.show_text('Your sire would be proud.')
 blse.show_text('Blood: 100% restored', 'top')
 ```
 
-Any characters are safe, `%` included, and `50% done` or `100%!` look exactly as written. On screen (`center`, `top`) the game runs the shown text through its text formatting once more, so a literal `%s` or `%n` (also `% s`, `%5s`) gets a separator after the `%`, which the game's font shows as a dot (`%.s`). The game shows text in the Windows code page: UTF-8 text (what most editors save) is converted to it, and a character the code page does not have is shown as `?`; text longer than about 190 bytes is cut. A word starting with `#` is replaced if the game has a localization entry with that name. Raises `RuntimeError` if no level is running.
+Any characters are safe, `%` included, and `50% done` or `100%!` look exactly as written. On screen (`center`, `top`) the game runs the shown text through its text formatting once more, so a literal `%s` or `%n` (also `% s`, `%5s`, `%*5s`, and a `%` that ends another one, as in `%5%`) gets a separator after the `%`, which the game's font shows as a dot (`%.s`). The game shows text in the Windows code page: UTF-8 text (what most editors save) is converted to it, and a character the code page does not have is shown as `?`; text longer than about 190 bytes is cut. Text that starts with `#` is replaced by the game's message of that name (`#NAME` looks up `NAME` in the game's message table, `scripts/titles.txt`), if there is one; only the first character counts, and the game's message is shown as the game wrote it. Raises `RuntimeError` if no level is running.
 
 ### `blse.show_text`
 
@@ -79,7 +79,48 @@ blse.show_text('The door is locked.')
 blse.show_text('Debug: entered the alley', 'console')
 ```
 
+## Hiding the game's HUD
+
+(0.7.) `blse.hide_game_hud` hides the game's own HUD while your full-screen interface is up: a lock screen, a photo mode, a cut scene.
+
+```python
+blse.hide_game_hud(1)        # hide it (at once, no fade)
+blse.hide_game_hud(0)        # your request ends
+hidden = blse.hide_game_hud()  # 1 if some mod has it hidden
+```
+
+- **What hides:** the health ankh, the blood bar, the stealth meter, the Disciplines, the use icon, info texts, timers and the subtitles at the top left. The dialogue, signs and the credits stay. So do BLSE's own HUD overlay, [3D scenes](scenes.md) and [effects](effects.md): draw your interface with those.
+- **Shared by mods:** the HUD stays hidden while any mod asks, and comes back when the last one lets go. Only what BLSE hid is shown again, so a part another mod or the game hid stays hidden. All Python scripts together count as one mod here: `hide_game_hud(0)` from any script ends the scripts' request, also one another script made. (Each native plugin has a request of its own.)
+- **When requests end by themselves:** at every level end (also loading a save) and when Python starts again. Ask again in the new level if you still need it.
+- Returns `1`, or `0` if refused (logged): outside a running level, or not on the game's thread.
+- If a future game update moves the HUD's code, only the subtitles hide, and the log says so.
+
+```python
+def open_lock_screen():
+    blse.hide_game_hud(1)
+    # ... draw the lock with a scene and the HUD overlay ...
+
+def close_lock_screen():
+    blse.hide_game_hud(0)
+```
+
+**Keeping it hidden through level changes and loads** (a "no HUD" option, an immersion mod): requests end at every level end on purpose, so a mod that forgets to let go can't leave the player without a HUD for good. Ask again whenever a level starts; `blse.level_init` comes at every level change and every load:
+
+```python
+import blse
+
+def on_level(topic, data):
+    if my_settings_say_no_hud():      # e.g. from your mod's .ini file
+        blse.hide_game_hud(1)
+
+blse.subscribe('blse.level_init', on_level)
+if my_settings_say_no_hud():
+    blse.hide_game_hud(1)             # the level already running when the script starts
+```
+
 ## HUD overlay
+
+Game models (`.mdl`) with their own camera and lights can be drawn in a rectangle of the overlay too: see [3D scenes](scenes.md).
 
 Text elements that stay on screen while a level runs, drawn every frame on top of the game's interface (b0.5.18, requires the analyzed `vguimatsurface.dll`, which both the original game and the Unofficial Patch ship):
 
@@ -176,7 +217,7 @@ if size:
 | `blse.hud_box(id, x, y, w, h[, color[, border]])` | A filled box; `w`, `h` are fractions of the screen. `color` default `'#00000080'` (half-transparent black; alpha `00` = no fill), `border` the color of a 1-pixel outline (default none). Returns 1 |
 | `blse.hud_image(id, material, x, y, w, h[, color])` | The material file `materials/<material>.vmt` stretched over the rectangle, e.g. `'interface/mainmenu/vtm_title'`, tinted by `color` (default white = unchanged). Mods can ship their own `.vmt`/`.vtf` (an `UnlitGeneric` material with `$translucent`, `$vertexcolor` and `$vertexalpha`, like the game's interface materials). A missing material is drawn as the game's error texture. Up to 32 different materials at once. Returns 1 |
 | `blse.hud_clickable(id[, on])` | Makes any element clickable (or not, `on=0`); 1 if it exists |
-| `blse.hud_cursor([on])` | Cursor mode on (default) or off. While it is on (for any mod), the mouse stops turning the view, a pointer is drawn, mouse buttons do not reach the game, and clicks are published as `blse.hud_click`. Ends at every level change. Raises `RuntimeError` when no level runs |
+| `blse.hud_cursor([on[, pointer]])` | Cursor mode on (default) or off. While it is on (for any mod), the mouse stops turning the view, a pointer is drawn (`pointer=0`: none, 0.7), mouse buttons do not reach the game, and clicks are published as `blse.hud_click`. Ends at every level change. Raises `RuntimeError` when no level runs |
 | `blse.hud_click` | `id, button, x, y, owner = data.split('\0')`: a click (`MOUSE1`..`MOUSE3`; the wheel as `MWHEELUP` / `MWHEELDOWN`, e.g. to scroll a list) at `x`, `y` (fractions of the screen) on the topmost clickable element `id` (`''` for none) of `owner` (`'python'` or a plugin's name) |
 
 Elements are drawn in the order they were first created, so later ones are on top; setting an id again keeps its place, even when its kind changes (`hud_set` on a box id turns it into text). The clickable area of a text element is its drawn size.
@@ -231,11 +272,12 @@ Makes one of Python's elements react to clicks in cursor mode (`on` 1, the defau
 ### `blse.hud_cursor`
 
 ```python
-blse.hud_cursor([on])   # -> 1
+blse.hud_cursor([on[, pointer]])   # -> 1
 ```
 
 Turns cursor mode on (`on` 1, the default) or off (`0`) for Python. While any mod has it on, the mouse moves a pointer instead of turning the view, mouse buttons do not reach the game, and clicks are sent as `blse.hud_click`. Turn it on when your panel opens and off when it closes.
 
+- `pointer` (0.7): `1` (the default) draws the mouse pointer, `0` hides it. The mouse still moves freely, [`blse.mouse_move`](input.md#blsemouse_move) still reports where it is, and clicks are still sent. Use it for a screen the mouse steers without pointing at anything: a lockpick that follows the mouse, a dial, a camera you drag around. The pointer is drawn while any mod in cursor mode wants it, so another mod's open panel brings it back. The game's own menus and screens (the Esc menu, the console, the inventory, a conversation) always show their pointer.
 - Returns `1`. Raises `RuntimeError` if no level runs, or if this game version is not recognized.
 
 Note: it ends by itself at every level change.
@@ -342,7 +384,7 @@ def show_wheel(selected):
     blse.hud_font('label', 'Georgia', 700, 'italic')
 ```
 
-Slow motion needs nothing new: `blse.set_cvar('host_timescale', '0.3')` slows the game. BLSE has no full-screen effects for Python (blur, colour filters): a game effect material drawn as a full-screen `hud_image` is low resolution and covers the HUD. A tint is a full-screen `hud_box`; native plugins can draw effects with Direct3D 9 (see the plugin page "Drawing with Direct3D 9").
+Slow motion: `blse.time_scale(0.3)` (0.7, see [Game speed](world.md#game-speed)). BLSE has no full-screen effects for Python (blur, colour filters): a game effect material drawn as a full-screen `hud_image` is low resolution and covers the HUD. A tint is a full-screen `hud_box`; native plugins can draw effects with Direct3D 9 (see the plugin page "Drawing with Direct3D 9").
 
 #### `blse.hud_line`
 

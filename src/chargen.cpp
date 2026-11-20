@@ -352,7 +352,7 @@ bool swap(unsigned char* base, CommandHook& h) {
     h.original = reinterpret_cast<CommandFn>(base + h.thunk);
     void* replacement = reinterpret_cast<void*>(h.wrapper);
     if (!write_protected(slot, &replacement, sizeof(replacement))) return false;
-    claim_internal_patch(slot, sizeof(void*), PatchKind::pointer, "character creation events");
+    claim_internal_patch(slot, sizeof(void*), PatchKind::pointer, "character creation events", &now);
     return true;
 }
 // Puts the first `count` commands' callbacks back (their thunks), as `swap` found them.

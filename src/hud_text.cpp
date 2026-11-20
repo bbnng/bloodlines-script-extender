@@ -33,26 +33,16 @@ bool text_kind_from_name(const char* name, TextKind& kind) {
     return true;
 }
 
-// The conversion character of the printf directive that starts just after a '%' at `p`, as the
-// game's CRT reads it: flags, a width (digits or '*'), a precision ('.' and digits or '*') and size
-// prefixes (h l L w F N I I32 I64) come first. 0 if the text ends.
-char directive_type(const char* p) {
-    while (*p && std::strchr(" #+-0", *p)) ++p;
-    if (*p == '*') ++p; else while (*p >= '0' && *p <= '9') ++p;
-    if (*p == '.') {
-        ++p;
-        if (*p == '*') ++p; else while (*p >= '0' && *p <= '9') ++p;
-    }
-    for (;;) {
-        if (*p && std::strchr("hlLwFN", *p)) { ++p; continue; }
-        if (*p == 'I') {
-            ++p;
-            if ((p[0] == '3' && p[1] == '2') || (p[0] == '6' && p[1] == '4')) p += 2;
-            continue;
-        }
-        break;
-    }
-    return *p;
+// The first character after the printf directive that starts just after a '%' at `p`: what the
+// CRT reads as its conversion character, if the directive gets that far. Everything a directive
+// can hold before it is skipped, in any order: flags, width and precision (digits, '*', '.') and
+// size prefixes (h l L w F N I, and j z t of newer runtimes). This is wider than the game's CRT on
+// purpose ("%*5s" and "%.*5s" are a width/precision of '*' and digits, which the stricter
+// parser before missed; vstdlib.dll's CRT is not available to check): a guard too many only shows
+// a dot, one too few crashes the game. 0 if the text ends.
+const char* directive_end(const char* p) {
+    while (*p && std::strchr(" #+-0123456789*.hlLwFNIjzt", *p)) ++p;
+    return p;
 }
 
 std::string escape_text(const char* text, TextKind kind) {
@@ -72,6 +62,10 @@ std::string escape_text(const char* text, TextKind kind) {
     // (the game's font shows it as a dot; a space after the '%' becomes it). Every other '%' is
     // shown exactly as written: "50% done" only makes that pass print a number into its buffer.
     // A "%%" pair is shown as written too: that pass reads it as one literal '%'.
+    // A directive that does not end in a conversion character but in a '%' ("%5%", "% %") makes
+    // that pass print the '%' and start a new directive with the next character: "%5%%s" there is
+    // "%5%" and then "%s", not "%5" and a "%%" pair. Such a '%' gets the guard too, so the pass
+    // starts afresh where this loop does.
     const bool on_screen = kind != TextKind::console;
     const std::size_t limit = kind == TextKind::console ? max_text_bytes - 1 : max_text_bytes; // room for "\n"
     for (const char* p = text; *p; ++p) {
@@ -83,8 +77,9 @@ std::string escape_text(const char* text, TextKind kind) {
                 ++p;
                 continue;
             }
-            const char type = on_screen ? directive_type(p + 1) : 0;
-            const bool guard = type && std::strchr("sSZn", type);
+            const char* end = on_screen ? directive_end(p + 1) : p + 1;
+            const char type = on_screen ? *end : 0;
+            const bool guard = type && (std::strchr("sSZn", type) || (type == '%' && end > p + 1));
             if (out.size() + percent_size + (guard ? 1 : 0) > limit) break;
             out.append(percent);
             if (guard) {
@@ -99,7 +94,13 @@ std::string escape_text(const char* text, TextKind kind) {
         if (c >= 0xF0) n = 4; else if (c >= 0xE0) n = 3; else if (c >= 0xC0) n = 2;
         std::size_t k = 0;
         while (k < n && p[k]) ++k;
-        if (k < n) break; // a truncated sequence at the end is dropped
+        if (k < n) {
+            // Console text is UTF-8: a truncated sequence at the end is dropped. On-screen text is in
+            // the Windows code page (to_game_text): a last byte such as 0xE9 is a letter ("Caf\xE9",
+            // it was dropped, and with it the last letter of most Cyrillic texts).
+            if (!on_screen) break;
+            n = 1;
+        }
         // A malformed prefix must never swallow an ASCII '%' and bypass its escaping. Other bytes
         // pass unchanged (scripts may write the Windows code page): an invalid lead byte is one byte.
         for (std::size_t j = 1; j < n; ++j)

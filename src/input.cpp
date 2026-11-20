@@ -120,6 +120,15 @@ CursorRequests cursor_requests;
 bool cursor_on = false; // the mouse is released for the cursor
 bool cursor_checked = false; // install_cursor succeeded or failed for good (per engine start)
 bool level_hooked = false;
+// Cursor mode is on and a mod hid the pointer (0.7). Not while the game's own UI is up (the Esc menu,
+// its dialogs, the console, a game screen such as the inventory or a conversation): those need their pointer.
+// The loading screen does not count: it is still listed while it fades out over the game, and
+// cursor mode ends with the level anyway.
+bool not_loading(const char* screen) { return std::strcmp(screen, "loading") != 0; }
+bool pointer_hidden() {
+    return cursor_on && !cursor_requests.pointer_shown() && GetCurrentThreadId() == main_thread && !screen_open(not_loading) &&
+           !game_ui_active();
+}
 
 void logf(const char* format, ...) {
     if (!log_fn) return;
@@ -141,7 +150,12 @@ void publish(const char* topic, const std::string& payload) {
     try { bus->publish(topic, payload.data(), payload.size()); } catch (...) {}
 }
 
+#ifdef BLSE_OFFLINE_TESTS
+KeyEventFn test_key_event = nullptr; // input_test_bind
+KeyEventFn original_key_event() { return test_key_event ? test_key_event : key_hook ? reinterpret_cast<KeyEventFn>(key_hook->original()) : nullptr; }
+#else
 KeyEventFn original_key_event() { return key_hook ? reinterpret_cast<KeyEventFn>(key_hook->original()) : nullptr; }
+#endif
 
 std::string control_command[key_count]; // the command a press ran, until its release
 
@@ -409,6 +423,11 @@ LRESULT CALLBACK text_window_proc(HWND w, UINT message, WPARAM wparam, LPARAM lp
     if (!self) return DefWindowProcW(w, message, wparam, lparam); // cannot happen: only chained windows call this
     const bool unicode_window = self->unicode;
     const WNDPROC previous_proc = self->previous;
+    // Cursor mode with the pointer hidden: Windows asks for a pointer at every mouse move; none.
+    if (message == WM_SETCURSOR && LOWORD(lparam) == HTCLIENT && pointer_hidden()) {
+        SetCursor(nullptr);
+        return TRUE;
+    }
     if (message == WM_LBUTTONDOWN && cursor_on && cursor_logs < 8 && GetCurrentThreadId() == main_thread) {
         ++cursor_logs;
         logf("input: the game window got a left click in cursor mode");
@@ -449,6 +468,40 @@ void update_hover() {
     s.push_back('\0');
     s += owner_label(owner);
     publish(BLSE_MSG_HUD_HOVER, s);
+}
+
+// The game's UI (vgui2.dll, vguimatsurface.dll) shows the Windows pointer in cursor mode with
+// USER32 SetCursor. While a mod hides the pointer, every pointer it sets becomes none.
+typedef HCURSOR (WINAPI* SetCursorFn)(HCURSOR);
+SetCursorFn original_set_cursor_vgui = nullptr, original_set_cursor_surface = nullptr;
+HCURSOR WINAPI hook_set_cursor_vgui(HCURSOR c) {
+    return (original_set_cursor_vgui ? original_set_cursor_vgui : ::SetCursor)(pointer_hidden() ? nullptr : c);
+}
+HCURSOR WINAPI hook_set_cursor_surface(HCURSOR c) {
+    return (original_set_cursor_surface ? original_set_cursor_surface : ::SetCursor)(pointer_hidden() ? nullptr : c);
+}
+void hook_ui_set_cursor() {
+    struct Target { const wchar_t* module; void* detour; SetCursorFn* original; };
+    const Target targets[] = {
+        {L"vgui2.dll", reinterpret_cast<void*>(&hook_set_cursor_vgui), &original_set_cursor_vgui},
+        {L"vguimatsurface.dll", reinterpret_cast<void*>(&hook_set_cursor_surface), &original_set_cursor_surface},
+    };
+    for (const auto& t : targets) {
+        HMODULE m = GetModuleHandleW(t.module);
+        if (!m) continue;
+        if (void* p = patch_import(m, "USER32.dll", "SetCursor", t.detour, "hidden cursor pointer"))
+            *t.original = reinterpret_cast<SetCursorFn>(p);
+    }
+}
+// Applies a change of the hidden state at once (Windows keeps the last pointer until something sets one).
+bool pointer_was_hidden = false;
+void apply_pointer() {
+    const bool hidden = pointer_hidden();
+    if (hidden == pointer_was_hidden) return;
+    pointer_was_hidden = hidden;
+    if (hidden) ::SetCursor(nullptr);
+    else if (cursor_on) ::SetCursor(LoadCursor(nullptr, IDC_ARROW)); // shown again; the game's UI sets its own at the next move
+    // (cursor mode off: the game takes the mouse back and needs no pointer)
 }
 
 void __fastcall hook_activate_mouse(void* self, void* edx) {
@@ -505,7 +558,7 @@ const char* install_cursor(std::uintptr_t engine) {
     vtable[slot_activate_mouse] = reinterpret_cast<void*>(&hook_activate_mouse);
     DWORD ignored = 0;
     VirtualProtect(&vtable[slot_activate_mouse], sizeof(void*), old, &ignored);
-    claim_internal_patch(&vtable[slot_activate_mouse], sizeof(void*), PatchKind::pointer, "cursor mode");
+    claim_internal_patch(&vtable[slot_activate_mouse], sizeof(void*), PatchKind::pointer, "cursor mode", &activate);
     client_vtable = vtable;
     client_object = object;
     return nullptr;
@@ -600,7 +653,23 @@ void CursorRequests::set(Owner owner, bool on) {
     }
     if (on) owners_.push_back(owner);
 }
-void CursorRequests::remove_owner(Owner owner) { set(owner, false); }
+void CursorRequests::set_pointer(Owner owner, bool shown) {
+    for (auto it = no_pointer_.begin(); it != no_pointer_.end(); ++it) {
+        if (*it != owner) continue;
+        if (shown) no_pointer_.erase(it);
+        return;
+    }
+    if (!shown) no_pointer_.push_back(owner);
+}
+bool CursorRequests::pointer_shown() const {
+    for (Owner o : owners_) {
+        bool hidden = false;
+        for (Owner h : no_pointer_) if (h == o) { hidden = true; break; }
+        if (!hidden) return true;
+    }
+    return false;
+}
+void CursorRequests::remove_owner(Owner owner) { set(owner, false); set_pointer(owner, true); }
 
 const char* input_context(int key) {
     if (screen_open(is_console)) return "console";
@@ -772,7 +841,7 @@ void input_tick(bool game_frame) {
     if (!input_available() || GetCurrentThreadId() != main_thread) return;
     if (!cursor_checked) {
         const char* problem = install_cursor(engine_base);
-        if (!problem) { cursor_checked = true; logf("input: cursor mode available"); }
+        if (!problem) { cursor_checked = true; hook_ui_set_cursor(); logf("input: cursor mode available"); }
         else if (std::strcmp(problem, "the client interface is not set yet") != 0) {
             cursor_checked = true;
             client_object = nullptr;
@@ -782,6 +851,7 @@ void input_tick(bool game_frame) {
     // Mouse capture changes only at game frames and on request, not while the surface paints.
     if (game_frame) {
         apply_cursor();
+        apply_pointer();
         try { update_hover(); } catch (...) {}
     }
     // Typed characters for text entry: chain the game window's procedure (once per window).
@@ -847,10 +917,20 @@ bool set_cursor_mode(Owner owner, bool on) {
     if (on && !level_running()) return false;
     cursor_requests.set(owner, on);
     apply_cursor();
+    apply_pointer();
     return true;
 }
 
 bool cursor_mode() { return cursor_on; }
+
+bool set_cursor_pointer(Owner owner, bool shown) {
+    if (!cursor_available() || GetCurrentThreadId() != main_thread) return false;
+    cursor_requests.set_pointer(owner, shown);
+    apply_pointer();
+    return true;
+}
+
+bool cursor_pointer_shown() { return cursor_on && cursor_requests.pointer_shown(); }
 
 bool control_active(const char* command) {
     if (!command || !*command) return false;
@@ -885,4 +965,48 @@ void remove_input_owner(Owner owner) {
     for (int k = 0; k < key_count; ++k)
         if (sim_held[k] && tap_owner[k] == owner) { sim_held[k] = false; pending_tap[k] = 1; }
 }
+
+void input_engine_restart(bool engine_reloaded) {
+    // client.dll (always loaded again): no call into the old client object; install_input resets
+    // cursor_checked, so the new client is looked at only once it is ready.
+    client_object = nullptr;
+    cursor_requests.clear();
+    cursor_on = false;
+    cursor_checked = true;
+    drag_id.clear();
+    if (!engine_reloaded) return;
+    // engine.dll loaded again: its old copy is gone (or another DLL is at its address). Nothing is
+    // written; install_input hooks the new copy (key_hook null makes it install again).
+    key_hook = nullptr; // never freed, like every hook
+    dispatch_hook = nullptr;
+    keydown = nullptr;
+    keybindings = nullptr;
+    update_mouse = nullptr;
+    ui_active_a = ui_active_b = nullptr;
+    engine_base = 0;
+#ifdef BLSE_OFFLINE_TESTS
+    test_key_event = nullptr;
+#endif
+    std::memset(pending_tap, 0, sizeof(pending_tap)); // pressed in the old engine; the new one starts with all keys up
+    std::memset(sim_held, 0, sizeof(sim_held));
+    std::memset(consumed, 0, sizeof(consumed));
+    std::memset(held, 0, sizeof(held));
+    for (auto& c : control_command) c.clear();
+}
+
+#ifdef BLSE_OFFLINE_TESTS
+void input_test_bind(volatile int* down, char** bindings, void (__cdecl* key_event)(int, int), DWORD thread) {
+    static InlineHook placeholder; // input_available() needs a key hook; the calls go to `key_event`
+    key_hook = &placeholder;
+    test_key_event = key_event;
+    keydown = down;
+    keybindings = bindings;
+    main_thread = thread;
+}
+int input_test_pending() {
+    int n = 0;
+    for (int k = 0; k < key_count; ++k) n += (pending_tap[k] ? 1 : 0) + (sim_held[k] ? 1 : 0);
+    return n;
+}
+#endif
 }

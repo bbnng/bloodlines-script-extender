@@ -72,6 +72,8 @@ Sent once per `level_init`, just before the level's entities are destroyed (quit
 
 (b0.5.48) A level change was asked for (a door or exit, a taxi, a script); it happens on a later frame, so this comes before `level_shutdown`. Fields: `map, landmark = data.split('\0')` (`landmark` may be `''`). Reaches Python at the next safe point, still before the change. A companion mod decides here who goes along ([`block_companion_map`](companions.md)).
 
+Only changes that go through are sent, once each: the game ignores a second request in the same frame, and a mod that delays or drops level changes (CaineWorld holds a walk-through until its fade ends, and drops a trigger's repeats) sends the event when the change is made, not when it was asked for.
+
 ### blse.game_frame
 
 Sent after every server frame (many times a second). `data` is `'1'` if the game simulated this frame, `'0'` if it is paused (menus, the console with the game paused). Use it for work that must run continuously (a timer, checking a key); keep it cheap.
@@ -212,6 +214,8 @@ On recognized game builds:
 |---|---|
 | `blse.attack` | `kind, cls, name, handle, weapon, shots = data.split('\0')`: a character attacked. `kind` is `'melee'` (every character's swings and punches, once per swing) or `'ranged'` (every gun, the player's and NPCs' since b0.5.29; `weapon` is its classname, `shots` the bullets fired, usually `'1'`) |
 | `blse.quest_changed` | `quest, state = data.split('\0')`: the player's quest was set (`'Tutorial'`, `'2'`), from dialogue or a script. Sent every time it is set, also to the state it already had |
+| `blse.skill_attempt` | (0.7) The player started lockpicking a lock your mod took with `take_skill_attempts`: `entity, classname, name, model, skill, difficulty, who = data.split('\0')`. See [Lockpicking and other skill attempts](world.md#lockpicking-and-other-skill-attempts) |
+| `blse.skill_attempt_end` | (0.7) That attempt ended: `entity, reason = data.split('\0')`, reason `'success'`, `'fail'`, `'botch'`, `'cancel'`, `'use'` (the player pressed Use again) or `'game'` (the game ended it: damage, a cutscene, a level change, the lockpicks taken away) |
 | `blse.entity_input` | `input, cls, name, value, act_cls, act_name, caller_cls, caller_name, blocked = data.split('\0')` (`blocked` since b0.5.29: `'1'` if a rule or filter stopped it): an entity received an input: from the map (a door's `Use`, a relay's `Trigger`, `OpenWindow` on a sign) or from a game script (`pc.AwardExperience("Tutor01")` is the input `AwardExperience` sent to the player with the value `'Tutor01'`; activator and caller are then empty). Many per second in busy places: filter by input name early |
 
 Delivered at the end of the frame. Experience, Masquerade and Humanity changes are stat changes: `blse.stat_change` with the names `experience`, `masquerade` (it counts violations: it rises with each one) and `humanity`.
@@ -403,3 +407,5 @@ The order of events: saving sends `blse.before_save` (write your values now), th
 ## Engine restart
 
 When the game restarts its engine in-process, it clears all non-built-in modules and the `__main__` namespace. BLSE then registers a fresh `blse` module, and all previous Python subscriptions are dropped. Scripts that run again after the restart simply subscribe again. Native plugins keep their subscriptions.
+
+Some launchers (the GOG `Vampire.exe`) also load the engine itself again at a restart. BLSE handles that: mod folder files keep being served. But while your script runs again, and in its `blse.engine_restart` handler, the new engine is still starting. With such a launcher, `blse.is_key_down` returns 0, `blse.press_key` returns False and sounds do not play at that moment; they work again once the game has finished loading. Console variables already work. So read keys and play sounds from later events, such as a level start (`blse.level_init`), not at the top of a script.

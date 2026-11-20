@@ -58,8 +58,16 @@
 #include "item_classes_python.h"
 #include "outfits.h"
 #include "outfits_python.h"
+#include "scene_python.h"
+#include "fx.h"
+#include "fx_python.h"
+#include "scene_view.h"
 #include "draw_callbacks.h"
 #include "menu_sounds.h"
+#include "skill_attempts.h"
+#include "skill_python.h"
+#include "time_scale.h"
+#include "game_hud.h"
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -83,6 +91,9 @@ struct State {
     PluginManager* plugins = nullptr;
     DWORD main_thread = 0;
     bool hooks_done = false; // per engine start
+    // engine.dll and filesystem_stdio.dll as they were at the last engine start (the GOG
+    // Vampire.exe loads both again at an engine restart, the Steam one keeps them).
+    HMODULE engine_dll = nullptr, filesystem_dll = nullptr;
     DamageRules damage_rules;
     DamageFilters damage_filters;
     DisciplineRules discipline_rules;
@@ -285,13 +296,27 @@ void builtin_debug(void* user, const CommandArgs&) {
     std::size_t sounds = 0, models_seen = 0, files_read = 0;
     try { sounds = button_sounds().size(); } catch (...) {}
     model_anims_counts(models_seen, files_read);
-    char held2[300];
+    std::size_t scene_count = 0, scene_objects = 0, scene_natives = 0;
+    scene_counts(scene_count, scene_objects, scene_natives);
+    char held2[400];
     sprintf_s(held2, "held: %u draw callbacks, %u device callbacks, %u button sounds, %u button vtable copies, %u model animations, "
-                     "%u models seen, %u model files read",
+                     "%u models seen, %u model files read, %u scenes, %u scene objects, %u scene renderables",
               static_cast<unsigned>(draw_callback_count()), static_cast<unsigned>(device_callback_count()), static_cast<unsigned>(sounds),
               static_cast<unsigned>(menu_sound_copy_count()), static_cast<unsigned>(model_anim_registrations().size()),
-              static_cast<unsigned>(models_seen), static_cast<unsigned>(files_read));
-    for (const char* line : {static_cast<const char*>(memory), static_cast<const char*>(held), static_cast<const char*>(held2)}) {
+              static_cast<unsigned>(models_seen), static_cast<unsigned>(files_read), static_cast<unsigned>(scene_count),
+              static_cast<unsigned>(scene_objects), static_cast<unsigned>(scene_natives));
+    // the engine's model table (1024 models; nothing is freed until the engine restarts).
+    std::size_t models_added = 0, models_refused = 0;
+    int engine_models = -1;
+    scene_model_counts(models_added, engine_models, models_refused);
+    char known[24] = "unknown";
+    if (engine_models >= 0) sprintf_s(known, "%d", engine_models);
+    char held3[300];
+    sprintf_s(held3, "models: the engine knows %s of %d, BLSE added %u of at most %d (none once the engine knows %d), %u BLSE loads refused",
+              known, engine_model_slots, static_cast<unsigned>(models_added), max_scene_new_models, scene_model_table_limit,
+              static_cast<unsigned>(models_refused));
+    for (const char* line : {static_cast<const char*>(memory), static_cast<const char*>(held), static_cast<const char*>(held2),
+                             static_cast<const char*>(held3)}) {
         log::writef("blse_debug: %s", line);
         s.console->print(line);
         s.console->print("\n");
@@ -303,7 +328,13 @@ void builtin_anim_models(void*, const CommandArgs& a) {
     model_anims_console([](const char* text) { if (state && state->console) state->console->print(text); }, a.args);
 }
 
-// Built-in console command `item_classes`: new item classes from mods.
+// Built-in console command `file_trace <text>`: logs every file the game looks up whose path
+// contains the text (mod folders: why a file is not used); `file_trace` alone stops.
+void builtin_file_trace(void*, const CommandArgs& a) {
+    mod_files_trace(a.args, [](const char* text) { if (state && state->console) state->console->print(text); });
+}
+
+// Built-in console command `item_classes`: new item classes from mods (docs/python/mod-folders.md).
 void builtin_item_classes(void*, const CommandArgs&) {
     item_classes_console([](const char* text) { if (state && state->console) state->console->print(text); });
 }
@@ -324,6 +355,7 @@ void frame_work() {
     animation_tick(); // b0.5.49: animation events' hooks on first use, 'still' plays
     companions_tick(); // companions: arrivals and their data, before kept looks are applied again
     camera_tick();
+    fx_tick();         // particle effects: lives, made again at level starts; screen overlays
     models_tick();
     appearance_tick(); // b0.5.47: held flex values, kept looks
     outfits_tick();    // the player's outfit, after loads and level changes
@@ -334,6 +366,8 @@ void frame_work() {
 }
 void paint_tick() {
     input_tick(false);
+    scenes_tick(); // removed scenes' engine objects are freed on this (the main) thread
+    game_hud_tick(); // parts that switch themselves on are hidden again while a mod hides the HUD
     menu_tick();
     cvar_tick(state ? &state->bus : nullptr);
     if (!level_running() && state && state->plugins) state->plugins->run_tasks(); // no game frames then
@@ -355,6 +389,11 @@ void run_python_scripts(State& s) {
     install_animation_python(s.python, plugin_log); // b0.5.49: blse.play_animation and friends
     install_item_classes_python(s.python, plugin_log); // new item classes: blse.add_item_class
     install_outfits_python(s.python, plugin_log); // blse.add_outfit, blse.wear_outfit
+    install_scene_python(s.python, plugin_log);   // blse.scene_* (3D models in the HUD overlay)
+    install_fx_python(s.python, plugin_log);      // blse.fx_*, blse.screen_effect (particle effects, screen overlays)
+    install_skill_python(s.python, plugin_log);   // 0.7: blse.take_skill_attempts, skill_info, skill_result (lockpicking)
+    install_time_scale_python(s.python, plugin_log); // 0.7: blse.time_scale (game speed shared by mods)
+    install_game_hud_python(s.python, plugin_log);   // 0.7: blse.hide_game_hud (shared by mods)
     const ScriptRun r = run_scripts(s.python, dir, plugin_log);
     if (r.run || r.failed || r.skipped)
         log::writef("%u script(s) run, %u failed, %u skipped", r.run, r.failed, r.skipped);
@@ -367,6 +406,8 @@ void attach_console(State& s, bool final) {
     const char* reason = "";
     EngineConsole* engine = EngineConsole::bind(GetModuleHandleW(L"engine.dll"), &reason); // never freed: tiny, once per start
     if (!init_cvars(GetModuleHandleW(L"engine.dll")) && (engine || final)) log::write("console variables unavailable (VEngineCvar001 not found)");
+    init_time_scale(s.bus, s.main_thread, plugin_log); // 0.7: a new engine starts at normal speed
+    init_game_hud(s.bus, s.main_thread, plugin_log);   // 0.7: hiding the game's HUD, shared by mods
     if (engine || final) {
         const bool sounds = init_sound(GetModuleHandleW(L"engine.dll"));
         log::write(!sounds ? "sounds unavailable (IEngineSoundClient003 differs or is missing)"
@@ -391,9 +432,11 @@ void hook_game_events(State& s, bool final) {
     if (s.hooks_done) return;
     const GameEventsResult r = install_game_events(GetModuleHandleW(L"vampire.dll"), s.bus, s.main_thread, plugin_log);
     if (r.installed) { s.hooks_done = true; log::writef("game events: %s", r.reason); }
-    if (r.installed) log::write(install_level_change_event(GetModuleHandleW(L"engine.dll")) ? "level change event: installed"
-                                                                                           : "level change event unavailable: engine.dll's ChangeLevel differs");
-    else if (final) { s.hooks_done = true; log::writef("game events unavailable: %s", r.reason); }
+    if (r.installed) {
+        const char* why = install_level_change_event(GetModuleHandleW(L"engine.dll"));
+        if (why) log::writef("level change event unavailable: %s", why);
+        else log::write("level change event: installed");
+    } else if (final) { s.hooks_done = true; log::writef("game events unavailable: %s", r.reason); }
     if (r.installed) {
         // Build-specific: only on a recognized profile. Needs the game events: their server-frame
         // hook is the safe point at which queued output messages reach Python.
@@ -401,6 +444,8 @@ void hook_game_events(State& s, bool final) {
         log::writef(o.installed ? "entity outputs: %s" : "entity outputs unavailable: %s", o.reason);
         const GameplayResult gp = install_gameplay_events(GetModuleHandleW(L"vampire.dll"), s.info.build_profile, s.bus, s.main_thread, plugin_log);
         log::writef(gp.installed ? "gameplay events: %s" : "gameplay events unavailable: %s", gp.reason);
+        const SkillAttemptsResult sk = install_skill_attempts(GetModuleHandleW(L"vampire.dll"), s.info.build_profile, s.bus, s.main_thread, plugin_log);
+        log::writef(sk.installed ? "skill attempts: %s" : "skill attempts unavailable: %s", sk.reason);
         const ChargenResult cg = install_chargen_server(GetModuleHandleW(L"vampire.dll"), s.info.build_profile, s.bus, s.main_thread);
         log::writef(cg.installed ? "character creation (server): %s" : "character creation events unavailable (server): %s", cg.reason);
         const NpcAiResult ai = install_npc_ai(GetModuleHandleW(L"vampire.dll"), s.info.build_profile, s.bus, s.main_thread, plugin_log);
@@ -525,6 +570,7 @@ void on_game_loaded(const char*, const void*, std::size_t, void* user) {
 
 void first_start(State& s) {
     s.main_thread = GetCurrentThreadId();
+    animation_set_main_thread(s.main_thread); // rules made by plugins and scripts before init_animation
     s.root = self_directory() + L"blse\\";
     set_ini_folder(s.root + L"config\\"); // settings files without a mod folder of their name (b0.5.37)
     settings_root = s.root;
@@ -532,10 +578,13 @@ void first_start(State& s) {
     set_translations_folder(s.root + L"translations\\"); // mods' translated strings (b0.5.38)
     set_json_folder(s.root + L"data\\");                  // mods' JSON files (b0.5.40)
     set_entity_data_thread(s.main_thread);
+    init_scenes(plugin_log, s.main_thread); // 3D scenes (checked when first used)
     CreateDirectoryW(s.root.c_str(), nullptr);
     log::open(s.root + L"blse.log");
     log::writef("BLSE %s starting (process %lu)", runtime_version, GetCurrentProcessId());
     identify(s);
+    s.engine_dll = GetModuleHandleW(L"engine.dll");
+    s.filesystem_dll = GetModuleHandleW(L"filesystem_stdio.dll");
     mod_files_start(s.root); // normally already done at loaded_filesystem_stdio
     mod_files_report(plugin_log);
     for (const auto& line : ini_move_old_files()) log::write(line.c_str()); // a 0.6 install's config\*.ini
@@ -556,6 +605,8 @@ void first_start(State& s) {
     s.console->add(0, "blse_debug", "Logs the game's memory and what BLSE holds (to compare across loads).", builtin_debug, &s);
     s.console->add(0, "anim_models", "Lists animation files mods add to models, and the models changed so far (text: only those containing it).",
                    builtin_anim_models, &s);
+    s.console->add(0, "file_trace", "Logs every file the game looks up whose path contains the text (file_trace sound/character); file_trace alone stops.",
+                   builtin_file_trace, &s);
     s.console->add(0, "item_classes", "Lists the new item classes mods added (blse/items.txt, blse.add_item_class, plugins) and their templates.",
                    builtin_item_classes, &s);
     s.console->add(0, "outfits", "Lists the player outfits mods registered (blse/outfits.txt, blse.add_outfit, plugins), the worn one and the player's model.",
@@ -585,6 +636,10 @@ void first_start(State& s) {
         !s.bus.subscribe(internal_owner, BLSE_MSG_GAME_LOADED, on_game_loaded, &s))
         log::write("internal error: new-game detection unavailable");
     // A removed entity loses its stored values (b0.5.40). Payload: classname, name, handle.
+    // animation's level clean-up (mods' plays, one entity's rules) before plugins' and
+    // scripts' level_init handlers, which may play animations and make entity rules again.
+    animation_subscribe_level(s.bus);
+    init_fx(s.bus, s.main_thread, plugin_log); // particle effects: level, load and save events
     if (!s.bus.subscribe(internal_owner, BLSE_MSG_ENTITY_REMOVED, on_entity_removed, nullptr))
         log::write("internal error: values on removed entities are not cleaned up");
     if (!s.bus.subscribe(internal_owner, BLSE_MSG_LEVEL_SHUTDOWN, on_level_shutdown, nullptr))
@@ -626,8 +681,37 @@ void restart(State& s) {
     const std::uint32_t number = s.starts - 1;
     log::writef("engine restart #%u", number);
     log_modules("at the restart");
+    // the GOG Vampire.exe loads engine.dll and
+    // filesystem_stdio.dll again at an engine restart (often at another address, sometimes at the
+    // same one); the Steam one keeps them. A reload at the same address is seen by BLSE's patches in
+    // the DLL having their original bytes back, so this looks before forget_unloaded drops them.
+    const HMODULE engine_now = GetModuleHandleW(L"engine.dll"), filesystem_now = GetModuleHandleW(L"filesystem_stdio.dll");
+    const bool engine_again = patch_registry().module_loaded_again(reinterpret_cast<std::uintptr_t>(s.engine_dll),
+                                                                   reinterpret_cast<std::uintptr_t>(engine_now));
+    // The mod folders hook a reloaded file system again (if loaded_filesystem_stdio did not already),
+    // before the search paths below and before scripts provide files.
+    mod_files_filesystem_reloaded();
+    const bool filesystem_again = mod_files_reload_seen() ||
+                                  patch_registry().module_loaded_again(reinterpret_cast<std::uintptr_t>(s.filesystem_dll),
+                                                                       reinterpret_cast<std::uintptr_t>(filesystem_now));
+    if (filesystem_again)
+        log::writef("engine restart: filesystem_stdio.dll loaded again (%p -> %p)", static_cast<void*>(s.filesystem_dll), static_cast<void*>(filesystem_now));
+    if (engine_again)
+        log::writef("engine restart: engine.dll loaded again (%p -> %p): key input waits for the new copy (loaded_client), console variables "
+                    "bound to it now, sounds once the engine console is bound", static_cast<void*>(s.engine_dll), static_cast<void*>(engine_now));
+    s.engine_dll = engine_now;
+    s.filesystem_dll = filesystem_now;
     if (const std::size_t gone = patch_registry().forget_unloaded())
         log::writef("patches: %u record(s) of unloaded modules forgotten", static_cast<unsigned>(gone));
+    // Scripts and plugins below must not reach the old engine.dll (finding 7, 8). Key input is hooked
+    // again at loaded_client. Console variables: the engine ran Cvar_Init before it loads vampire.dll
+    // (Host_Init, engine.dll 0x2008ec20), so the new copy's ICvar works now. Sounds: S_Init runs only
+    // after vampire.dll is loaded, so they stay off until attach_console binds them again.
+    input_engine_restart(engine_again);
+    if (engine_again) {
+        if (!init_cvars(engine_now)) log::write("console variables unavailable until the engine console is bound");
+        init_sound(nullptr);
+    }
     items_engine_restart(); // before the Python cleanup below resets Python's item changes
     if (s.module) {
         s.module_installed = s.module->reinstall_after_restart();
@@ -635,10 +719,13 @@ void restart(State& s) {
     }
     mod_files_mount_search_paths(); // the launcher set the search paths again
     s.hooks_done = false; // vampire.dll was reloaded; hook its new vtable from the later callbacks
+    animation_engine_restart(); // animation rules from the scripts below are kept until init_animation sees the new vampire.dll
     entity_events_ready = false; // set again if entity events install on the new vampire.dll
     menus_done = false;   // menu events and the HUD overlay are checked again at the final callback
     reset_menu_state();
     draw_callbacks_engine_restart(); // device loss watched again (MaterialSystem.dll may be new)
+    scenes_engine_restart();         // scene definitions stay; their engine objects are made again
+    fx_engine_restart();             // particle effects: client.dll is new; Python's effects end (scripts make them again)
     // The old engine console may be gone; commands added until it is bound again (e.g. by scripts
     // that run below) are kept and registered on attach.
     if (s.console) s.console->attach(nullptr);

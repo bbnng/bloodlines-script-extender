@@ -62,7 +62,7 @@ py::MethodDef methods[] = {
     {"hud_box", nullptr, py::meth_varargs, "hud_box(id, x, y, w, h[, color[, border]]) -> 1. Shows or updates a filled box: x, y, w, h are fractions of the screen; color '#RRGGBB' or '#RRGGBBAA' (default '#00000080'); border the color of a 1-pixel outline (default none)."},
     {"hud_image", nullptr, py::meth_varargs, "hud_image(id, material, x, y, w, h[, color]) -> 1. Shows or updates an image: material is a path under materials/ without '.vmt' (e.g. 'interface/mainmenu/vtm_title'); color tints it (default white)."},
     {"hud_clickable", nullptr, py::meth_varargs, "hud_clickable(id[, on]) -> 1 if the element exists. Clicks on clickable elements are reported as blse.hud_click while cursor mode is on."},
-    {"hud_cursor", nullptr, py::meth_varargs, "hud_cursor([on]) -> 1. Cursor mode: frees the mouse from looking around, shows a pointer and reports clicks (blse.hud_click). Ends at level changes."},
+    {"hud_cursor", nullptr, py::meth_varargs, "hud_cursor([on[, pointer]]) -> 1. Cursor mode: frees the mouse from looking around, shows a pointer (pointer=0: none) and reports clicks (blse.hud_click). Ends at level changes."},
     {"is_key_down", nullptr, py::meth_varargs, "is_key_down(key) -> 1 if the key is held, else 0. key is a key name as in the bind command: 'a', '5', 'F5', 'SPACE', 'MOUSE1', 'KP_ENTER', ..."},
     {"key_binding", nullptr, py::meth_varargs, "key_binding(key) -> str. The command bound to the key ('' if none)."},
     {"keys_for", nullptr, py::meth_varargs, "keys_for(command) -> list of key names bound to command (e.g. '+jump')."},
@@ -110,7 +110,7 @@ py::MethodDef methods[] = {
     {"sound_length", nullptr, py::meth_varargs, "sound_length(file) -> seconds, or None if the file is not found or not a WAV or MP3 file."},
     {"menu_add_button", nullptr, py::meth_varargs, "menu_add_button(screen, parent_path, name, text, x, y, w, h) -> 1 or 0. Adds a button to an open screen; clicking it sends blse.menu_button (screen, path)."},
     {"menu_add_image", nullptr, py::meth_varargs, "menu_add_image(screen, parent_path, name, image, x, y, w, h) -> 1 or 0. Adds an image panel showing image (below materials/vgui/)."},
-    {"set_camera_view", nullptr, py::meth_varargs, "set_camera_view(x, y, z[, pitch, yaw, roll]) -> 1 or 0. Renders the game from this point (and with these angles) until clear_camera_view() or the level ends; the player still moves and aims as before."},
+    {"set_camera_view", nullptr, py::meth_varargs, "set_camera_view(x, y, z[, pitch, yaw, roll[, keep_mode]]) -> 1 or 0. Renders the game from this point (and with these angles) until clear_camera_view() or the level ends; the player still moves and aims as before. BLSE switches to third person meanwhile, unless keep_mode is 1."},
     {"set_camera_angles", nullptr, py::meth_varargs, "set_camera_angles(pitch, yaw, roll) -> 1 or 0. Renders with these angles from the player's own view point."},
     {"clear_camera_view", nullptr, py::meth_varargs, "clear_camera_view(). The game's own view again."},
     {"change_input", nullptr, py::meth_varargs, "change_input(input, target, value[, when]) -> 1. Entities (any if target is '', else by classname or name) get the input with value instead of its own (only when its own is when, if given); value None removes the change. Inputs without a value cannot be changed."},
@@ -1002,10 +1002,11 @@ py::Object* PythonModule::m_hud_clickable(py::Object*, py::Object* args) {
 
 py::Object* PythonModule::m_hud_cursor(py::Object*, py::Object* args) {
     auto* self = enter();
-    int on = 1;
-    if (!self || !self->api_.ArgParseTuple(args, "|i:hud_cursor", &on)) return nullptr;
+    int on = 1, pointer = 1;
+    if (!self || !self->api_.ArgParseTuple(args, "|ii:hud_cursor", &on, &pointer)) return nullptr;
     if (!cursor_available()) return self->fail(self->api_.ExcRuntimeError, "cursor mode is not available for this game build");
     if (!set_cursor_mode(python_owner, on != 0)) return self->fail(self->api_.ExcRuntimeError, "no level is running");
+    set_cursor_pointer(python_owner, on == 0 || pointer != 0); // 0.7: pointer 0 hides BLSE's pointer
     return self->integer(1);
 }
 
@@ -1821,11 +1822,12 @@ py::Object* PythonModule::m_set_camera_view(py::Object*, py::Object* args) {
     auto* self = enter();
     float origin[3] = {0, 0, 0};
     float angles[3] = {1e30f, 1e30f, 1e30f}; // left out: the player's own
-    if (!self || !self->api_.ArgParseTuple(args, "fff|fff:set_camera_view", &origin[0], &origin[1], &origin[2], &angles[0], &angles[1], &angles[2]))
+    int keep_mode = 0; // 0.7: 1 = no switch to third person
+    if (!self || !self->api_.ArgParseTuple(args, "fff|fffi:set_camera_view", &origin[0], &origin[1], &origin[2], &angles[0], &angles[1], &angles[2], &keep_mode))
         return nullptr;
     const int given = (angles[0] < 1e29f) + (angles[1] < 1e29f) + (angles[2] < 1e29f);
     if (given != 0 && given != 3) return self->fail(self->api_.ExcValueError, "give all three angles (pitch, yaw, roll) or none");
-    return self->integer(set_camera_view(python_owner, origin, given ? angles : nullptr) ? 1 : 0);
+    return self->integer(set_camera_view(python_owner, origin, given ? angles : nullptr, keep_mode != 0) ? 1 : 0);
 }
 
 py::Object* PythonModule::m_set_camera_angles(py::Object*, py::Object* args) {

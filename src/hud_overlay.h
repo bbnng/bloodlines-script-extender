@@ -20,7 +20,9 @@
 namespace blse {
 // input: a text entry field (b0.5.25): a box with editable text; focused by a click in cursor mode.
 // line, polygon (b0.5.49): a line between two points; a filled convex polygon or a strip of quads.
-enum class HudKind { text, box, image, input, line, polygon };
+// scene: a rectangle where game models are drawn with their own camera and lights; the
+// scene itself (camera, lights, models) is kept by scene_view.h under the same owner and id.
+enum class HudKind { text, box, image, input, line, polygon, scene };
 enum class HudAlign { left = 0, center = 1, right = 2 };
 enum class HudVAlign { top = 0, middle = 1, bottom = 2 };
 struct HudElement {
@@ -123,6 +125,8 @@ public:
     HudSet set(Owner owner, const char* id, const char* text_utf8, float x, float y, std::uint32_t color, int size);
     HudSet set_box(Owner owner, const char* id, float x, float y, float w, float h, std::uint32_t color, std::uint32_t border);
     HudSet set_image(Owner owner, const char* id, const char* material, float x, float y, float w, float h, std::uint32_t color);
+    // A 3D scene's rectangle (scene_view.h keeps what is drawn in it).
+    HudSet set_scene(Owner owner, const char* id, float x, float y, float w, float h);
     // b0.5.49. A line (width 1..32 pixels).
     HudSet set_line(Owner owner, const char* id, float x0, float y0, float x1, float y1, std::uint32_t color, int width);
     // A filled polygon (3..128 points as x, y pairs, convex) or a strip (4..128 points, an even

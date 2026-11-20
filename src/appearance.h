@@ -107,6 +107,9 @@ bool materials_available();
 bool install_eye_drawing(const char** reason);
 // engine.dll's DrawModel slot and the material system, checked; once per engine.dll.
 bool install_material_drawing(void* engine_dll, void* client_dll, const char** reason);
+// The engine's DrawModel while BLSE's per-entity materials replaced its slot, else null (code that
+// checks the engine's drawing path, e.g. scenes' light from the world, looks through BLSE's hook).
+const void* appearance_original_draw_model();
 
 // ---- wiring (models.cpp, runtime.cpp)
 bool init_appearance(void* vampire_dll, const char* build_profile, unsigned long main_thread);

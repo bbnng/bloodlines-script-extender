@@ -37,9 +37,26 @@ struct ModOff { std::string name, reason; };
 void mod_files_start(const std::wstring& root);
 // Writes what happened before the log was open, and a summary. Call once the log is open.
 void mod_files_report(void (*log)(const char*));
+// Console file_trace: logs every file-system call (Open, Size, FileExists, GetLocalPath) whose
+// path contains `text` (case and slashes ignored), up to 500 lines; empty or "off" stops. Prints
+// what it did through `print`.
+void mod_files_trace(const char* text, void (*print)(const char*));
 // After each engine start (the launcher sets the search paths again): every mod folder as a last
 // search path, for directory listings. Main thread.
 void mod_files_mount_search_paths();
+// an engine restart of the GOG Vampire.exe loads filesystem_stdio.dll
+// again, at another address or the same one, and the hooks go with the old copy. This checks it
+// (the module handle, and whether Open has its original bytes back) and then forgets the old hook
+// state without writing to memory and hooks the new copy; mod files, merges, provided files and
+// filters are served again. Does nothing when the hooks are still in place. Main thread; called by
+// loaded_filesystem_stdio (through mod_files_start) and by the engine restart before
+// mod_files_mount_search_paths.
+void mod_files_filesystem_reloaded();
+// True once after the layer found a reloaded filesystem_stdio.dll (for the engine restart's log line).
+bool mod_files_reload_seen();
+// The check itself (tests): the hooks were made for (or failed on) `examined`; `now` is the module
+// loaded now. True if it was loaded again (another handle, null included, or the original code back).
+bool mod_files_fs_loaded_again(const void* examined, const void* now, bool original_code_back);
 
 const std::vector<ModInfo>& mod_list();      // enabled mods, lowest priority first
 std::vector<ModOff> mods_off();              // present but not loaded, with the reason
@@ -104,5 +121,9 @@ void mod_files_test_start(const std::wstring& root, const ModFsFunctions* fake);
 // absolute path when redirected, else `name`).
 std::string mod_files_test_resolve(const char* name);
 void mod_files_test_reset();
+// Tests (fake file system only): as if the hooks were made in `examined`, runs the engine restart's
+// check with the module `now` and whether Open's original code is back. True if the hook state was
+// forgotten and made again; `cleared` then tells that no pointer of the old copy is left.
+bool mod_files_test_reload(const void* examined, const void* now, bool original_code_back, bool* cleared = nullptr);
 }
 #endif

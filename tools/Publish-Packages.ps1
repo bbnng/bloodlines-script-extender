@@ -2,8 +2,8 @@
 .SYNOPSIS
   Uploads the release zips to the GitLab package registry (generic package "blse", version = BLSE's).
 
-  Uploads build\release\BLSE-<version>.zip and the newest BLSE-Sprint-*.zip and BLSE-Companion-*.zip
-  (made by Make-Release.ps1 and Make-DemoMods.ps1), then downloads each one back and compares it.
+  Uploads build\release\BLSE-<version>.zip (made by Make-Release.ps1), then downloads it back and
+  compares it.
   Needs glab, logged in to gitlab.com with access to the project. An existing file of the same name
   in the same version is replaced by GitLab's newer upload (the registry keeps both; the newest is served).
 
@@ -22,11 +22,7 @@ if (-not (Get-Command glab -ErrorAction SilentlyContinue)) { throw 'glab is not 
 
 $release = Join-Path $root 'build\release'
 $files = @(Join-Path $release "BLSE-$version.zip")
-foreach ($pattern in 'BLSE-Sprint-*.zip', 'BLSE-Companion-*.zip') {
-    $newest = Get-ChildItem $release -Filter $pattern -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($newest) { $files += $newest.FullName }
-}
-foreach ($f in $files) { if (-not (Test-Path -LiteralPath $f)) { throw "Missing ${f}: run tools\Make-Release.ps1 (and tools\Make-DemoMods.ps1) first." } }
+foreach ($f in $files) { if (-not (Test-Path -LiteralPath $f)) { throw "Missing ${f}: run tools\Make-Release.ps1 first." } }
 
 $id = [uri]::EscapeDataString($Project)
 $check = Join-Path ([IO.Path]::GetTempPath()) ("blse-publish-" + [guid]::NewGuid().ToString('N'))

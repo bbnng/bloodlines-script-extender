@@ -33,8 +33,11 @@ bool set_player_fov(int degrees); // 0..179, 0 restores the default
 bool camera_view(float (&origin)[3], float (&angles)[3]);
 // b0.5.32: renders from this position and/or these angles (null keeps the game's) until cleared or
 // the level ends. Only the picture moves: the player still walks and aims as before. The hook on
-// CViewRender::Render is installed at the first use.
-bool set_camera_view(Owner owner, const float* origin, const float* angles);
+// CViewRender::Render is installed at the first use. With a position BLSE switches to third person (so
+// the player's character is seen) unless keep_mode (0.7): the view mode stays as the player has
+// it (first person: no character, the hands and weapon drawn at the placed view), and a third person BLSE
+// switched to for an earlier call is switched back.
+bool set_camera_view(Owner owner, const float* origin, const float* angles, bool keep_mode = false);
 void clear_camera_view();
 // Clears it if this owner placed it (Python restart, a plugin disabled or unloaded).
 void clear_camera_view_of(Owner owner);

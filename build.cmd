@@ -9,7 +9,7 @@ if not exist build mkdir build
 if not exist build\obj mkdir build\obj
 
 set "CXX=cl /nologo /std:c++17 /permissive- /utf-8 /W4 /EHsc /MT /O2 /Zi /Iinclude /Isrc /Fobuild\obj\ /Fdbuild\obj\"
-set "CORE=src\log.cpp src\build_profile.cpp src\message_bus.cpp src\plugin_manager.cpp src\python_api.cpp src\python_module.cpp src\save_store.cpp src\console.cpp src\module_check.cpp src\script_loader.cpp src\inline_hook.cpp src\entity_outputs.cpp src\damage.cpp src\stats.cpp src\plugin_guard.cpp src\game_events.cpp src\crash_report.cpp src\dialog.cpp src\game_entities.cpp src\inventory.cpp src\entity_events.cpp src\hud_text.cpp src\menus.cpp src\hud_overlay.cpp src\disciplines.cpp src\dialog_control.cpp src\input.cpp src\plugin_info.cpp src\saveload.cpp src\patch_registry.cpp src\gameplay_events.cpp src\signature.cpp src\cvars.cpp src\items.cpp src\menu_contents.cpp src\menu_sounds.cpp src\camera_sound.cpp src\game_files.cpp src\ini_files.cpp src\models.cpp src\appearance.cpp src\chargen.cpp src\translations.cpp src\frame_stats.cpp src\json_files.cpp src\entity_data.cpp src\python_strings.cpp src\shared_db.cpp src\npc_ai.cpp src\world.cpp src\mod_paths.cpp src\keyvalues_merge.cpp src\entity_lump.cpp src\mod_files.cpp src\mod_files_python.cpp src\dialog_content.cpp src\python_content.cpp src\companions.cpp src\animation.cpp src\animation_python.cpp src\draw_callbacks.cpp src\model_anims.cpp src\item_classes.cpp src\item_classes_python.cpp src\outfits.cpp src\outfits_python.cpp"
+set "CORE=src\log.cpp src\build_profile.cpp src\message_bus.cpp src\plugin_manager.cpp src\python_api.cpp src\python_module.cpp src\save_store.cpp src\console.cpp src\module_check.cpp src\script_loader.cpp src\inline_hook.cpp src\entity_outputs.cpp src\damage.cpp src\stats.cpp src\plugin_guard.cpp src\game_events.cpp src\crash_report.cpp src\dialog.cpp src\game_entities.cpp src\inventory.cpp src\entity_events.cpp src\hud_text.cpp src\menus.cpp src\hud_overlay.cpp src\disciplines.cpp src\dialog_control.cpp src\input.cpp src\plugin_info.cpp src\saveload.cpp src\patch_registry.cpp src\gameplay_events.cpp src\signature.cpp src\cvars.cpp src\items.cpp src\menu_contents.cpp src\menu_sounds.cpp src\camera_sound.cpp src\game_files.cpp src\ini_files.cpp src\models.cpp src\appearance.cpp src\chargen.cpp src\translations.cpp src\frame_stats.cpp src\json_files.cpp src\entity_data.cpp src\python_strings.cpp src\shared_db.cpp src\npc_ai.cpp src\world.cpp src\mod_paths.cpp src\keyvalues_merge.cpp src\entity_lump.cpp src\mod_files.cpp src\mod_files_python.cpp src\dialog_content.cpp src\python_content.cpp src\companions.cpp src\animation.cpp src\anim_events.cpp src\animation_python.cpp src\draw_callbacks.cpp src\model_anims.cpp src\item_classes.cpp src\item_classes_python.cpp src\outfits.cpp src\outfits_python.cpp src\scene_view.cpp src\scene_python.cpp src\fx_manager.cpp src\fx.cpp src\fx_screen.cpp src\fx_python.cpp src\skill_attempts.cpp src\skill_python.cpp src\time_scale.cpp src\game_hud.cpp"
 
 echo == runtime
 %CXX% /MP /LD src\runtime.cpp %CORE% /Febuild\blse.vtm /link /INCREMENTAL:NO /PDB:build\blse.pdb /PDBALTPATH:%%_PDB%% /IMPLIB:build\obj\blse.lib >build\obj\runtime.txt || (type build\obj\runtime.txt & exit /b 1)
@@ -43,6 +43,7 @@ echo == tests
 %CXX% /MP src\mod_paths.cpp src\keyvalues_merge.cpp src\entity_lump.cpp src\mod_files.cpp src\inline_hook.cpp src\patch_registry.cpp src\module_check.cpp src\log.cpp src\ini_files.cpp src\plugin_info.cpp tests\mod_files_test.cpp /Febuild\mod_files_test.exe >build\obj\mod_files_test.txt || (type build\obj\mod_files_test.txt & exit /b 1)
 %CXX% /MP src\address_resolver.cpp src\signature.cpp tests\address_resolver_test.cpp /Febuild\address_resolver_test.exe >nul || exit /b 1
 %CXX% /MP src\address_catalog.cpp src\address_resolver.cpp src\signature.cpp tests\address_catalog_test.cpp /Febuild\address_catalog_test.exe >nul || exit /b 1
+%CXX% /MP src\fx_manager.cpp tests\fx_test.cpp /Febuild\fx_test.exe >build\obj\fx_test.txt || (type build\obj\fx_test.txt & exit /b 1)
 %CXX% /MP src\research_profile.cpp src\address_catalog.cpp src\address_resolver.cpp src\signature.cpp tests\research_profile_test.cpp /Febuild\research_profile_test.exe >nul || exit /b 1
 
 if /i "%~1"=="notest" goto :done
@@ -56,6 +57,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\mod_scan_test.ps1 || e
 build\address_resolver_test.exe || exit /b 1
 build\address_catalog_test.exe || exit /b 1
 build\research_profile_test.exe || exit /b 1
+build\fx_test.exe || exit /b 1
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\game_profile_test.ps1 || exit /b 1
 :done
 echo == OK: build\blse.vtm

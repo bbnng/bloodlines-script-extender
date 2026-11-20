@@ -2,11 +2,13 @@
 // are added to the `blse` module after it is installed.
 #include "animation_python.h"
 #include "animation.h"
+#include "anim_events.h"
 #include "game_entities.h"
 #include "model_anims.h"
 #include "models.h"
 #include "python_module.h"
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 namespace blse {
@@ -36,6 +38,23 @@ bool text_of(py::Object* o, std::string& out) {
         return true;
     }
     return false;
+}
+// A rule's `who`: an entity (an int: its index or handle, as "#<handle>"; "" if it does not exist)
+// or a text. False (TypeError to raise) for anything else.
+bool who_of(py::Object* o, std::string& out) {
+    if (is_int(o)) {
+        const long v = o->type == api->IntType ? api->IntAsLong(o) : api->LongAsLong(o);
+        if (api->ErrOccurred()) return false;
+        const void* e = entity_from_ref(static_cast<std::uint32_t>(v));
+        const std::uint32_t h = e ? entity_handle(e) : 0xFFFFFFFFu;
+        out.clear();
+        if (h == 0xFFFFFFFFu) return true;
+        char text[24];
+        sprintf_s(text, "#%u", static_cast<unsigned>(h));
+        out = text;
+        return true;
+    }
+    return text_of(o, out);
 }
 py::Object* set_item(py::Object* dict, const char* key, py::Object* value) {
     if (!value) { py::decref(dict); return nullptr; }
@@ -116,20 +135,13 @@ py::Object* m_animation(py::Object*, py::Object* args) {
 py::Object* m_set_animation_rule(py::Object*, py::Object* args) {
     py::Object *who_arg = nullptr, *activity_arg = nullptr, *sequences_arg = nullptr;
     if (!api->ArgParseTuple(args, "OOO:set_animation_rule", &who_arg, &activity_arg, &sequences_arg)) return nullptr;
+    if (!animation_on_main_thread()) return integer(0); // review: before looking up entities or keeping rules
     std::string who, activity, sequences;
-    if (is_int(who_arg)) {
-        // One entity: by its handle (an index is turned into the entity's handle).
-        const long v = who_arg->type == api->IntType ? api->IntAsLong(who_arg) : api->LongAsLong(who_arg);
+    if (!who_of(who_arg, who)) {
         if (api->ErrOccurred()) return nullptr;
-        const void* e = entity_from_ref(static_cast<std::uint32_t>(v));
-        const std::uint32_t h = e ? entity_handle(e) : 0xFFFFFFFFu;
-        if (h == 0xFFFFFFFFu) return integer(0);
-        char text[24];
-        sprintf_s(text, "#%u", static_cast<unsigned>(h));
-        who = text;
-    } else if (!text_of(who_arg, who)) {
         return error(api->ExcTypeError, "set_animation_rule: who is an entity, '*', a classname, a name, 'model:<path>' or '#<handle>'");
     }
+    if (who.empty()) return integer(0); // an entity that does not exist
     if (!text_of(activity_arg, activity)) return error(api->ExcTypeError, "set_animation_rule: the activity is a name or a number");
     if (sequences_arg != api->None && !text_of(sequences_arg, sequences))
         return error(api->ExcTypeError, "set_animation_rule: sequences are a string or None");
@@ -154,11 +166,71 @@ py::Object* m_animation_rules(py::Object*, py::Object* args) {
     return out;
 }
 
+// model animation events. who as for set_animation_rule ("*" is every entity here).
+py::Object* m_set_anim_event_rule(py::Object*, py::Object* args) {
+    py::Object *who_arg = nullptr, *event_arg = nullptr, *action_arg = nullptr;
+    if (!api->ArgParseTuple(args, "OOO:set_anim_event_rule", &who_arg, &event_arg, &action_arg)) return nullptr;
+    if (!animation_on_main_thread()) return integer(0); // review: before looking up entities or keeping rules
+    std::string who, event_text, action;
+    if (!who_of(who_arg, who)) return api->ErrOccurred() ? nullptr : error(api->ExcTypeError, "set_anim_event_rule: who is an entity, '*', a classname, a name or 'model:<path>'");
+    if (who.empty()) return integer(0); // an entity that does not exist
+    if (!text_of(event_arg, event_text)) return error(api->ExcTypeError, "set_anim_event_rule: the event is a number");
+    char* end = nullptr;
+    const long event = std::strtol(event_text.c_str(), &end, 10);
+    if (event_text.empty() || !end || *end || event < 0 || event > max_anim_event)
+        return error(api->ExcValueError, "set_anim_event_rule: the event is a number from 0 to 999999");
+    if (action_arg != api->None && !text_of(action_arg, action))
+        return error(api->ExcTypeError, "set_anim_event_rule: the action is a string or None");
+    AnimEventAction parsed;
+    if (!action.empty() && !parse_anim_event_action(action.c_str(), parsed))
+        return error(api->ExcValueError, "set_anim_event_rule: the action is 'block', '<event>', '<event> <options>' or '* <options>' (options up to 63 characters)");
+    return integer(set_anim_event_rule(python_owner, who.c_str(), static_cast<int>(event), action.c_str()) ? 1 : 0);
+}
+
+py::Object* m_anim_event_rules(py::Object*, py::Object* args) {
+    if (!api->ArgParseTuple(args, ":anim_event_rules")) return nullptr;
+    py::Object* out = api->ListNew(0);
+    if (!out) return nullptr;
+    try {
+        for (const auto& r : anim_event_rules()) {
+            py::Object* item = api->BuildValue("(sis)", r.who.c_str(), r.event, describe_anim_event_action(r.action).c_str());
+            if (!item || api->ListAppend(out, item) != 0) { py::decref(item); py::decref(out); return nullptr; }
+            py::decref(item);
+        }
+    } catch (...) { py::decref(out); return error(api->ExcRuntimeError, "out of memory"); }
+    return out;
+}
+
 py::Object* m_activity_id(py::Object*, py::Object* args) {
     const char* name = nullptr;
     if (!api->ArgParseTuple(args, "s:activity_id", &name)) return nullptr;
     const int id = activity_id(name);
     return id < 0 ? none() : integer(id);
+}
+
+// first-person (view model) picks reported as blse.anim_chosen while on.
+py::Object* m_report_viewmodel_picks(py::Object*, py::Object* args) {
+    int on = 1;
+    if (!api->ArgParseTuple(args, "|i:report_viewmodel_picks", &on)) return nullptr;
+    return integer(report_viewmodel_picks(python_owner, on != 0) ? 1 : 0);
+}
+
+// (weapon, view model, hands) handles, each None if missing; None without a level.
+py::Object* m_viewmodels(py::Object*, py::Object* args) {
+    if (!api->ArgParseTuple(args, ":viewmodels")) return nullptr;
+    std::uint32_t h[3] = {no_viewmodel_entity, no_viewmodel_entity, no_viewmodel_entity};
+    if (!viewmodel_entities(h[0], h[1], h[2])) return none();
+    py::Object* items[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        items[i] = h[i] == no_viewmodel_entity ? none() : integer(static_cast<long>(h[i]));
+        if (!items[i]) {
+            for (int k = 0; k < i; ++k) py::decref(items[k]);
+            return nullptr;
+        }
+    }
+    py::Object* out = api->BuildValue("(OOO)", items[0], items[1], items[2]);
+    for (auto* o : items) py::decref(o);
+    return out;
 }
 
 py::Object* m_activity_name(py::Object*, py::Object* args) {
@@ -225,8 +297,12 @@ py::MethodDef methods[] = {
     {"play_animation", m_play_animation, py::meth_varargs, "play_animation(entity, sequence[, options[, rate]]) -> 1 or 0. options: 'loop', 'still'; rate 0-16."},
     {"stop_animation", m_stop_animation, py::meth_varargs, "stop_animation(entity) -> 1 or 0: ends a mod's animation; the NPC's own comes back."},
     {"animation", m_animation, py::meth_varargs, "animation(entity) -> {'sequence', 'name', 'activity', 'npc_activity', 'ideal_activity', 'cycle', 'rate', 'loops', 'finished', 'held'} or None."},
-    {"set_animation_rule", m_set_animation_rule, py::meth_varargs, "set_animation_rule(who, activity, sequences) -> 1 or 0. who: an entity, '*', a classname, a name or 'model:<path>'; sequences None removes."},
+    {"set_animation_rule", m_set_animation_rule, py::meth_varargs, "set_animation_rule(who, activity, sequences) -> 1 or 0. who: an entity, '*', a classname, a name or 'model:<path>'; first person: 'viewmodel', 'viewmodel:<class or model>', 'hands', 'hands:<model>'; sequences None removes."},
+    {"report_viewmodel_picks", m_report_viewmodel_picks, py::meth_varargs, "report_viewmodel_picks(on=1) -> 1 or 0. Counted (each on needs its own off): while any is on, first-person (view model) picks are reported as blse.anim_chosen; 0 if they cannot be hooked on this build."},
+    {"viewmodels", m_viewmodels, py::meth_varargs, "viewmodels() -> (weapon, viewmodel, hands): the player's active weapon and its two view models (each None if missing), or None without a level."},
     {"animation_rules", m_animation_rules, py::meth_varargs, "animation_rules() -> [(who, activity, sequences), ...]."},
+    {"set_anim_event_rule", m_set_anim_event_rule, py::meth_varargs, "set_anim_event_rule(who, event, action) -> 1 or 0. action: 'block', '<event>', '<event> <options>', '* <options>'; None removes. who: an entity, '*' (every entity), a classname, a name or 'model:<path>'."},
+    {"anim_event_rules", m_anim_event_rules, py::meth_varargs, "anim_event_rules() -> [(who, event, action), ...]."},
     {"activity_id", m_activity_id, py::meth_varargs, "activity_id(name) -> the activity's number, or None."},
     {"activity_name", m_activity_name, py::meth_varargs, "activity_name(number) -> the activity's name, or None."},
     {"add_model_animations", m_add_model_animations, py::meth_varargs, "add_model_animations(target, anim_mdl, replace=0) -> 1, or 0 if not available on this build. Adds the animation model's sequences to the target model (or every model including it) at its next load."},

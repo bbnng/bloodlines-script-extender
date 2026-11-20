@@ -402,7 +402,7 @@ MenuEventsResult install_menu_events(MessageBus& message_bus, DWORD thread, void
     InterlockedExchangePointer(&vtable[slot_set_visible], reinterpret_cast<void*>(hook_set_visible));
     DWORD ignored = 0;
     VirtualProtect(&vtable[slot_set_visible], sizeof(void*), old, &ignored);
-    claim_internal_patch(&vtable[slot_set_visible], sizeof(void*), PatchKind::pointer, "menu events");
+    claim_internal_patch(&vtable[slot_set_visible], sizeof(void*), PatchKind::pointer, "menu events", &original_set_visible);
     return {true, "installed"};
 }
 }

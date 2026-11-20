@@ -1,6 +1,6 @@
 # Animation: sequences, playing, rules and events
 
-(b0.5.49) Playing an animation on any NPC, reading what a character plays now, events when an animation starts and ends, rules that change which animation the game picks for an activity, and new animations added to models without editing them.
+(b0.5.49) Playing an animation on any NPC, reading what a character plays now, events when an animation starts and ends, rules that change which animation the game picks for an activity, and new animations added to models without editing them. Since 0.7: rules also for gestures, melee attacks, knockback flights and the player ([Where rules apply](#where-rules-apply)), the weapon and hands in first person ([First person](#first-person-the-weapon-and-the-hands)), and the events a model's animations fire, such as footsteps ([Model animation events](#model-animation-events)).
 
 Come here when your mod makes characters move in a new way: a dancer who dances on the spot, a guard who stands with crossed arms, every prostitute flirting instead of standing idle, a scene that waits until an NPC finished a gesture, or a pack of new dance animations added to every male NPC model.
 
@@ -24,7 +24,7 @@ blse.add_command('dance', dance, 'dance: the NPC you look at dances (again: stop
 
 **Read this first**
 
-- **Only while a level runs** (after `blse.level_init`, before `blse.level_shutdown`), and only from Python's normal code (the main thread, see [Words used on this page](#words-used-on-this-page)). At the main menu and while loading, the functions return `0` or `None`. Rules (`set_animation_rule`) and the activity functions also work outside a level.
+- **Only while a level runs** (after `blse.level_init`, before `blse.level_shutdown`), and only from Python's normal code (the main thread, see [Words used on this page](#words-used-on-this-page)). At the main menu and while loading, the functions return `0` or `None`. Rules (`set_animation_rule`) and the activity functions also work outside a level, once the first level has started (the game registers its activity names then; a rule made earlier waits, see below).
 - **Animations are not saved.** A mod's `play_animation` ends with the level, also when a save is loaded or the player changes level. Play it again from a `blse.level_init` handler if it should continue.
 - **Sequence names depend on the model.** A sequence that one model has may be missing on another; then `play_animation` returns `0`. Look with `blse.sequences(entity)` first.
 - **A dead NPC, or one in a conversation or a scripted scene, refuses** (`play_animation` returns `0`): the game's own scene goes first.
@@ -62,6 +62,9 @@ Bloodlines' animations are *sequences* in the models. A character model has almo
 | `blse.set_animation_rule(who, activity, sequences)` | When the game picks a sequence for `activity` on an NPC matching `who`, one of `sequences` is used instead. 1 or 0 |
 | `blse.animation_rules()` | `[(who, activity, sequences), ...]` |
 | `blse.activity_id(name)` / `blse.activity_name(number)` | Activity numbers and names (`'ACT_WALK'` <-> 9), or `None` |
+| `blse.set_anim_event_rule(who, event, action)` | (0.7) Blocks or changes an animation event (a footstep, a sound) of matching entities. 1 or 0. See [Model animation events](#model-animation-events) |
+| `blse.anim_event_rules()` | (0.7) `[(who, event, action), ...]` |
+| `blse.viewmodels()` / `blse.report_viewmodel_picks(on=1)` | (0.7) The player's weapon and view models; first-person picks reported as `anim_chosen`. See [First person](#first-person-the-weapon-and-the-hands) |
 
 `animation(entity)`: `sequence`, `name` and `activity` are what the model plays now; `npc_activity` and `ideal_activity` (characters only, else `None`) are the activity the AI plays and the one it wants; `cycle` runs from 0 to 1 through the sequence; `finished` is 1 once a sequence that does not loop reached its end; `held` is 1 while a mod's `play_animation` holds the NPC.
 
@@ -197,9 +200,12 @@ A rule says: "when the game picks an animation for this activity on these NPCs, 
   - `'*'`: every NPC;
   - `'model:<text>'`: NPCs whose model path contains the text, case ignored (`'model:prostitute'`);
   - any other text: a classname (`'npc_VPedestrian'`) or a targetname (the name a map gives an entity), case ignored. At most 200 characters.
+  - The player: only `'player'` (its classname), its name or the entity `1`; `'*'` and `'model:'` never match the player.
+  - First person: `'viewmodel'`, `'viewmodel:<text>'`, `'hands'`, `'hands:<text>'` change the weapon's and the hands' animations you see in first person, and only those forms do; see [First person](#first-person-the-weapon-and-the-hands).
 - `activity`: a name (`'ACT_WALK'`, case ignored) or a number (`9`, or `'9'`). An unknown activity returns `0`.
 - `sequences`: one sequence name, or several separated by commas, spaces, tabs or `;` (one is chosen at random each time). `None` or `''` removes the rule for this `who` and activity.
 - Returns `1` if the rule was set or removed (also when there was none to remove), `0` otherwise (unknown activity, missing entity, empty `who`, game version not recognized). Wrong argument types raise `TypeError`.
+- **At the top of a script** (also after an engine restart), BLSE's animation support is not started yet: the game's `vampire.dll` finishes its setup after the scripts run. Rules made then are kept and applied, in order, once it starts; the call returns `1`, and `animation_rules()` lists them only from then on. The game registers its activity names only when the first level starts, so a rule naming an activity (`'ACT_IDLE'`) made before that waits until then (a number, `9`, applies at once). A rule whose activity turns out unknown, or all of them if animation is unavailable on this game build, is dropped then with a line in `blse.log`. The same holds for `set_anim_event_rule` and for plugins' filters added while they load.
 
 `animation_rules()` lists the rules in the order they apply: `who` as given (an entity shows as `'#<handle>'`), the activity's name (or its number as text if it has no name), and the sequences joined with commas. Rules of plugins are listed too.
 
@@ -276,7 +282,74 @@ blse.set_animation_rule(npc, 'ACT_WALK', 'knife_aggressive_walk')  # this NPC st
 blse.set_animation_rule(npc, 'ACT_WALK', None)             # and walks again
 ```
 
-Not covered by rules: animations the game picks another way (gestures in conversations, melee attack lists, the knockback's flying, the player's animations). A rule replacing a movement activity (`ACT_WALK`, `ACT_RUN`) with a sequence that does not move makes the NPC slide.
+A rule replacing a movement activity (`ACT_WALK`, `ACT_RUN`) with a sequence that does not move makes the NPC slide.
+
+### Where rules apply
+
+(0.7) A rule applies wherever the game picks a sequence **for an activity**, not only when an NPC's AI changes its activity:
+
+| Where | Activities (examples) | Who |
+|---|---|---|
+| An NPC's activity change (b0.5.49) | `ACT_IDLE`, `ACT_WALK`, `ACT_RUN`, `ACT_DISPOSITION`, flinches, deaths, the knockback's first sequence (`ACT_KNOCKBACK_FLYING_INTO_BACK`) | NPCs |
+| A gesture played over the body (the game's `AddGesture`) | a Discipline's `Gesture_Anim` on the characters it affects (Presence's `ACT_PRESENCE_DAZED`, Thaumaturgy's `ACT_CAST_..._LAYER_...`, from `vdata/system/disciplinetgt_*.txt`), the Tzimisce's tentacles | NPCs and the player |
+| The melee attack a character makes (`ChooseMeleeAttackSequence`) | `ACT_MELEE_ATTACK` (75), `ACT_MELEE_ATTACK_2COMBO` (77), `ACT_MELEE_ATTACK_HEAVY` (78), `ACT_MELEE_ATTACK_FROMCROUCH` (79) | NPCs and the player (third person) |
+| The rest of a knockback flight | `ACT_KNOCKBACK_FLYING_IDLE` (143), `ACT_KNOCKBACK_FLYING_LAND` (144), `ACT_KNOCKBACK_FLYING_WALL_HIT` (145), `_WALL_FALL` (146), `_WALL_LAND` (147) | NPCs |
+| The player's own animations | its movement (`ACT_IDLE`, `ACT_WALK`, `ACT_RUN`, crouching, jumping), its knockbacks, its weapon layer | the player |
+
+- **The player** is matched only by `'player'`, its name or the entity `1`: `blse.set_animation_rule('player', 'ACT_IDLE', 'my_idle')`. Its animations show in third person (and in mirrors); in first person the player's model is not drawn and you see the weapon's model and the clan hands, which have their [own rules](#first-person-the-weapon-and-the-hands).
+- **Melee attacks**: the game picks among the attack sequences of the activity the one that can reach the target from where the attacker stands. For an NPC, a rule replaces that pick only when the game found an attack that can hit, and the game does not check the replacement's reach again: an attack with a shorter reach may miss. When the game finds none, the NPC asks for the activity itself and the activity rules apply there. The player uses its own chooser, intercepted at the weapon's committed choice call; valid picks follow rules even at the air. Player combo follow-ups are also covered: the requested activity is ACT_MELEE_ATTACK and the translated activity names the weapon. For example, `blse.set_animation_rule('player', 'ACT_MELEE_ATTACK_BASEBALLBAT', 'baseballbat_attack_W1')` replaces bat swings. The replacement must carry suitable attack events; reach is not rechecked. Damage and hit reactions come with the attack and its place in a combo: replacing every swing with the first, light attack (tested in game) also replaces the stronger combo hits, so keep replacements in the same tier (light for light, combo for combo, heavy for heavy) unless changing the balance is the point.
+- **Knockback flights**: the game takes the next sequence of a flight by name from the sequence before it (the first sequence's description names its idle, the idle names its landing). A rule for the activity replaces that pick; when the model has no such link the game asks for the activity itself, where the same rule applies.
+- [`blse.anim_chosen`](#blseanim_chosen) reports these picks too (with the same fields); tell them apart by the activity and, for the player, its handle.
+- **First person**: the weapon's model and the clan hands you see in first person have their own rules, with their own `who` forms. See [First person: the weapon and the hands](#first-person-the-weapon-and-the-hands).
+- Plugins can filter each kind of pick separately ([plugins](../plugins/world-and-data.md#add_animation_filter_ex)).
+- Each place is checked by its bytes when the first rule is made; one that differs on your game version (a future patch) is skipped and named in `blse.log`, the others keep working.
+
+```python
+# The player stands with crossed arms when idle (a sequence a mod added to the player's models).
+blse.set_animation_rule('player', 'ACT_IDLE', 'my_arms_crossed_idle')
+
+# Every NPC's heavy melee attack becomes one of two new swings.
+blse.set_animation_rule('*', 'ACT_MELEE_ATTACK_HEAVY', 'my_swing_a, my_swing_b')
+
+# Knocked-back NPCs flail in the air with a mod's idle.
+blse.set_animation_rule('*', 'ACT_KNOCKBACK_FLYING_IDLE', 'my_flail')
+```
+
+### First person: the weapon and the hands
+
+(0.7) In first person you see two models: the weapon's own model (its `v_` model, for example `models/weapons/v_pistol.mdl`) and the clan hands that hold it. Each time a weapon plays an animation (draw, idle, fire, reload, a melee swing, holster), the game picks one sequence for the weapon and then one for the hands. Rules with these `who` forms apply there:
+
+| `who` | Matches |
+|---|---|
+| `'viewmodel'` | every weapon's first-person model |
+| `'viewmodel:<text>'` | a weapon whose classname is the text (`'viewmodel:item_w_colt_anaconda'`), or whose model path contains it (`'viewmodel:v_pistol'`); case ignored |
+| `'hands'` | the clan hands, whatever the clan |
+| `'hands:<text>'` | the hands whose model path contains the text, **or** the hands while they hold a weapon whose classname is the text (`'hands:item_w_thirtyeight'`) or whose model path contains it; case ignored |
+
+- These forms apply **only** in first person, and in first person **only** these forms apply: `'*'`, `'model:'`, classnames, names, entities and `'player'` never change a first-person animation. (Before 0.7 `'viewmodel'` and `'hands'` were ordinary classnames or names; at the other places rules apply they still are.)
+- `activity`: for the weapon, the activity the weapon sent (`ACT_VM_PRIMARYATTACK`, `ACT_VM_RELOAD`, `ACT_VM_IDLE`, `ACT_VM_DRAW`, ...). For the hands, the rule matches either the weapon's activity or the hands' own activity (the game turns the weapon's activity into one for the hands). Use `blse.sequences(weapon)` to see what a weapon model has; `blse.viewmodels()` gives the entities.
+- Sequence names and numbers are the weapon's model's (for the weapon) and the hands model's (for the hands).
+- **A plain `'hands'` rule changes every weapon's hands**, and a Discipline cast's too (all the game's clan hands share one model, `models/hands/male/shared/v_shared_male_hands.mdl` or the female one, with every weapon's hand animations in it). To change the hands of one weapon only, name the weapon: `'hands:item_w_thirtyeight'`.
+- **Pair the weapon and the hands.** The game makes the hands follow the weapon: it picks the hands' variant with the same random number it used for the weapon. A rule only for the weapon leaves the hands on the game's variant, so the hands may not match the new weapon animation. Give a `'hands'` rule for the same activity too. When both rules list **the same number** of sequences, the hands take the sequence at the same position as the weapon's pick (first with first, second with second); otherwise each picks on its own.
+- A rule sequence the model does not have keeps the game's choice. A view model's sequence number must be below 2048 (the game sends it to the screen in 11 bits); a higher one keeps the game's choice. When the game finds no sequence for an activity and a rule gives one, the weapon plays it.
+- **Timing and events come with the sequence.** The weapon's next idle, and how soon it can fire or swing again, follow the length of the sequence it plays. Muzzle flashes, sounds, a reload's completion and a swing's hit come from the new sequence's events: a replacement without them has none. Keep replacements of the same kind (a fire for a fire, a reload for a reload).
+- Only animations a weapon sends are covered. A Discipline cast goes through the same place (the game plays it through a casting weapon, for example `item_w_tzimisce2_head` with the `ACT_VM_PRIMARYATTACK_THAUMATURGY_*` activities), so rules apply to it too. When the model switches back after a cast or a weapon is put away, the game sets sequence 0 directly: that is not a pick, and rules do not change it.
+- **New animations for the weapon**: `add_model_animations('models/weapons/v_pistol.mdl', 'models/mymod/v_pistol_extra.mdl')` adds sequences, which rules can then name; `replace=1` replaces the original sequences of the same name everywhere instead, without a rule. Register at the top of a script: weapon and hands models load when the map starts.
+- Nothing is hooked until a first-person rule exists (or `report_viewmodel_picks` is on, or a plugin filters these picks). If the game's code there differs (another mod, another game version), `blse.log` says so and first-person rules do nothing; the other rules keep working.
+
+```python
+# A pistol fires with a mod's second firing sequence, and the hands follow it.
+blse.set_animation_rule('viewmodel:v_pistol', 'ACT_VM_PRIMARYATTACK', 'my_fire_a, my_fire_b')
+blse.set_animation_rule('hands:v_pistol', 'ACT_VM_PRIMARYATTACK', 'my_hands_fire_a, my_hands_fire_b')  # the pistol's hands only; same order: a with a, b with b
+
+# New sequences come from an animation file registered at the top of the script.
+blse.add_model_animations('models/weapons/v_pistol.mdl', 'models/mymod/v_pistol_extra.mdl')
+```
+
+| Function | |
+|---|---|
+| `blse.viewmodels()` | `(weapon, viewmodel, hands)`: the player's active weapon and its two view models (the weapon's, the clan hands') as entities, each `None` if missing; `None` without a level |
+| `blse.report_viewmodel_picks(on=1)` | While on, first-person picks are also reported as [`blse.anim_chosen`](#blseanim_chosen). Counted: every `1` needs its own `0`. Returns 1, or 0 if first person cannot be hooked on this game version |
 
 ## New animations for models
 
@@ -375,7 +448,8 @@ Listen only while needed: the hooks behind them are installed with the first lis
 |---|---|
 | `blse.anim_started` | `handle, cls, name, seq, seqname, activity, previous = data.split('\0')`: an entity's sequence (re)started (also the game's own); `activity` and `previous` (the sequence before) may be `''` |
 | `blse.anim_ended` | `handle, cls, name, seq, seqname, activity, how = data.split('\0')`: `how` is `'finished'` (it reached its end) or `'interrupted'` (another sequence replaced it first). A looping sequence (walk, idle) never finishes: it ends when another one replaces it |
-| `blse.anim_chosen` | `handle, cls, name, activity, translated, seqname, changed = data.split('\0')`: an NPC's AI picked a sequence for an activity; `translated` is the activity after the game's weapon translation, `changed` `'1'` if a rule or filter changed the game's choice. Very frequent |
+| `blse.anim_chosen` | `handle, cls, name, activity, translated, seqname, changed = data.split('\0')`: an NPC's AI picked a sequence for an activity; `translated` is the activity after the game's weapon translation, `changed` `'1'` if a rule or filter changed the game's choice. Since 0.7 also gestures, melee attacks, knockback flights and the player. Very frequent |
+| `blse.anim_event` | (0.7) `handle, cls, name, seq, seqname, event, options, cycle, outcome = data.split('\0')`: a model's animation fired an event (a footstep, a sound); `outcome` is `'kept'`, `'changed'` or `'blocked'`. See [Model animation events](#model-animation-events) |
 
 Every entity with a model sends `anim_started` and `anim_ended` (props too): compare the handle.
 
@@ -417,6 +491,10 @@ Note: an animation that finished and is then replaced does not send a second `'i
 
 Fires each time an NPC's AI picks a sequence for an activity, after BLSE's rules and plugins' filters. Use it while you write rules, to see which activities an NPC asks for and what it gets. It fires very often (many times a second per NPC): unsubscribe when you are done.
 
+Since 0.7 it also fires for the other [places rules apply](#where-rules-apply): gestures, melee attacks, knockback flights and the player (compare the handle with `blse.look_target()` or the player's). For those, `translated` is the activity itself, except for the player: there `activity` is what the game asked for and `translated` what it turned it into (by weapon, crouching).
+
+First person is reported only while some mod uses it: a first-person rule exists, `blse.report_viewmodel_picks(1)` is on, or a plugin filters first-person picks. Listening alone never turns it on, so a mod that only listens sees no new events. Then each weapon animation gives two events: the weapon (`handle` and `cls` of the weapon, `item_w_...`; `activity` and `translated` both the activity sent) and the hands (`cls` `'viewmodel'`; `activity` the weapon's, `translated` the hands'). Compare the handles with `blse.viewmodels()`. A weapon that sends the same idle again is reported each time.
+
 Payload, in order: `handle`, `cls`, `name`, `activity` (what the AI asked for), `translated` (the activity after the game turned it into a weapon-specific one, e.g. a walk with a pistol), `seqname` (the sequence finally used), `changed` (`'1'` if a rule or filter changed the game's choice, else `'0'`).
 
 ```python
@@ -427,6 +505,74 @@ def on_chosen(topic, data):
 
 blse.subscribe('blse.anim_chosen', on_chosen)
 ```
+
+## Model animation events
+
+(0.7) A model's animations carry **events**: points in a sequence where something happens, written into the model by its maker. When an animation passes such a point, the game handles the event: an NPC's foot makes a step sound, a scripted sequence fires an output, a weapon swing hits. With BLSE a mod can see these events, block them or turn them into other events, per NPC, class or model.
+
+Come here when a mod should react to a precise moment of an animation (the hand reaches the door, the foot lands), silence or replace the steps of one character, or keep a new animation from firing the events of the one it replaces.
+
+| Event numbers | What the game does with them |
+|---|---|
+| 2050, 2051 | NPC footsteps (left, right): a step sound |
+| 2052, 2053 | NPC heavy footsteps |
+| 1000-1010 | Script events: the end of a scripted sequence, a named output it fires, sounds and sentences |
+| 2001-2053 (others) | Other NPC events; their meaning depends on the NPC kind |
+| 2070, 2071 | Switch one of the model's swinging bone chains off and on (the options name its first bone) |
+| 3000-3999 | Weapon events (the weapon in the hand handles them: a swing, a shot) |
+| 4005 | Play a sequence of the activity given in the options |
+| 4006, 4007, 4020, 4100-4102 | VTMB's own (4100-4102 attach an extra model named in the options) |
+
+Numbers from 5000 up are **client events** (sounds the client plays, muzzle flashes, blood and other effects): the game runs them in another part of its code and they never pass BLSE. The player's own footsteps come from the game's movement code, not from events. Event numbers and options are what the model's maker wrote: look at a model's events with a model viewer or with `blse.anim_event` (below).
+
+### `blse.set_anim_event_rule` and `blse.anim_event_rules`
+
+```python
+blse.set_anim_event_rule(who, event, action)   # -> 1 or 0
+blse.anim_event_rules()                        # -> [(who, event, action), ...]
+```
+
+A rule says: "when an entity matching `who` fires `event`, do `action` instead".
+
+- `who`: an entity (int, index or handle: that entity only, until the level ends), `'*'` (**every entity** with a model: NPCs, the player, props), `'model:<text>'` (models whose path contains the text; also the player's), or a classname or targetname, case ignored.
+- `event` (int, or a text of digits): the event's number, 0 to 999999. Anything else raises `ValueError`.
+- `action` (str):
+  - `'block'`: the game does not handle the event (no step sound, no output);
+  - `'<number>'`: the game handles it as that event instead (`'2052'`: a heavy step);
+  - `'<number> <options>'`: that event with these options (at most 63 characters);
+  - `'* <options>'`: the same event with these options;
+  - `None` or `''`: removes the rule for this `who` and event.
+  Another text raises `ValueError`.
+- Returns `1` if set or removed, `0` if the events cannot be watched on this game version (logged), or the entity does not exist.
+
+`anim_event_rules()` lists the rules in the order they apply: `who` as given (an entity shows as `'#<handle>'`), the event number, and the action as text. The first rule matching the event and the entity applies. Plugins' filters run after the rules and may change the result. Python's rules are removed when Python starts again with the engine; set them again from your script.
+
+```python
+# The guard named smith walks without a sound.
+for step in (2050, 2051, 2052, 2053):
+    blse.set_anim_event_rule('smith', step, 'block')
+
+# Every prostitute's steps become heavy steps.
+blse.set_anim_event_rule('model:prostitute', 2050, '2052')
+blse.set_anim_event_rule('model:prostitute', 2051, '2053')
+```
+
+### `blse.anim_event`
+
+Fires when a model's animation reaches an event, before the game handles it (and whether a rule or filter blocked or changed it). Python gets it at the next safe point, a moment later: it can react, not block (use a rule for that).
+
+Payload, in order: `handle`, `cls`, `name`, `seq` (the sequence that fired it, as text; for a gesture over the body, the gesture's sequence), `seqname`, `event` (its number as text), `options` (its options text, `''` if none), `cycle` (where in the sequence, `'0.000'` to `'1.000'`), `outcome` (`'kept'`: the game handled it as it was; `'changed'`: a rule or filter changed it; `'blocked'`). `event` and `options` are the model's own, before any change.
+
+```python
+def on_event(topic, data):
+    handle, cls, name, seq, seqname, event, options, cycle, outcome = data.split('\0')
+    if seqname == 'my_door_open' and event == '1003':
+        blse.fire_input(door, 'Open')      # the hand reached the handle
+
+blse.subscribe('blse.anim_event', on_event)
+```
+
+Notes: it fires for every entity with a model and every event (many per second in a crowded street): subscribe only while you need it. A footstep event of a running NPC fires about twice a second. Nothing is hooked until the first rule or subscriber. Events of gestures (the layers played over the body) are reported too, when that part of the game's code is as BLSE knows it (else only the entity's own sequence's, logged once).
 
 ## Bones the game moves by itself
 

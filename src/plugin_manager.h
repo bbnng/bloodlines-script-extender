@@ -15,6 +15,7 @@
 #include "plugin_guard.h"
 #include "plugin_info.h"
 #include "inline_hook.h"
+#include "anim_events.h"
 #include <windows.h>
 #include <memory>
 #include <atomic>
@@ -384,6 +385,55 @@ private:
     struct NativeAnimationFilter { BLSE_AnimationFilterFn filter; void* user; Session* session; };
     static int run_animation_filter(void* user, uint32_t entity, int activity, int translated, int sequence);
     std::vector<std::unique_ptr<NativeAnimationFilter>> animation_filters_;
+    // More animation choices and model animation events
+    static int BLSE_CALL add_animation_filter_ex(void*, BLSE_AnimationFilterExFn, void*, unsigned);
+    static int BLSE_CALL set_anim_event_rule(void*, const char*, int, const char*);
+    static int BLSE_CALL add_anim_event_filter(void*, BLSE_AnimEventFilterFn, void*);
+    struct NativeAnimationFilterEx { BLSE_AnimationFilterExFn filter; void* user; Session* session; };
+    static int run_animation_filter_ex(void* user, uint32_t entity, int activity, int translated, int sequence, int kind);
+    std::vector<std::unique_ptr<NativeAnimationFilterEx>> animation_filters_ex_;
+    struct NativeAnimEventFilter { BLSE_AnimEventFilterFn filter; void* user; Session* session; };
+    static bool run_anim_event_filter(void* user, uint32_t entity, AnimEventInfo& event);
+    std::vector<std::unique_ptr<NativeAnimEventFilter>> anim_event_filters_;
+    // 3D scenes in the HUD overlay (scene_view.h)
+    static int BLSE_CALL scene_set(void*, const char*, float, float, float, float);
+    static int BLSE_CALL scene_camera(void*, const char*, const float*, const float*);
+    static int BLSE_CALL scene_projection(void*, const char*, float, float, float, float);
+    static int BLSE_CALL scene_light(void*, const char*, int, const float*, uint32_t, float, float);
+    static int BLSE_CALL scene_color(void*, const char*, int, uint32_t);
+    static int BLSE_CALL scene_model(void*, const char*, const char*, const char*, const float*, const float*, float);
+    static int BLSE_CALL scene_animate(void*, const char*, const char*, const char*, float, float, int);
+    static int BLSE_CALL scene_cycle(void*, const char*, const char*, float);
+    static int BLSE_CALL scene_state(void*, const char*, const char*, BLSE_SceneState*);
+    static int BLSE_CALL scene_skin(void*, const char*, const char*, int, int);
+    static int BLSE_CALL scene_body_group(void*, const char*, const char*, const char*, int);
+    static int BLSE_CALL scene_visible(void*, const char*, const char*, int);
+    static int BLSE_CALL scene_remove(void*, const char*, const char*);
+    static int BLSE_CALL scene_sequences(void*, const char*, char*, size_t, size_t*);
+    static int BLSE_CALL scene_available(void*, char*, size_t, size_t*);
+    static int BLSE_CALL scene_world_light(void*, const char*, int, uint32_t, const float*, float, float, float, int);
+    static int BLSE_CALL scene_world_light_state(void*, const char*, BLSE_SceneWorldLightState*);
+    // Particle effects and screen overlays (fx.h, fx_screen.h)
+    static int BLSE_CALL fx_start(void*, const char*, const char*, const BLSE_FxPlace*, const BLSE_FxOptions*);
+    static int BLSE_CALL fx_move(void*, const char*, const BLSE_FxPlace*);
+    static int BLSE_CALL fx_options(void*, const char*, const BLSE_FxOptions*);
+    static int BLSE_CALL fx_stop(void*, const char*, int);
+    static int BLSE_CALL fx_list(void*, char*, size_t, size_t*);
+    static int BLSE_CALL precache_particle(void*, const char*);
+    static uint32_t BLSE_CALL view_model(void*, int);
+    static int BLSE_CALL screen_effect(void*, const char*, const char*, float, float, float, uint32_t, int, int);
+    static int BLSE_CALL screen_effect_alpha(void*, const char*, float);
+    static int BLSE_CALL fx_available(void*, int, char*, size_t, size_t*);
+    // Skill attempts (0.7, skill_attempts.h) and the cursor pointer
+    static int BLSE_CALL take_skill_attempts(void*, const char*);
+    static int BLSE_CALL skill_info(void*, uint32_t, BLSE_SkillInfo*);
+    static int BLSE_CALL skill_result(void*, uint32_t, const char*);
+    static int BLSE_CALL hud_cursor_pointer(void*, int);
+    static int BLSE_CALL time_scale(void*, float);
+    static float BLSE_CALL time_scale_current(void*);
+    static int BLSE_CALL camera_override_ex(void*, const float*, const float*, int);
+    static int BLSE_CALL hide_game_hud(void*, int);
+    static int BLSE_CALL game_hud_hidden(void*);
     // Drawing with Direct3D 9 (b0.5.49; draw_callbacks.h)
     static int BLSE_CALL add_draw_callback(void*, int, BLSE_DrawFn, void*);
     static int BLSE_CALL remove_draw_callback(void*, int, BLSE_DrawFn, void*);

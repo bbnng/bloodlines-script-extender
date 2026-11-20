@@ -43,15 +43,19 @@ private:
 };
 KeyBlocks& key_blocks();
 
-// Mods that asked for cursor mode. It is on while any owner wants it.
+// Mods that asked for cursor mode. It is on while any owner wants it. The pointer (0.7) is drawn
+// while any owner in cursor mode has not hidden it.
 class CursorRequests {
 public:
     void set(Owner owner, bool on);
+    void set_pointer(Owner owner, bool shown);
     void remove_owner(Owner owner);
-    void clear() { owners_.clear(); }
+    void clear() { owners_.clear(); no_pointer_.clear(); }
     bool active() const { return !owners_.empty(); }
+    bool pointer_shown() const;
 private:
     std::vector<Owner> owners_;
+    std::vector<Owner> no_pointer_; // owners that hid the pointer (kept while their cursor mode is off)
 };
 
 // Where a key event happened: "game" (playing), "cursor" (a mouse button in cursor mode),
@@ -84,6 +88,11 @@ void input_tick(bool game_frame);
 // Cursor mode for `owner`. False if unavailable. Main thread only.
 bool set_cursor_mode(Owner owner, bool on);
 bool cursor_mode();
+// 0.7: hides (or shows again) the pointer BLSE draws while `owner` has cursor mode on. False if
+// cursor mode is unavailable or not on the main thread.
+bool set_cursor_pointer(Owner owner, bool shown);
+// True when the pointer should be drawn (cursor mode is on and some owner did not hide it).
+bool cursor_pointer_shown();
 // True while a key whose press ran `command` (its binding, e.g. "+jump") is held (b0.5.26).
 bool control_active(const char* command);
 // True while the engine's game UI is up: the Esc menu and its dialogs, and loading screens
@@ -94,5 +103,18 @@ bool cursor_position(float& x, float& y);
 // Ends cursor mode for everyone (level shutdown, engine restart) and forgets an owner's blocks.
 void reset_cursor_mode();
 void remove_input_owner(Owner owner);
+// at an engine restart, before scripts run. client.dll is always loaded
+// again, so the client object behind cursor mode is forgotten (cursor mode off, checked again after
+// install_input). With `engine_reloaded` (the GOG Vampire.exe loads engine.dll again) every pointer
+// into the old engine.dll is dropped too: until install_input hooks the new copy at loaded_client,
+// key_state and key_binding report "unavailable", press_key returns false, game_ui_active is false,
+// and simulated presses still pending (taps, held keys) are dropped: the new engine starts with all
+// keys up. Nothing is written to memory. Main thread.
+void input_engine_restart(bool engine_reloaded);
+#ifdef BLSE_OFFLINE_TESTS
+// Tests: input bound to fake engine data, with `key_event` in place of the engine's Key_Event.
+void input_test_bind(volatile int* keydown, char** bindings, void (__cdecl* key_event)(int key, int down), DWORD main_thread);
+int input_test_pending(); // simulated taps and held keys waiting for their release
+#endif
 }
 #endif

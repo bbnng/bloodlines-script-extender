@@ -32,7 +32,7 @@ BLSE recognizes the game build the Unofficial Patch produces, also after a newer
 3. Start the game. Open the console and type `blse`: it shows BLSE's status, the loaded plugins and mods, and the console commands that mods added.
 4. Install mods that need BLSE the way their authors describe: usually each mod is one folder in `Bin/loader/blse/mods`, with its scripts and plugins inside.
 
-A Companion mod and a Sprint mod are available as separate optional downloads, each one mod folder (`Bin/loader/blse/mods/companion` and `Bin/loader/blse/mods/sprint`). A log is written to `Bin/loader/blse/blse.log` (the previous run's is `blse.log.old`); include it when you report a problem.
+A log is written to `Bin/loader/blse/blse.log` (the previous run's is `blse.log.old`); include it when you report a problem. What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
 **Uninstalling:** delete `Bin/loader/blse.vtm` and the `Bin/loader/blse` folder.
 

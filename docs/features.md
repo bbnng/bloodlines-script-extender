@@ -37,7 +37,9 @@ Everything BLSE gives mods, by area. How to use each part: [Python mods](python/
 - **NPC AI** – set relationships and enemies, start schedules, send NPCs to a place or have them follow, freeze them in place, set sight and hearing, calm or provoke them.
 - **Spawning and teleporting** – create entities, move any entity, change its keyvalues (rename an NPC, give it a conversation).
 - **Character creation** – change which clans can be chosen, or what a clan becomes.
-- **Camera and sound** – field of view, camera position and view, play and stop sounds and UI sounds.
+- **Lockpicking and other skill attempts** – a mod can take over the game's lockpicking: BLSE hands it the attempt with the lock's difficulty and the player's skill, the mod runs its own minigame and tells BLSE the result (success, fail, botch or cancel).
+- **Game speed** – slow motion or a near stop of the world, shared by mods (the slowest request applies), while the HUD overlay, 3D scenes and sounds keep their speed.
+- **Camera and sound** – field of view, camera position and view (also held still in first person), play and stop sounds and UI sounds.
 - **Console variables** – read and set the game's settings, and be told when they change.
 
 ## New content
@@ -53,17 +55,20 @@ Everything BLSE gives mods, by area. How to use each part: [Python mods](python/
 - **Faces** – hold facial expressions.
 - **Looks** – change skins, body groups, tint and transparency, and give one character other materials. Optionally kept in the save.
 - **Player outfits** – clothes for the player from a mod's `outfits.txt` or a script, worn whatever armor is on (the armor keeps its protection). They stay through weapon changes, first and third person and saves, and a save still loads if the outfit's mod is removed.
-- **Animation** – list a model's animations, play any of them on any NPC (once, looping or held), read what a character is playing, and set rules that change which animation the game picks for an activity.
+- **Animation** – list a model's animations, play any of them on any NPC (once, looping or held), read what a character is playing, and set rules that change which animation the game picks: for activities, gestures, melee attacks, knockbacks, the player's own animations and the first-person weapon and hand animations. Animation events (footsteps, sounds) can be blocked or changed.
 
 ## Interface
 
 - **On-screen text** – messages in the middle or top of the screen, or in the console.
 - **HUD overlay** – text, boxes, images, shapes, clickable elements and text fields drawn over the game, optionally also over its menus, with your own fonts.
+- **Effects** – the game's particle effects at a place, on a character's bones or on the screen, kept by BLSE across levels and loads, and full-screen overlays drawn like the Disciplines' looks (a red tint, a shimmer, a blur) under the HUD. [Effects](python/effects.md)
+- **3D scenes** – game models drawn in a HUD rectangle with their own camera, lights and animations, over the world and without lag: lockpicking screens, item and character previews. A scene can also be lit like a spot in the world. [3D scenes](python/scenes.md)
+- **Hiding the game's HUD** – for full-screen interfaces, photo modes and cut scenes: the game's HUD and subtitles go at once and come back when no mod needs them hidden any more. [Hiding the game's HUD](python/interface.md#hiding-the-games-hud)
 - **The game's own screens** – read, restyle and add to the game's panels: labels, buttons, images, text fields, checkboxes, sliders, drop-downs, progress bars and scrolling lists.
 - **Windows and replaced screens** – a mod can open its own windows, or keep a game screen from opening and show its own.
 - **Button sounds** – give any button of the game's menus its own hover, press and click sounds.
 - **Direct3D drawing** – native plugins can draw with the game's own Direct3D 9 device, under or over BLSE's overlay: blurred backgrounds, glow, custom shapes. Works with the game's normal renderer and with DXVK.
-- **Keys and mouse** – read keys and controls, block keys, press keys for the player, show a mouse cursor in play.
+- **Keys and mouse** – read keys and controls, block keys, press keys for the player, show a mouse cursor in play (with or without its pointer, for interfaces that turn the mouse into their own control).
 
 ## Data
 
@@ -81,3 +86,4 @@ Everything BLSE gives mods, by area. How to use each part: [Python mods](python/
 - **Build identification** – BLSE checks the game's files before touching its code, and each feature that needs the game's code checks it again before it hooks.
 - **Light when unused** – the bigger features install their hooks only when a mod first uses them, and the rest do no more than a quick check, so BLSE with no mods costs the game almost nothing.
 - **Leak check** – the console command `blse_debug` shows the game's memory and what BLSE holds, to compare across loads.
+- **File trace** – the console command `file_trace <text>` logs every file the game looks for whose path contains the text, to see why a mod's file is not used.

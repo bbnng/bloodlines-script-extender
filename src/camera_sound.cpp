@@ -404,7 +404,7 @@ void restore_third_person() {
 }
 }
 
-bool set_camera_view(Owner owner, const float* origin, const float* angles) {
+bool set_camera_view(Owner owner, const float* origin, const float* angles, bool keep_mode) {
     if (GetCurrentThreadId() != camera_thread || (!origin && !angles)) return false;
     for (int i = 0; i < 3; ++i)
         if ((origin && !finite_value(origin[i])) || (angles && !finite_value(angles[i]))) return false;
@@ -417,12 +417,17 @@ bool set_camera_view(Owner owner, const float* origin, const float* angles) {
     // The game draws the player's own model only in third person (invisible from a placed
     // camera): while the camera has its own position, BLSE switches to third person through the
     // game's toggle and back afterwards. (Setting CInput's flag alone left the game in third person
-    // after the flag was put back: the toggle also tells the player.)
-    if (origin && restore_pending) {
+    // after the flag was put back: the toggle also tells the player.) keep_mode: no switch (0.7).
+    if (origin && !keep_mode && restore_pending) {
         restore_pending = false; // still in the third person BLSE switched to before the level changed
         switched_third_person = true;
-    } else if (origin && !switched_third_person && camera_third_person() == 0) {
+    } else if (origin && !keep_mode && !switched_third_person && camera_third_person() == 0) {
         switched_third_person = switch_mode(true);
+    } else if (origin && keep_mode) {
+        // back to the player's own mode if an earlier call switched; a switch-back still pending after a
+        // level change stays pending (camera_tick)
+        if (switched_third_person && camera_third_person() == 1) switch_mode(false);
+        switched_third_person = false;
     } else if (!origin) {
         restore_third_person();
     }

@@ -1,9 +1,7 @@
-// sprint: the Sprint example mod as a native BLSE plugin (the same as examples/mods/sprint/blse/scripts/sprint.py;
-// install one of the two, not both: they use the same console commands and settings file).
+// sprint: a small mod as a native BLSE plugin: sprint while holding a key, with stamina.
 //
-// Build as a 32-bit DLL (build.cmd does) and copy it to <game>\Bin\loader\blse\mods\sprint\blse\plugins\sprint.dll
-// (instead of the folder's blse\scripts\sprint.py: install one of the two).
-// Settings: <game>\Bin\loader\blse\mods\sprint\sprint.ini (examples/mods/sprint/sprint.ini; made with the
+// Build as a 32-bit DLL (build.cmd does) and copy it to <game>\Bin\loader\blse\mods\sprint\blse\plugins\sprint.dll.
+// Settings: <game>\Bin\loader\blse\mods\sprint\sprint.ini (made with the
 // defaults if it is missing). After editing it, type "sprint reload" in the console.
 //
 // Hold the sprint key (Alt by default) while running forward: the player runs faster while stamina

@@ -22,12 +22,60 @@ bool module_at(std::uintptr_t address, std::uintptr_t& base, std::uint32_t& stam
     }
     return true;
 }
+bool read_memory(std::uintptr_t address, unsigned char* out, std::size_t size) {
+    __try {
+        std::memcpy(out, reinterpret_cast<const void*>(address), size);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+// True if the patch's bytes are no longer there: the memory holds the original bytes again, or no
+// longer what the patch wrote. A DLL an engine restart unloaded and loaded again at the same address
+// has the same base and header, so only its bytes tell that BLSE's patches went with the old copy.
+bool patch_gone(const Patch& p) {
+    unsigned char now[64];
+    if (p.size > sizeof(now) || !read_memory(p.address, now, p.size)) return false;
+    if (p.original.size() == p.size && std::memcmp(now, p.original.data(), p.size) == 0) return true;
+    // a pointer (vtable or import slot) another mod replaced with its own, chaining
+    // to the patch's, is still in use: only the original pointer back means the patch is gone.
+    if (p.kind == PatchKind::pointer && p.original.size() == p.size) return false;
+    return p.patched.size() == p.size && std::memcmp(now, p.patched.data(), p.size) != 0;
+}
 }
 
 bool patch_module_unchanged(const Patch& p) {
     std::uintptr_t base = 0;
     std::uint32_t stamp = 0;
     return module_at(p.address, base, stamp) && base == p.module && stamp == p.module_stamp;
+}
+
+std::size_t PatchRegistry::restore_original(std::uintptr_t address, unsigned char* bytes, std::size_t size) const {
+    std::size_t applied = 0;
+    for (const auto& p : patches_) {
+        if (!overlap(p.address, p.size, address, size) || p.original.size() != p.size) continue;
+        // a record of a DLL that was unloaded (another DLL may be there now, until
+        // forget_unloaded drops it) says nothing about the code at that address.
+        if (!patch_module_unchanged(p)) continue;
+        for (std::size_t i = 0; i < p.size; ++i) {
+            const std::uintptr_t at = p.address + i;
+            if (at >= address && at < address + size) bytes[at - address] = p.original[i];
+        }
+        ++applied;
+    }
+    return applied;
+}
+
+bool code_or_recorded_hook(const void* code, const unsigned char* expected, const unsigned char* mask, std::size_t size) {
+    unsigned char now[256];
+    if (!code || !expected || !size || size > sizeof(now) || !read_memory(reinterpret_cast<std::uintptr_t>(code), now, size)) return false;
+    auto same = [&]() {
+        for (std::size_t i = 0; i < size; ++i)
+            if ((!mask || mask[i]) && now[i] != expected[i]) return false;
+        return true;
+    };
+    if (same()) return true;
+    return patch_registry().restore_original(reinterpret_cast<std::uintptr_t>(code), now, size) && same();
 }
 
 const Patch* PatchRegistry::overlapping(std::uintptr_t address, std::size_t size) const {
@@ -50,9 +98,26 @@ bool PatchRegistry::claim(const Patch& patch, std::string* conflict) {
 
 std::size_t PatchRegistry::forget_unloaded() {
     const std::size_t before = patches_.size();
-    patches_.erase(std::remove_if(patches_.begin(), patches_.end(), [](const Patch& p) { return !patch_module_unchanged(p); }),
+    patches_.erase(std::remove_if(patches_.begin(), patches_.end(), [](const Patch& p) { return !patch_module_unchanged(p) || patch_gone(p); }),
                    patches_.end());
     return before - patches_.size();
+}
+
+std::size_t PatchRegistry::forget_moved() {
+    const std::size_t before = patches_.size();
+    patches_.erase(std::remove_if(patches_.begin(), patches_.end(), [](const Patch& p) { return !patch_module_unchanged(p); }), patches_.end());
+    return before - patches_.size();
+}
+
+bool PatchRegistry::module_loaded_again(std::uintptr_t before, std::uintptr_t now) const {
+    if (!before) return false;
+    if (now != before) return true;
+    for (const auto& p : patches_) {
+        if (p.module != before || p.original.size() != p.size || !p.size) continue;
+        unsigned char bytes[64];
+        if (p.size <= sizeof(bytes) && read_memory(p.address, bytes, p.size) && std::memcmp(bytes, p.original.data(), p.size) == 0) return true;
+    }
+    return false;
 }
 
 bool PatchRegistry::release(std::uintptr_t address, Owner owner, Patch* out) {
@@ -76,7 +141,7 @@ PatchRegistry& patch_registry() {
     return r;
 }
 
-void claim_internal_patch(const void* address, std::size_t size, PatchKind kind, const char* what) {
+void claim_internal_patch(const void* address, std::size_t size, PatchKind kind, const char* what, const void* original) {
     try {
         Patch p;
         p.address = reinterpret_cast<std::uintptr_t>(address);
@@ -84,6 +149,9 @@ void claim_internal_patch(const void* address, std::size_t size, PatchKind kind,
         p.owner = internal_owner;
         p.kind = kind;
         p.label = std::string("BLSE: ") + (what ? what : "patch");
+        if (original) p.original.assign(static_cast<const unsigned char*>(original), static_cast<const unsigned char*>(original) + size);
+        unsigned char now[64]; // written already: what is there now is the patch (forget_unloaded compares it)
+        if (size <= sizeof(now) && read_memory(p.address, now, size)) p.patched.assign(now, now + size);
         patch_registry().claim(p);
     } catch (...) {}
 }
@@ -121,7 +189,7 @@ void* patch_import(HMODULE module, const char* dll, const char* function, void* 
                 slots->u1.Function = reinterpret_cast<ULONG_PTR>(replacement);
                 DWORD ignored = 0;
                 VirtualProtect(&slots->u1.Function, sizeof(void*), old, &ignored);
-                claim_internal_patch(&slots->u1.Function, sizeof(void*), PatchKind::pointer, what);
+                claim_internal_patch(&slots->u1.Function, sizeof(void*), PatchKind::pointer, what, &previous);
                 return previous;
             }
         }

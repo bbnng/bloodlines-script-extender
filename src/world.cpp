@@ -3,6 +3,7 @@
 #include "game_events.h"
 #include "menus.h"
 #include "models.h"
+#include "log.h"
 #include <windows.h>
 #include <cmath>
 #include <cstdio>
@@ -34,10 +35,16 @@ const unsigned char remove_item_code[4] = {0x56, 0x8B, 0xF1, 0xE8};
 const unsigned char drop_code[14] = {0x56, 0x57, 0x8B, 0xF9, 0x85, 0xFF, 0x74, 0x11, 0x8B, 0x8F, 0x6C, 0x02, 0x00, 0x00};
 const unsigned char switch_code[14] = {0x55, 0x56, 0x8B, 0xF1, 0x57, 0x85, 0xF6, 0x74, 0x11, 0x8B, 0x8E, 0x6C, 0x02, 0x00};
 const unsigned char equip_code[14] = {0x53, 0x56, 0x8B, 0xF1, 0x57, 0x85, 0xF6, 0x74, 0x11, 0x8B, 0x8E, 0x6C, 0x02, 0x00};
+// The game's "precache every sound of a folder" (dir, ".wav", stream, preload): lists dir/*.wav through
+// the file system (mod folders included) and precaches each as "*<dir after sound/>/<file>". An NPC's
+// Precache (0x10298ad0) calls it for sound/character/<its dialogname without .dlg> at spawn.
+constexpr std::uint32_t rva_precache_folder = 0x1d0f10;
+const unsigned char precache_folder_code[12] = {0x51, 0x55, 0x8B, 0x6C, 0x24, 0x0C, 0x33, 0xC0, 0x56, 0x85, 0xED, 0x57};
 
 unsigned char* base = nullptr;
 unsigned long main_thread = 0;
 bool available = false;
+bool precache_folder_ok = false;
 
 typedef void*(__cdecl* CreateFn)(const char*, const float*, const float*, void*);
 typedef int(__cdecl* SpawnFn)(void*);
@@ -51,6 +58,7 @@ typedef void(__fastcall* VoidFn)(void*, void*);
 typedef char(__fastcall* BoolFn)(void*, void*);
 typedef int(__fastcall* DropFn)(void*, void*, void*, int, char);
 typedef int(__fastcall* ItemIntFn)(void*, void*, void*, int);
+typedef int(__cdecl* PrecacheFolderFn)(const char*, const char*, char, int);
 
 bool code_is(const void* code, const unsigned char* expected, std::size_t n) {
     __try { return std::memcmp(code, expected, n) == 0; }
@@ -149,6 +157,25 @@ bool call_item_slot(void* owner, int slot, void* item, int flag) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+int call_precache_folder(const char* dir, const char* ext) {
+    __try { return at<PrecacheFolderFn>(rva_precache_folder)(dir, ext, 1, 0); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+// A conversation given after the NPC spawned: its voice lines were never precached (the NPC does it
+// for the dialogname it has at spawn), and the server drops a sound that is not, so the lines stayed
+// silent (found 2026-11-17). Precached here as the NPC would; the game skips names it already has.
+void precache_voices(const char* dialogname) {
+    const std::size_t n = std::strlen(dialogname);
+    if (!precache_folder_ok || n < 5 || _stricmp(dialogname + n - 4, ".dlg") != 0) return;
+    char dir[300];
+    if (sprintf_s(dir, "sound/character/%s", dialogname) < 0) return;
+    dir[std::strlen(dir) - 4] = 0;
+    _strlwr_s(dir);
+    const int wav = call_precache_folder(dir, ".wav"), mp3 = call_precache_folder(dir, ".mp3");
+    log::writef("world: dialogname %s: %d voice file(s) precached from %s (.wav %d, .mp3 %d)", dialogname,
+                (wav > 0 ? wav : 0) + (mp3 > 0 ? mp3 : 0), dir, wav, mp3);
+}
+
 // An inventory owner: a character (the player, an NPC) or a container.
 void* owner_of(std::uint32_t ref) {
     const void* e = entity_from_ref(ref);
@@ -213,6 +240,8 @@ const char* init_world(void* vampire, const char* profile, unsigned long thread)
         sprintf_s(reason, "the game's %s differs from the analyzed build", c.what);
         return reason;
     }
+    precache_folder_ok = code_is(base + rva_precache_folder, precache_folder_code, sizeof(precache_folder_code));
+    if (!precache_folder_ok) log::write("world: the game's folder sound precache differs from the analyzed build; a conversation given with set_keyvalue may be silent");
     available = true;
     return nullptr;
 }
@@ -253,7 +282,9 @@ bool teleport_entity(std::uint32_t ref, const float* origin, const float* angles
 bool set_keyvalue(std::uint32_t ref, const char* key, const char* value) {
     if (!ready() || !valid_entity_class(key) || !value || std::strlen(value) > 255) return false;
     void* e = const_cast<void*>(entity_from_ref(ref));
-    return e && e != entity_by_index(0) && call_key_value(e, key, value); // not the world itself
+    if (!e || e == entity_by_index(0) || !call_key_value(e, key, value)) return false; // not the world itself
+    if (_stricmp(key, "dialogname") == 0) precache_voices(value);
+    return true;
 }
 
 bool give_item(std::uint32_t ref, const char* cls) {
