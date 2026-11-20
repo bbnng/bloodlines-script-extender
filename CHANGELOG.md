@@ -1,7 +1,5 @@
 # Changelog
 
-What changed in each BLSE release. Mods and plugins made for an earlier version keep working: BLSE only adds to what mods use. To update, install the new version over the old one; your load order, settings and saves carry over.
-
 ## 0.7 (2026-11-20)
 
 ### New for mod authors
