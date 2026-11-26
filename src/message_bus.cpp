@@ -1,5 +1,6 @@
 #include "message_bus.h"
 #include "plugin_guard.h"
+#include "split_bridge.h"
 #include <algorithm>
 #include <cstring>
 #include <windows.h>
@@ -66,6 +67,7 @@ bool reserved_topic(const char* topic) { return topic && std::strncmp(topic, "bl
 Subscription MessageBus::subscribe(Owner owner, const char* topic, MessageCallback callback, void* user) {
     if (!owner || !valid_topic(topic) || !callback || !next_) return 0;
     entries_.push_back({owner, next_, topic, callback, user});
+    ++revision_;
     return next_++;
 }
 
@@ -73,12 +75,15 @@ bool MessageBus::unsubscribe(Owner owner, Subscription id) {
     auto it = std::find_if(entries_.begin(), entries_.end(), [=](const Entry& e) { return e.owner == owner && e.id == id; });
     if (it == entries_.end()) return false;
     entries_.erase(it);
+    ++revision_;
     return true;
 }
 
 void MessageBus::remove_owner(Owner owner) {
+    const std::size_t before = entries_.size();
     entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [=](const Entry& e) { return e.owner == owner; }),
                    entries_.end());
+    if (entries_.size() != before) ++revision_;
 }
 
 bool MessageBus::publish(const char* topic, const void* payload, std::size_t size) {
@@ -92,19 +97,31 @@ bool MessageBus::publish(const char* topic, const void* payload, std::size_t siz
         explicit TopicGuard(const char* t) { if (delivering_depth < max_publish_depth) { delivering[delivering_depth++] = t; pushed = true; } }
         ~TopicGuard() { if (pushed) --delivering_depth; }
     } topic_guard(stable_topic.c_str());
-    for (auto id : snapshot) {
-        auto it = std::find_if(entries_.begin(), entries_.end(), [=](const Entry& e) { return e.id == id; });
-        if (it == entries_.end()) continue;
-        const auto callback = it->callback;
-        void* user = it->user;
-        OwnerScope scope(it->owner);
-        callback(stable_topic.c_str(), payload, size, user); // `it` may be invalid afterwards
-    }
+    const bool mirrored = split_mirrored_topic(stable_topic.c_str());
+    auto deliver_all = [&] {
+        for (auto id : snapshot) {
+            auto it = std::find_if(entries_.begin(), entries_.end(), [=](const Entry& e) { return e.id == id; });
+            if (it == entries_.end()) continue;
+            const auto callback = it->callback;
+            void* user = it->user;
+            OwnerScope scope(it->owner);
+            callback(stable_topic.c_str(), payload, size, user); // `it` may be invalid afterwards
+        }
+    };
+    if (mirrored) { MirroredScope ms; deliver_all(); }
+    else deliver_all();
+    if (tap_) tap_(stable_topic.c_str(), payload, size);
     return true;
 }
 
 std::size_t MessageBus::subscriber_count(const char* topic) const {
     if (!valid_topic(topic)) return 0;
     return static_cast<std::size_t>(std::count_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.topic == topic; }));
+}
+
+std::size_t MessageBus::external_subscriber_count(const char* topic) const {
+    if (!valid_topic(topic)) return 0;
+    return static_cast<std::size_t>(std::count_if(entries_.begin(), entries_.end(),
+                                                  [&](const Entry& e) { return e.owner != internal_owner && e.topic == topic; }));
 }
 }

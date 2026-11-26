@@ -1,5 +1,6 @@
 // The split link between the BLSE copies of Memory Expansion's two processes: see split_link.h.
 #include "split_link.h"
+#include "split_bridge.h"
 #include "blse_api.h"
 #include "game_events.h"
 #include "message_bus.h"
@@ -31,8 +32,17 @@ CRITICAL_SECTION cs;
 std::vector<std::string> outgoing;                            // framed messages
 std::vector<std::pair<std::string, std::string>> incoming;    // topic, payload
 HANDLE send_event = nullptr;
-volatile LONG reset_writer = 0;   // the reader lost the other side: the writer listens again
-std::string world_level;          // game process: the world's last level_init payload
+volatile LONG reset_writer = 0;   // generation number to reset (screen) or 1 (world)
+volatile LONG writer_gen = 0;     // screen writer connection generation
+std::uint64_t link_gen = 0;       // connection epoch (incremented on each hello under cs)
+std::uint64_t last_link_gen = 0;  // main-thread view of link_gen (detects fast 1->0->1 reconnects)
+bool last_linked_seen = false;    // main-thread view of `linked`, for 0->1 / 1->0 events
+bool outgoing_full_logged = false;
+bool incoming_full_logged = false;
+std::string world_level;          // game process: the world's last level_init payload (guarded by cs)
+
+struct ReaderHook { std::string topic; void (*fn)(const void*, std::size_t); };
+std::vector<ReaderHook>& reader_hooks() { static std::vector<ReaderHook> v; return v; }
 
 void logf(const char* format, ...) {
     if (!log_fn) return;
@@ -79,10 +89,13 @@ std::string frame(const char* topic, const void* payload, std::size_t size) {
 }
 
 bool queue_frame(std::string f) {
+    bool warn = false;
     EnterCriticalSection(&cs);
     const bool room = outgoing.size() < 10000; // the other side stopped reading: refuse rather than grow
     if (room) outgoing.push_back(std::move(f));
+    else if (!outgoing_full_logged) { outgoing_full_logged = true; warn = true; }
     LeaveCriticalSection(&cs);
+    if (warn) logf("split link: outgoing queue reached 10000 messages; dropping further messages until the peer catches up");
     SetEvent(send_event);
     return room;
 }
@@ -99,29 +112,66 @@ void read_frames(HANDLE h) {
         if (end == std::string::npos) return;
         std::string topic = data.substr(0, end), payload = data.substr(end + 1);
         if (topic == hello_topic) {
-            if (!InterlockedExchange(&linked, 1)) logf("split link: connected (%s process)", role == split_world ? "game" : "world");
+            bool became = false;
+            EnterCriticalSection(&cs);
+            if (!linked) {
+                ++link_gen;
+                InterlockedExchange(&linked, 1);
+                became = true;
+            }
+            LeaveCriticalSection(&cs);
+            if (became) logf("split link: connected (%s process)", role == split_world ? "game" : "world");
             continue;
         }
+        // update world_level directly on the reader thread so hook_post_entity sees it immediately.
+        if (topic == level_topic) {
+            EnterCriticalSection(&cs);
+            world_level = std::move(payload);
+            LeaveCriticalSection(&cs);
+            continue;
+        }
+        // Reader-thread hooks (e.g. item classes): run under cs or their own lock, bypass main-thread queue.
+        void (*hook)(const void*, std::size_t) = nullptr;
         EnterCriticalSection(&cs);
-        if (incoming.size() < 10000) incoming.emplace_back(std::move(topic), std::move(payload));
+        for (const auto& rh : reader_hooks()) if (rh.topic == topic) { hook = rh.fn; break; }
         LeaveCriticalSection(&cs);
+        if (hook) {
+            try { hook(payload.data(), payload.size()); } catch (...) {}
+            continue;
+        }
+        bool warn = false;
+        EnterCriticalSection(&cs);
+        if (linked) {
+            if (incoming.size() < 10000) incoming.emplace_back(std::move(topic), std::move(payload));
+            else if (!incoming_full_logged) { incoming_full_logged = true; warn = true; }
+        }
+        LeaveCriticalSection(&cs);
+        if (warn) logf("split link: incoming queue reached 10000 messages; dropping further messages");
     }
 }
 
-void drop_outgoing() {
+void drop_link_state(const char* gone_message) {
+    bool was = false;
     EnterCriticalSection(&cs);
+    was = InterlockedExchange(&linked, 0) != 0;
+    incoming.clear();
     outgoing.clear();
+    world_level.clear();
+    incoming_full_logged = false;
+    outgoing_full_logged = false;
     LeaveCriticalSection(&cs);
+    if (was && gone_message) logf("%s", gone_message);
 }
 
-// Writes queued frames to h until it fails or a reset is asked for.
-void write_frames(HANDLE h) {
+// Writes queued frames to h until it fails or a reset for `my_gen` is asked for.
+void write_frames(HANDLE h, LONG my_gen) {
     std::vector<std::string> batch;
     for (;;) {
         WaitForSingleObject(send_event, 250);
-        if (InterlockedExchange(&reset_writer, 0)) return;
+        if (InterlockedCompareExchange(&reset_writer, 0, my_gen) == my_gen) return;
         EnterCriticalSection(&cs);
         batch.swap(outgoing);
+        if (outgoing.empty()) outgoing_full_logged = false;
         LeaveCriticalSection(&cs);
         for (const std::string& f : batch)
             if (!write_all(h, f.data(), static_cast<DWORD>(f.size()))) return;
@@ -136,11 +186,14 @@ DWORD WINAPI screen_reader(void*) {
     for (;;) {
         HANDLE h = CreateNamedPipeA(name, PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 0, 1 << 16, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) { logf("split link: cannot create %s (error %lu)", name, GetLastError()); return 1; }
-        if (ConnectNamedPipe(h, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) read_frames(h);
-        if (InterlockedExchange(&linked, 0)) logf("split link: the world process is gone");
-        InterlockedExchange(&reset_writer, 1);
+        LONG peer_gen = 0;
+        if (ConnectNamedPipe(h, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) {
+            peer_gen = InterlockedCompareExchange(&writer_gen, 0, 0);
+            read_frames(h);
+        }
+        drop_link_state("split link: the world process is gone");
+        if (peer_gen) InterlockedExchange(&reset_writer, peer_gen);
         SetEvent(send_event);
-        drop_outgoing();
         DisconnectNamedPipe(h);
         CloseHandle(h);
     }
@@ -149,12 +202,12 @@ DWORD WINAPI screen_writer(void*) {
     char name[96];
     pipe_name(name, sizeof(name), 'w');
     for (;;) {
+        const LONG my_gen = InterlockedIncrement(&writer_gen);
         HANDLE h = CreateNamedPipeA(name, PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 16, 0, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) { logf("split link: cannot create %s (error %lu)", name, GetLastError()); return 1; }
         if (ConnectNamedPipe(h, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) {
-            InterlockedExchange(&reset_writer, 0);
             const std::string hello = frame(hello_topic, nullptr, 0);
-            if (write_all(h, hello.data(), static_cast<DWORD>(hello.size()))) write_frames(h);
+            if (write_all(h, hello.data(), static_cast<DWORD>(hello.size()))) write_frames(h, my_gen);
         }
         DisconnectNamedPipe(h);
         CloseHandle(h);
@@ -175,7 +228,7 @@ HANDLE open_pipe(char direction, DWORD access) {
 DWORD WINAPI world_writer(void* pipe) {
     HANDLE h = static_cast<HANDLE>(pipe);
     const std::string hello = frame(hello_topic, nullptr, 0);
-    if (write_all(h, hello.data(), static_cast<DWORD>(hello.size()))) write_frames(h);
+    if (write_all(h, hello.data(), static_cast<DWORD>(hello.size()))) write_frames(h, 1);
     CloseHandle(h);
     return 0;
 }
@@ -188,10 +241,9 @@ DWORD WINAPI world_link(void*) {
         else CloseHandle(out);
         read_frames(in);
         CloseHandle(in);
-        if (InterlockedExchange(&linked, 0)) logf("split link: the game process is gone");
+        drop_link_state("split link: the game process is gone");
         InterlockedExchange(&reset_writer, 1);
         SetEvent(send_event);
-        drop_outgoing();
         Sleep(500);
     }
 }
@@ -224,9 +276,13 @@ void __fastcall hook_post_entity(void* self, void* edx) {
     if (client_level || !linked || GetCurrentThreadId() != main_thread) return;
     try {
         // The world's own level_init (map, old level, landmark, from a save), if it is this level.
+        std::string level_copy;
+        EnterCriticalSection(&cs);
+        level_copy = world_level;
+        LeaveCriticalSection(&cs);
         std::string payload;
-        const std::size_t end = world_level.find('\0');
-        if (end != std::string::npos && !_stricmp(world_level.substr(0, end).c_str(), client_map.c_str())) payload = world_level;
+        const std::size_t end = level_copy.find('\0');
+        if (end != std::string::npos && !_stricmp(level_copy.substr(0, end).c_str(), client_map.c_str())) payload = level_copy;
         else {
             payload = client_map;
             payload.append(1, '\0').append(1, '\0').append(1, '\0').append("0");
@@ -235,6 +291,7 @@ void __fastcall hook_post_entity(void* self, void* edx) {
         set_client_level_running(true);
         logf("split link: the game shows %s", client_map.c_str());
         publish_main(BLSE_MSG_LEVEL_INIT, payload);
+        split_bridge_notify_shown(client_map);
     } catch (...) {}
 }
 void __fastcall hook_client_shutdown(void* self, void* edx) {
@@ -288,6 +345,7 @@ void split_link_start(MessageBus& message_bus, DWORD thread, void (*log)(const c
     log_fn = log;
     InitializeCriticalSection(&cs);
     send_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    split_bridge_init(message_bus, log);
     if (role == split_screen) {
         for (LPTHREAD_START_ROUTINE fn : {screen_reader, screen_writer})
             if (HANDLE t = CreateThread(nullptr, 0, fn, nullptr, 0, nullptr)) CloseHandle(t);
@@ -304,14 +362,46 @@ bool split_send(const char* topic, const void* payload, std::size_t size) {
     try { return queue_frame(frame(topic, payload, size)); } catch (...) { return false; }
 }
 
+SplitLinkPollAction split_link_poll_step(bool& last_linked, std::uint64_t& last_gen, bool now_linked, std::uint64_t now_gen) {
+    SplitLinkPollAction a;
+    if (now_linked) {
+        if (!last_linked) {
+            last_linked = true;
+            last_gen = now_gen;
+            a.fire_up = true;
+        } else if (now_gen != last_gen) {
+            last_gen = now_gen;
+            a.fire_down = true;
+            a.fire_up = true;
+        }
+        a.take_incoming = true;
+    } else if (last_linked) {
+        last_linked = false;
+        a.fire_down = true;
+    }
+    return a;
+}
+
 void split_link_poll() {
     if (!send_event || !bus || GetCurrentThreadId() != main_thread) return;
     std::vector<std::pair<std::string, std::string>> got;
+    SplitLinkPollAction action;
     EnterCriticalSection(&cs);
-    got.swap(incoming);
+    const bool now_linked = linked != 0;
+    const std::uint64_t now_gen = link_gen;
+    action = split_link_poll_step(last_linked_seen, last_link_gen, now_linked, now_gen);
+    if (action.take_incoming) {
+        got.swap(incoming);
+        if (incoming.empty()) incoming_full_logged = false;
+    }
     LeaveCriticalSection(&cs);
+    if (action.fire_down) split_bridge_link_changed(false);
+    if (action.fire_up) split_bridge_link_changed(true);
     for (const auto& m : got) {
-        if (m.first == level_topic) { world_level = m.second; continue; }
+        if (std::strncmp(m.first.c_str(), "blse.link.", 10) == 0) {
+            split_bridge_dispatch(m.first.c_str(), m.second);
+            continue;
+        }
         if (reserved_topic(m.first.c_str())) continue;   // only BLSE's own, above
         publish_main(m.first.c_str(), m.second);
     }
@@ -355,6 +445,21 @@ const char* split_install_client_level(HMODULE client) {
 }
 
 bool split_client_level() { return client_level && linked; }
+bool split_client_level_shown() { return client_level; }
+
+void split_link_set_reader_hook(const char* topic, void (*fn)(const void* payload, std::size_t size)) {
+    if (!topic || !*topic || !fn) return;
+    if (send_event) EnterCriticalSection(&cs);
+    auto& hooks = reader_hooks();
+    bool updated = false;
+    for (auto& rh : hooks) {
+        if (rh.topic == topic) { rh.fn = fn; updated = true; break; }
+    }
+    if (!updated) {
+        try { hooks.push_back({topic, fn}); } catch (...) {}
+    }
+    if (send_event) LeaveCriticalSection(&cs);
+}
 
 namespace {
 bool level_wanted = false;
@@ -380,4 +485,38 @@ void split_client_level_tick() {
         logf("split link: levels of the world process unavailable: %s", why);
     }
 }
+
+namespace {
+std::vector<std::string>& refusal_logs() {
+    static std::vector<std::string> seen;
+    return seen;
+}
+void log_refusal_once(const char* feature, const char* explanation) {
+    if (!feature || !*feature || !explanation || !*explanation) return;
+    auto& seen = refusal_logs();
+    for (const auto& s : seen) if (s == feature) return;
+    try { seen.push_back(feature); } catch (...) {}
+    logf("%s: %s", feature, explanation);
+}
+}
+
+bool split_refuse_window_feature(const char* feature, const char* explanation) {
+    if (split_role() != split_world) return false;
+    log_refusal_once(feature, explanation);
+    return true;
+}
+
+bool split_refuse_world_feature(const char* feature, const char* explanation) {
+    if (split_role() != split_screen || !split_linked()) return false;
+    log_refusal_once(feature, explanation);
+    return true;
+}
+
+#ifdef BLSE_OFFLINE_TESTS
+void split_set_role_for_tests(int new_role, bool new_linked) {
+    role = new_role;
+    InterlockedExchange(&linked, new_linked ? 1 : 0);
+    refusal_logs().clear();
+}
+#endif
 }

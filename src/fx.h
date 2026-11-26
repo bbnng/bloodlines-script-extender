@@ -88,6 +88,10 @@ struct FxRecord {
     std::uint32_t client_handle = 0;    // client: its client entity handle (checked before every use)
     std::uint32_t server_handle = 0;    // screen: the env_particle's handle; entity: the entity's (this level only)
     std::uint32_t serial = 0;           // screen: the number in its targetname ("blse_fx_<serial>")
+    bool from_link = false;             // 0.7.2: received from the world process over the split link
+    bool resolved = false;              // 0.7.2: client_index and point were resolved in the world process
+    int client_index = 0;               // 0.7.2: resolved client entity index (1..max_entities-1)
+    int point = -1;                     // 0.7.2: resolved bone/hitbox index (-1 none)
 };
 
 // Checks (shared with the Python and plugin layers).
@@ -101,6 +105,8 @@ int fx_game_attach_type(FxAttach a);  // the game's attach type number
 int fx_game_screen_type(FxScreen s);
 bool valid_fx_place(const FxPlace& place); // finite numbers in range, names short
 bool valid_fx_options(const FxOptions& options);
+bool fx_place_equal(const FxPlace& a, const FxPlace& b);
+bool fx_options_equal(const FxOptions& a, const FxOptions& b);
 
 class FxBackend {
 public:
@@ -139,12 +145,17 @@ public:
     // up (a new precache, an entity spawned this frame: world/entity wait up to 2 seconds; screen
     // effects wait for the next level start when no level runs).
     FxResult start(Owner owner, const char* id, const char* definition, const FxPlace& place, const FxOptions& options);
+    // 0.7.2: link-origin start/move/drop (only used in split mode role 2). Identical link starts are ignored.
+    FxResult start_from_link(Owner owner, const char* id, const char* definition, const FxPlace& place, const FxOptions& options,
+                             bool resolved, int client_index, int point);
     // Same kind of place: world moves the emitter; entity, screen and another kind start it again.
     FxResult move(Owner owner, const char* id, const FxPlace& place);
+    FxResult move_from_link(Owner owner, const char* id, const FxPlace& place, bool resolved, int client_index, int point);
     FxResult set_options(Owner owner, const char* id, const FxOptions& options);
     // Stops spawning (particles fade out), or removes at once.
     bool stop(Owner owner, const char* id, bool now);
     void remove_owner(Owner owner);
+    void remove_from_link();
     std::vector<std::string> list(Owner owner) const;
     bool state(Owner owner, const char* id, FxStateInfo& out) const;
     std::size_t count(FxPlaceKind kind) const;
@@ -180,6 +191,13 @@ private:
 
 // ---- The game (fx.cpp). Main thread.
 FxManager& fx_manager();
+// Split-aware entry points used by Python and plugins (0.7.2; single player delegates straight to fx_manager()).
+FxResult fx_start(Owner owner, const char* id, const char* definition, const FxPlace& place, const FxOptions& options);
+FxResult fx_move(Owner owner, const char* id, const FxPlace& place);
+FxResult fx_set_options(Owner owner, const char* id, const FxOptions& options);
+bool fx_stop(Owner owner, const char* id, bool now);
+std::vector<std::string> fx_list(Owner owner);
+bool fx_state(Owner owner, const char* id, FxStateInfo& out);
 // The checks of client.dll, engine.dll and vampire.dll ran (at first use, again after an engine restart).
 bool fx_available(FxPlaceKind kind, const char** reason = nullptr);
 // Puts a particle definition into the game's precache table (the server's PrecacheParticle).
@@ -193,5 +211,55 @@ void init_fx(MessageBus& bus, unsigned long main_thread, void (*log)(const char*
 void fx_tick();
 void fx_engine_restart(); // before scripts run again
 void fx_remove_owner(Owner owner);
+
+// ---- Split bridge codec and world-side table (0.7.2, pure; tested in unit_tests).
+enum FxLinkOp : std::uint8_t { fx_op_start = 0, fx_op_move = 1, fx_op_options = 2, fx_op_stop = 3, fx_op_owner_gone = 4 };
+struct FxLinkMessage {
+    std::uint8_t op = fx_op_start;
+    std::string owner;
+    std::string id;
+    std::string definition;
+    FxPlace place;
+    std::uint16_t entity_index = 0;
+    std::int16_t point = -1;
+    FxOptions options;
+    bool now = false;
+};
+std::string encode_fx_link(const FxLinkMessage& m);
+bool decode_fx_link(const void* data, std::size_t size, FxLinkMessage& out);
+
+struct RemoteFxEntry {
+    Owner owner = 0;
+    std::string owner_name;
+    std::string id;
+    std::string definition;
+    FxPlace place;
+    std::uint16_t entity_index = 0;
+    std::int16_t point = -1;
+    std::uint32_t server_handle = 0;
+    FxOptions options;
+    bool sent = false;
+    bool seen_alive = false;
+    float age = 0;
+};
+class RemoteFxTable {
+public:
+    FxResult start(Owner owner, const std::string& owner_name, const char* id, const char* definition, const FxPlace& place,
+                   std::uint16_t entity_index, std::int16_t point, std::uint32_t server_handle, const FxOptions& options, bool sent);
+    FxResult move(Owner owner, const char* id, const FxPlace& place, std::uint16_t entity_index, std::int16_t point, std::uint32_t server_handle);
+    FxResult set_options(Owner owner, const char* id, const FxOptions& options);
+    bool stop(Owner owner, const char* id, RemoteFxEntry* removed = nullptr);
+    std::vector<RemoteFxEntry> remove_owner(Owner owner);
+    std::vector<RemoteFxEntry> clear();
+    std::vector<std::string> list(Owner owner) const;
+    bool state(Owner owner, const char* id, FxStateInfo& out) const;
+    RemoteFxEntry* find(Owner owner, const char* id);
+    const RemoteFxEntry* find(Owner owner, const char* id) const;
+    std::vector<RemoteFxEntry>& entries() { return entries_; }
+    const std::vector<RemoteFxEntry>& entries() const { return entries_; }
+    std::size_t size() const { return entries_.size(); }
+private:
+    std::vector<RemoteFxEntry> entries_;
+};
 }
 #endif

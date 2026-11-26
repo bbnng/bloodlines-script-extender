@@ -110,6 +110,27 @@ bool valid_fx_options(const FxOptions& o) {
            o.life <= max_fx_life;
 }
 
+bool fx_place_equal(const FxPlace& a, const FxPlace& b) {
+    if (a.kind != b.kind) return false;
+    switch (a.kind) {
+    case FxPlaceKind::world:
+        for (int i = 0; i < 3; ++i)
+            if (a.position[i] != b.position[i] || a.angles[i] != b.angles[i]) return false;
+        return true;
+    case FxPlaceKind::entity:
+        return (a.entity & 0x1FFFu) == (b.entity & 0x1FFFu) && a.attach == b.attach && a.name == b.name;
+    case FxPlaceKind::screen:
+        return a.screen == b.screen;
+    }
+    return false;
+}
+
+bool fx_options_equal(const FxOptions& a, const FxOptions& b) {
+    return a.rate_set == b.rate_set && a.size_set == b.size_set && a.alpha_set == b.alpha_set && a.color_set == b.color_set &&
+           (!a.rate_set || a.rate == b.rate) && (!a.size_set || a.size == b.size) && (!a.alpha_set || a.alpha == b.alpha) &&
+           (!a.color_set || a.rgb == b.rgb) && a.third_person == b.third_person && a.life == b.life && a.until_death == b.until_death;
+}
+
 FxRecord* FxManager::find(Owner owner, const char* id) {
     if (!id) return nullptr;
     for (auto& r : records_)
@@ -188,6 +209,58 @@ FxResult FxManager::start(Owner owner, const char* id, const char* definition, c
     return made;
 }
 
+FxResult FxManager::start_from_link(Owner owner, const char* id, const char* definition, const FxPlace& place, const FxOptions& options,
+                                    bool resolved, int client_index, int point) {
+    if (!valid_fx_id(id) || !valid_fx_definition(definition) || !valid_fx_place(place) || !valid_fx_options(options))
+        return FxResult::invalid;
+    if (const char* why = backend_.unavailable(place.kind)) { (void)why; return FxResult::unavailable; }
+    const bool screen = place.kind == FxPlaceKind::screen;
+    const bool ready = backend_.level_ready();
+    if (!screen && !ready) return FxResult::no_level;
+    FxRecord* old = find(owner, id);
+    if (old && old->definition == definition && fx_options_equal(old->options, options) && old->place.kind == place.kind) {
+        bool same_place = false;
+        if (place.kind == FxPlaceKind::entity) {
+            const int old_idx = old->resolved ? old->client_index : static_cast<int>(old->place.entity & 0x1FFFu);
+            const int new_idx = resolved ? client_index : static_cast<int>(place.entity & 0x1FFFu);
+            same_place = old_idx == new_idx && old->place.attach == place.attach && old->place.name == place.name;
+        } else {
+            same_place = fx_place_equal(old->place, place);
+        }
+        if (same_place) {
+            if (old->from_link) old->age = 0.0f; // re-started by world: refresh lifetime
+            return FxResult::ok; // identical mirrored/snapshot start: do not restart
+        }
+    }
+    const std::size_t same_kind = count(place.kind) - (old && (old->place.kind == FxPlaceKind::screen) == screen ? 1 : 0);
+    if (same_kind >= static_cast<std::size_t>(screen ? max_fx_screen : max_fx_client)) return FxResult::full;
+    if (ready) {
+        const FxResult d = backend_.check_definition(definition);
+        if (d != FxResult::ok) return d;
+        if (level_start_pending_) level_start();
+    }
+    if (old) {
+        stop_record(*old, true);
+        erase(old);
+    }
+    FxRecord r;
+    r.owner = owner;
+    r.id = id;
+    r.definition = definition;
+    r.place = place;
+    r.options = options;
+    r.from_link = true;
+    r.resolved = resolved;
+    r.client_index = client_index;
+    r.point = point;
+    records_.push_back(r);
+    FxRecord& added = records_.back();
+    if (!ready) return FxResult::ok;
+    const FxResult made = make_now(added);
+    if (made != FxResult::ok) records_.pop_back();
+    return made;
+}
+
 FxResult FxManager::move(Owner owner, const char* id, const FxPlace& place) {
     FxRecord* r = find(owner, id);
     if (!r) return FxResult::no_effect;
@@ -203,6 +276,22 @@ FxResult FxManager::move(Owner owner, const char* id, const FxPlace& place) {
     const std::string definition = r->definition;
     const FxOptions options = r->options;
     return start(owner, id, definition.c_str(), place, options);
+}
+
+FxResult FxManager::move_from_link(Owner owner, const char* id, const FxPlace& place, bool resolved, int client_index, int point) {
+    FxRecord* r = find(owner, id);
+    if (!r) return FxResult::no_effect;
+    if (!valid_fx_place(place)) return FxResult::invalid;
+    if (r->place.kind == FxPlaceKind::world && place.kind == FxPlaceKind::world && r->made) {
+        const FxPlace before = r->place;
+        r->place = place;
+        if (backend_.move(*r)) return FxResult::ok;
+        r->place = before;
+        return FxResult::failed;
+    }
+    const std::string definition = r->definition;
+    const FxOptions options = r->options;
+    return start_from_link(owner, id, definition.c_str(), place, options, resolved, client_index, point);
 }
 
 FxResult FxManager::set_options(Owner owner, const char* id, const FxOptions& options) {
@@ -241,6 +330,14 @@ bool FxManager::stop(Owner owner, const char* id, bool now) {
 void FxManager::remove_owner(Owner owner) {
     for (std::size_t i = records_.size(); i-- > 0;) {
         if (records_[i].owner != owner) continue;
+        stop_record(records_[i], true);
+        records_.erase(records_.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+}
+
+void FxManager::remove_from_link() {
+    for (std::size_t i = records_.size(); i-- > 0;) {
+        if (!records_[i].from_link) continue;
         stop_record(records_[i], true);
         records_.erase(records_.begin() + static_cast<std::ptrdiff_t>(i));
     }
@@ -447,6 +544,16 @@ std::vector<ScreenOverlay> ScreenOverlayList::remove_owner(Owner owner) {
     std::vector<ScreenOverlay> gone;
     for (std::size_t i = list_.size(); i-- > 0;) {
         if (list_[i].owner != owner) continue;
+        gone.push_back(list_[i]);
+        list_.erase(list_.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    return gone;
+}
+
+std::vector<ScreenOverlay> ScreenOverlayList::remove_from_link() {
+    std::vector<ScreenOverlay> gone;
+    for (std::size_t i = list_.size(); i-- > 0;) {
+        if (!list_[i].from_link) continue;
         gone.push_back(list_[i]);
         list_.erase(list_.begin() + static_cast<std::ptrdiff_t>(i));
     }

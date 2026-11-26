@@ -5,6 +5,8 @@
 #include "game_events.h"
 #include "python_module.h"
 #include "signature.h"
+#include "split_bridge.h"
+#include "split_link.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -28,9 +30,11 @@ bool HudHides::of(Owner owner) const {
 }
 
 int hidehud_while_hidden(int saved) { return (saved < 0 ? 0 : saved) | 4; }
+bool game_hud_effective_hidden(const HudHides& hides, bool remote_hidden) { return hides.active() || remote_hidden; }
 
 namespace {
 HudHides requests;
+bool remote_hidden = false; // 0.7.2: window process's view of whether the world hides the HUD
 DWORD main_thread = 0;
 void (*log_fn)(const char*) = nullptr;
 bool subscribed = false;
@@ -209,8 +213,17 @@ void show_parts() {
     parts_off_count = panels_hidden_count = 0;
 }
 
+void send_hud_hide(bool hidden) {
+    if (split_role() != split_world) return;
+    LinkWriter w;
+    w.u8(hidden ? 1u : 0u);
+    split_bridge_send("hudhide", w);
+}
+
 void apply() {
-    if (requests.active() && !applied) {
+    if (split_role() == split_world) return; // role 1 has no client HUD; state is bridged via blse.link.hudhide
+    const bool want = game_hud_effective_hidden(requests, split_role() == split_screen && remote_hidden);
+    if (want && !applied) {
         applied = true;
         for (SavedCvar& c : saved_cvars) {
             CvarInfo info;
@@ -226,7 +239,7 @@ void apply() {
         char line[160];
         sprintf_s(line, "game HUD: hidden (%d part(s) switched off%s)", parts_off_count, manager_global && !manager_failed ? "" : "; the HUD manager is not available");
         logf(line);
-    } else if (!requests.active() && applied) {
+    } else if (!want && applied) {
         applied = false;
         for (SavedCvar& c : saved_cvars)
             if (c.changed) { cvar_set(c.name, c.saved.c_str()); c.changed = false; }
@@ -235,9 +248,35 @@ void apply() {
     }
 }
 
+void on_hud_hide_msg(LinkReader& r) {
+    if (split_role() != split_screen) return;
+    const bool h = r.u8() != 0;
+    if (!r.at_end()) return;
+    remote_hidden = h;
+    try { apply(); } catch (...) {}
+}
+
+void on_hud_hide_snapshot() {
+    if (split_role() == split_world && requests.active()) send_hud_hide(true);
+}
+
+void on_hud_hide_drop() {
+    if (split_role() != split_screen) return;
+    if (remote_hidden) {
+        remote_hidden = false;
+        try { apply(); } catch (...) {}
+    }
+}
+
 void on_level_end(const char*, const void*, std::size_t, void*) {
-    if (!requests.active() && !applied) return;
+    if (!requests.active() && !applied && !remote_hidden) return;
+    const bool was = requests.active();
     requests.clear();
+    if (split_role() == split_world) {
+        if (was) send_hud_hide(false);
+        return;
+    }
+    if (split_role() == split_screen) remote_hidden = false;
     try { apply(); } catch (...) {}
 }
 }
@@ -246,35 +285,50 @@ void init_game_hud(MessageBus& bus, DWORD thread, void (*log)(const char*)) {
     main_thread = thread;
     log_fn = log;
     requests.clear();
+    remote_hidden = false;
     if (applied) {
         try { apply(); } catch (...) {}
     }
     if (!subscribed) {
         subscribed = true;
         bus.subscribe(internal_owner, BLSE_MSG_LEVEL_SHUTDOWN, on_level_end, nullptr);
+        split_bridge_on("hudhide", on_hud_hide_msg);
+        split_bridge_snapshot(on_hud_hide_snapshot);
+        split_bridge_on_drop(on_hud_hide_drop);
     }
 }
 
 bool set_game_hud_hidden(Owner owner, bool hide, std::string* why) {
     if (GetCurrentThreadId() != main_thread) { if (why) *why = "not on the main thread"; return false; }
     if (hide && !level_running()) { if (why) *why = "no level is running"; return false; }
+    const bool was = requests.active();
     requests.set(owner, hide);
+    if (split_role() == split_world) {
+        if (requests.active() != was) send_hud_hide(requests.active());
+        return true;
+    }
     apply();
     return true;
 }
 
-bool game_hud_hidden() { return requests.active(); }
+bool game_hud_hidden() { return game_hud_effective_hidden(requests, split_role() == split_screen && remote_hidden); }
 bool game_hud_hidden_by(Owner owner) { return requests.of(owner); }
 
 void game_hud_tick() {
+    if (split_role() == split_world) return;
     if (!applied || GetCurrentThreadId() != main_thread || !level_running()) return;
     if (manager_global && !manager_failed) hide_parts(); // some parts switch themselves on (the use icon, the stealth meter)
 }
 
 void game_hud_remove_owner(Owner owner) {
     if (!requests.of(owner)) return;
+    const bool was = requests.active();
     requests.remove_owner(owner);
     if (GetCurrentThreadId() == main_thread) {
+        if (split_role() == split_world) {
+            if (requests.active() != was) send_hud_hide(requests.active());
+            return;
+        }
         try { apply(); } catch (...) {}
     }
 }

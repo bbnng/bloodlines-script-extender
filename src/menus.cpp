@@ -1,5 +1,7 @@
 #include "patch_registry.h"
 #include "menus.h"
+#include "split_bridge.h"
+#include "split_link.h"
 #include "blse_api.h"
 #include "module_check.h"
 #include <cstdint>
@@ -119,7 +121,10 @@ bool blocked(const char* name) {
 }
 
 // Tracked always (the HUD overlay asks which screens are open); published only when subscribed.
-bool subscribed() { return bus->subscriber_count(BLSE_MSG_MENU_OPENED) || bus->subscriber_count(BLSE_MSG_MENU_CLOSED); }
+bool subscribed() {
+    return bus->subscriber_count(BLSE_MSG_MENU_OPENED) || bus->subscriber_count(BLSE_MSG_MENU_CLOSED) ||
+           split_wanted(BLSE_MSG_MENU_OPENED) || split_wanted(BLSE_MSG_MENU_CLOSED);
+}
 
 void note_shown(void* self, unsigned vpanel);
 void __fastcall hook_set_visible(void* self, void* edx, unsigned vpanel, bool state) {
@@ -323,7 +328,7 @@ bool menu_key_blocked(const char* key_name, const char* binding) {
         bool match = !s.commands[0] && key_name && !_stricmp(key_name, "ESCAPE");
         for (const char* c : s.commands) match = match || (c && !command.empty() && !_stricmp(c, command.c_str()));
         if (!match) continue;
-        if (bus && bus->subscriber_count(BLSE_MSG_MENU_BLOCKED)) {
+        if (bus && (bus->subscriber_count(BLSE_MSG_MENU_BLOCKED) || split_wanted(BLSE_MSG_MENU_BLOCKED))) {
             try { publish(BLSE_MSG_MENU_BLOCKED, s.cls, s.name); } catch (...) {}
         }
         return true;
@@ -332,6 +337,7 @@ bool menu_key_blocked(const char* key_name, const char* binding) {
 }
 
 bool menu_block(Owner owner, const char* name, bool block) {
+    if (split_refuse_window_feature("menus", "this is the world process of the split; menus live in the game window's process")) return false;
     if (!blockable_screen(name)) return false;
     auto& v = blocks();
     for (auto it = v.begin(); it != v.end(); ++it) {

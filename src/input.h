@@ -75,6 +75,10 @@ bool input_available();
 bool cursor_available();
 // 1 if the key is held (as the game saw it, including keys BLSE blocked), 0 if not, -1 if unavailable.
 int key_state(int key);
+// 0.7.2: mirrored key state maintained in the world process from forwarded key_down / key_up events.
+void input_set_mirrored_key(int key, bool down);
+void input_clear_mirrored_keys();
+std::vector<int> input_held_keys();
 // The command bound to `key` ("" if none). False if unavailable.
 bool key_binding(int key, std::string& out);
 // The keys bound to exactly `command` (case-insensitive), in key-number order.

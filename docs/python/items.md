@@ -252,3 +252,4 @@ Limits:
 - The game's code that checks for one item by name (a quest asking for `item_w_katana`, special cases in a few weapons) does not see a new class as that item.
 - The item file must exist: a registered class whose `vdata/items/<class>.txt` is missing is not created (logged once). A save holding such an item crashes the game on load, as for a missing mod.
 - Keep a class's template once saves hold its items: a save stores the item's fields as its template's class has them.
+- **Split mode (0.7.2):** both `set_item` / `reset_item` changes and new item classes (`add_item_class` / `blse/items.txt`) sync from the world process to the game window automatically, so barter prices, names and inventory icons match. See [Two game processes](process-split.md).

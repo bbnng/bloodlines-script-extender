@@ -16,6 +16,9 @@
 // (Slot 12 GetSoundDuration returned nonsense: 0.0025 s for a one-second sound.)
 #include "message_bus.h"
 #include <windows.h>
+#include <cstddef>
+#include <cstdint>
+#include <string>
 namespace blse {
 // Remembers client.dll; the camera is bound (and its code checked) at the first use.
 bool init_camera(HMODULE client_dll);
@@ -49,7 +52,7 @@ bool camera_view_overridden();
 
 bool init_sound(HMODULE engine_dll);
 // Heard by the player without position (also while the game is paused by a menu or the console).
-bool play_sound(const char* file, float volume, int pitch);
+bool play_sound(const char* file, float volume, int pitch, Owner owner = 0);
 // an interface sound, the way the game's main menu plays its own (IEngineSoundClient003 slot 10
 // EmitAmbientSound, flags 0x2800), also on the main menu with no level loaded and over the paused
 // Esc menu. If slot 10's code differs, it falls back to play_sound's way (slot 3). Main thread. Button sounds (menu_sounds.h) play with it.
@@ -57,14 +60,45 @@ bool play_ui_sound(const char* file, float volume, int pitch);
 bool ui_sound_uses_ambient(); // true when slot 10 was found (else play_ui_sound uses slot 3)
 // b0.5.31: from a point in the world, or following an entity (by index); attenuation 0 is heard
 // everywhere, 0.8 is normal, larger fades faster.
-bool play_sound_at(const char* file, const float (&origin)[3], float volume, int pitch, float attenuation);
-bool play_sound_on(const char* file, int entity_index, float volume, int pitch, float attenuation);
+bool play_sound_at(const char* file, const float (&origin)[3], float volume, int pitch, float attenuation, Owner owner = 0);
+bool play_sound_on(const char* file, int entity_index, float volume, int pitch, float attenuation, Owner owner = 0);
 // Stops a sound: the one on that entity, or (entity_index 0) one from play_sound or play_sound_at.
-bool stop_sound(const char* file, int entity_index = 0);
+bool stop_sound(const char* file, int entity_index = 0, Owner owner = 0);
 // b0.5.31: a sound file's length in seconds, read from its header (WAV: format and data size; MP3: the
 // Xing/Info frame count or the bit rate) through the game's file system; -1 if unknown.
 double sound_length(const char* file);
 // Exposed for tests: the length of a sound file from its first `n` bytes and its total size.
 double sound_file_length(const unsigned char* data, int n, unsigned total);
+
+// ---- Split bridge codecs and helpers (0.7.2, pure; tested in unit_tests).
+enum CameraLinkOp : std::uint8_t { camera_op_view = 0, camera_op_clear = 1, camera_op_owner_gone = 2, camera_op_mode = 3 };
+struct CameraLinkMessage {
+    std::uint8_t op = camera_op_view;
+    std::string owner;
+    bool has_origin = false;
+    float origin[3] = {0, 0, 0};
+    bool has_angles = false;
+    float angles[3] = {0, 0, 0};
+    bool keep_mode = false;
+    bool third = false;
+};
+std::string encode_camera_link(const CameraLinkMessage& m);
+bool decode_camera_link(const void* data, std::size_t size, CameraLinkMessage& out);
+
+enum SoundLinkOp : std::uint8_t { sound_op_play = 0, sound_op_at = 1, sound_op_on = 2, sound_op_stop = 3 };
+struct SoundLinkMessage {
+    std::uint8_t op = sound_op_play;
+    std::string owner;
+    std::string file;
+    float volume = 1.0f;
+    std::int32_t pitch = 100;
+    float attenuation = 0.0f;
+    float origin[3] = {0, 0, 0};
+    std::uint16_t entity_index = 0;
+};
+std::string encode_sound_link(const SoundLinkMessage& m);
+bool decode_sound_link(const void* data, std::size_t size, SoundLinkMessage& out);
+std::uint64_t sound_dedupe_key(const SoundLinkMessage& m);
+bool camera_thread_allows_fov(int role, unsigned long cam_thread, unsigned long snd_thread, unsigned long current_thread);
 }
 #endif

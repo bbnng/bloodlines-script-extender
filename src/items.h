@@ -60,5 +60,17 @@ constexpr std::size_t item_weight = 0x2424, item_flags = 0x2428, item_type = 0x2
 // +4 ammo_worth, +0x14 Type, +0x118 ammoprintname[128], +0x198 ammodescription[0x2000]. The barter
 // screen prices ammunition from the first one (client.dll 0x1007d611: fild [record+0x266c]).
 constexpr std::size_t item_ammo_worth = 0x266c, item_ammo_name = 0x2780, item_ammo_description = 0x2800;
+
+// 0.7.2: split bridge codec for item changes (blse.link.item).
+enum ItemLinkOp : std::uint8_t { item_op_set = 0, item_op_reset = 1 };
+struct ItemLinkMessage {
+    std::uint8_t op = item_op_set;
+    std::string owner;
+    std::string classname;
+    std::string field;
+    std::string value;
+};
+std::string encode_item_link(const ItemLinkMessage& m);
+bool decode_item_link(const void* data, std::size_t size, ItemLinkMessage& out);
 }
 #endif

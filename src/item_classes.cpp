@@ -1,10 +1,13 @@
 // New item classes from mods: see item_classes.h.
 #include "item_classes.h"
 #include "game_entities.h"
+#include "game_events.h"
 #include "game_files.h"
 #include "inline_hook.h"
 #include "mod_files.h"
 #include "module_check.h"
+#include "split_bridge.h"
+#include "split_link.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -100,6 +103,50 @@ std::string final_item_template(const std::vector<ItemClassRegistration>& regist
     return template_class;
 }
 
+const char* RemoteItemClasses::intern_locked(const std::string& name) {
+    for (const char* p : pool_)
+        if (_stricmp(p, name.c_str()) == 0) return p;
+    char* copy = _strdup(name.c_str());
+    if (!copy) return nullptr;
+    pool_.push_back(copy);
+    return copy;
+}
+
+void RemoteItemClasses::set(int index, const std::string& classname) {
+    if (index <= 0 || index >= max_entities) return;
+    if (classname.empty()) { remove(index); return; }
+    const char* lasting = intern_locked(classname);
+    if (!lasting) return;
+    for (auto& e : entries_) {
+        if (e.first == index) { e.second = lasting; return; }
+    }
+    entries_.push_back({index, lasting});
+}
+
+void RemoteItemClasses::remove(int index) {
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        if (entries_[i].first == index) {
+            entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+            return;
+        }
+    }
+}
+
+void RemoteItemClasses::clear() { entries_.clear(); }
+
+const char* RemoteItemClasses::get(int index) const {
+    for (const auto& e : entries_)
+        if (e.first == index) return e.second;
+    return nullptr;
+}
+
+std::size_t RemoteItemClasses::size() const { return entries_.size(); }
+
+const char* resolve_client_item_classname(int role, bool linked, const char* remote_name, const char* local_server_name) {
+    if (role == split_screen && linked) return remote_name ? remote_name : local_server_name;
+    return local_server_name;
+}
+
 // ---------------------------------------------------------------- runtime
 namespace {
 const char* const supported_profile = "vtmb-x86-80d73e74-9d00b2c1-c546f4de-2ce854dd";
@@ -151,6 +198,80 @@ InlineHook* client_hook = nullptr;
 InlineHook* retired_create = nullptr;
 InlineHook* retired_client = nullptr;
 volatile LONG entry_count = 0; // read by the client hook without the lock
+std::mutex remote_iclass_lock;
+RemoteItemClasses remote_iclass;
+bool iclass_split_wired = false;
+
+void send_iclass(std::uint16_t index, const char* classname) {
+    if (split_role() != split_world || !split_linked()) return;
+    LinkWriter w;
+    w.u16(index);
+    w.str(classname ? classname : "");
+    split_bridge_send("iclass", w);
+}
+
+// Runs on the pipe reader thread (role 2) so client.dll's GetClassname sees the new item's
+// classname immediately, before the main-thread queue is drained. Index 0 is the snapshot reset
+// sentinel (entity 0 is the world, never an item): resetting here keeps reset + replay ordered on
+// the reader thread instead of racing with main-thread snapshot_begin drop hooks.
+void on_iclass_reader(const void* payload, std::size_t size) {
+    if (split_role() != split_screen) return;
+    LinkReader r(payload, size);
+    const std::uint16_t index = r.u16();
+    const std::string name = r.str();
+    if (!r.at_end() || name.size() >= 128) return;
+    std::lock_guard<std::mutex> guard(remote_iclass_lock);
+    if (index == 0) {
+        remote_iclass.clear();
+        return;
+    }
+    if (index >= max_entities) return;
+    remote_iclass.set(index, name);
+}
+
+void on_iclass_drop() {
+    if (split_role() != split_screen) return;
+    std::lock_guard<std::mutex> guard(remote_iclass_lock);
+    remote_iclass.clear();
+}
+
+const char* read_server_classname(const void* entity);
+bool same_text(const char* game, const char* ours);
+
+void on_iclass_snapshot() {
+    if (split_role() != split_world || !world_level_running() || entry_count <= 0) return;
+    std::vector<std::pair<std::uint16_t, const char*>> live;
+    {
+        State& s = st();
+        std::lock_guard<std::recursive_mutex> guard(s.lock);
+        for (int i = 1; i < max_entities; ++i) {
+            const void* e = entity_by_index(i);
+            if (!e) continue;
+            const char* cls = read_server_classname(e);
+            if (!cls) continue;
+            for (const auto& entry : s.entries) {
+                if (entry.resolved && same_text(cls, entry.name)) {
+                    live.push_back({static_cast<std::uint16_t>(i), entry.name});
+                    break;
+                }
+            }
+        }
+    }
+    // Clear stale client entries in pipe order before replaying live custom items.
+    send_iclass(0, "");
+    for (const auto& item : live) send_iclass(item.first, item.second);
+}
+
+void ensure_iclass_split() {
+    if (iclass_split_wired) return;
+    iclass_split_wired = true;
+    split_link_set_reader_hook("blse.link.iclass", on_iclass_reader);
+    split_bridge_snapshot(on_iclass_snapshot);
+    // Clear on link loss only (not snapshot_begin: iclass runs on the reader thread and resets via
+    // index 0 in on_iclass_snapshot, so main-thread snapshot_begin must not wipe freshly received
+    // snapshot entries).
+    split_bridge_on_link(nullptr, on_iclass_drop);
+}
 
 void logf(const char* format, ...) {
     if (!log_fn) return;
@@ -250,9 +371,16 @@ void* __cdecl hook_create_entity(const char* name) {
             else {
                 void* e = create_as(shape, lasting);
                 if (e) {
-                    State& s = st();
-                    std::lock_guard<std::recursive_mutex> guard(s.lock);
-                    for (auto& x : s.entries) if (x.name == lasting) ++x.created;
+                    {
+                        State& s = st();
+                        std::lock_guard<std::recursive_mutex> guard(s.lock);
+                        for (auto& x : s.entries) if (x.name == lasting) ++x.created;
+                    }
+                    if (split_role() == split_world && split_linked()) {
+                        const std::uint32_t h = entity_handle(e);
+                        const std::uint16_t idx = h != 0xFFFFFFFFu ? static_cast<std::uint16_t>(h & 0x1FFFu) : 0;
+                        if (idx > 0 && idx < max_entities) send_iclass(idx, lasting);
+                    }
                 }
                 return e;
             }
@@ -308,9 +436,21 @@ ClassnameFn client_original() {
 }
 const char* __fastcall hook_client_classname(void* self, void* edx) {
     if (entry_count > 0 && self) {
-        const char* name = nullptr;
-        try { name = registered_name_of(self); } catch (...) { name = nullptr; }
-        if (name) return name;
+        const char* remote = nullptr;
+        const int role = split_role();
+        const bool linked = split_linked();
+        if (role == split_screen && linked) {
+            const int idx = read_client_index(self);
+            if (idx > 0 && idx < max_entities) {
+                std::lock_guard<std::mutex> guard(remote_iclass_lock);
+                remote = remote_iclass.get(idx);
+            }
+        }
+        const char* local = nullptr;
+        if (!remote) {
+            try { local = registered_name_of(self); } catch (...) { local = nullptr; }
+        }
+        if (const char* chosen = resolve_client_item_classname(role, linked, remote, local)) return chosen;
     }
     const ClassnameFn original = client_original();
     return original ? original(self, edx) : "";
@@ -386,6 +526,7 @@ std::string who_text(Owner owner, const char* who) { return who && *who ? who : 
 }
 
 bool init_item_classes(HMODULE vampire_dll, const char* profile, DWORD thread, void (*log)(const char*)) {
+    ensure_iclass_split();
     if (log) log_fn = log;
     main_thread = thread;
     if (checked && (vampire_dll != vampire ||
@@ -586,4 +727,34 @@ void item_classes_console(void (*print)(const char*)) {
               !available ? (checked ? " (not available for this game build)" : "") : !hooked ? " (hook not installed)" : !client_hooked ? " (client hook not installed)" : "");
     print(summary);
 }
+
+void item_classes_entity_removed(std::uint32_t handle, const char* classname) {
+    if (split_role() != split_world || !split_linked() || !classname || entry_count <= 0) return;
+    if (_strnicmp(classname, "item_", 5) != 0) return;
+    bool registered = false;
+    {
+        State& s = st();
+        std::lock_guard<std::recursive_mutex> guard(s.lock);
+        for (const auto& e : s.entries)
+            if (e.resolved && _stricmp(e.reg.classname.c_str(), classname) == 0) { registered = true; break; }
+    }
+    if (!registered) return;
+    const std::uint16_t idx = static_cast<std::uint16_t>(handle & 0x1FFFu);
+    if (idx > 0 && idx < max_entities) send_iclass(idx, "");
+}
+
+void item_classes_level_shutdown() {
+    if (split_role() != split_screen) return;
+    std::lock_guard<std::mutex> guard(remote_iclass_lock);
+    remote_iclass.clear();
+}
+
+#ifdef BLSE_OFFLINE_TESTS
+void item_classes_ensure_split_for_tests() { ensure_iclass_split(); }
+void item_classes_reader_for_tests(const void* payload, std::size_t size) { on_iclass_reader(payload, size); }
+const char* item_classes_remote_get_for_tests(int index) {
+    std::lock_guard<std::mutex> guard(remote_iclass_lock);
+    return remote_iclass.get(index);
+}
+#endif
 }

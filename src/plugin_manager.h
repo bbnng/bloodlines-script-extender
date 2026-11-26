@@ -69,6 +69,8 @@ public:
     bool on_thread() const { return GetCurrentThreadId() == thread_; }
     // The plugin name (file name without .dll) for an owner, or nullptr.
     static const char* plugin_name(Owner owner);
+    // The owner for a loaded plugin name (case-insensitive), or 0 (0.7.2: split owner matching).
+    static Owner owner_of(const char* name);
     // Every loaded plugin (all managers), with whether it was disabled after a crash. Allocates nothing.
     static void for_each_plugin(void (*fn)(const char* name, bool crashed, void* context), void* context);
     // A loaded, not disabled plugin by declared or file name (any case), or nullptr (b0.5.26).

@@ -2,6 +2,7 @@
 #include "translations.h"
 #include "game_events.h"
 #include "module_check.h"
+#include "split_link.h"
 #include <cstring>
 namespace blse {
 namespace {
@@ -141,7 +142,8 @@ std::string to_game_text(const std::string& text, unsigned code_page) {
 }
 
 bool show_text(TextKind kind, const char* text) {
-    if (!client_print_all || !text || GetCurrentThreadId() != thread || !level_running()) return false;
+    if (split_refuse_world_feature("on-screen text", "this is the game window's process of the split; the world process shows the text (its copy of the script makes the same call)")) return false;
+    if (!client_print_all || !text || GetCurrentThreadId() != thread || !world_level_running()) return false;
     const std::string message = escape_text((kind == TextKind::console ? ui_text(text) : to_game_text(ui_text(text))).c_str(), kind); // "$KEY" translated (b0.5.43)
     return call_print(static_cast<int>(kind), message.c_str());
 }

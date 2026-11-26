@@ -54,6 +54,9 @@ std::string item_class_template(const char* classname);
 std::string item_classes_report();
 // Console `item_classes`.
 void item_classes_console(void (*print)(const char*));
+// 0.7.2: split bridge notifications for removed entities and level shutdown.
+void item_classes_entity_removed(std::uint32_t handle, const char* classname);
+void item_classes_level_shutdown();
 
 // --- pure parts (tests) ---
 // A new item class name: 6-63 characters of a-z 0-9 _, starting with "item_" (case is folded).
@@ -73,5 +76,25 @@ std::vector<ItemClassLine> parse_item_class_list(const std::string& text, std::v
 // The game class behind `template_class`: while it is a registered class, its template (at most 8
 // steps; a loop ends on a registered name, which then cannot be resolved).
 std::string final_item_template(const std::vector<ItemClassRegistration>& registered, std::string template_class);
+
+// Split mode: the game window's classnames for entities of new item classes (tested in unit_tests).
+class RemoteItemClasses {
+public:
+    void set(int index, const std::string& classname);
+    void remove(int index);
+    void clear();
+    const char* get(int index) const;
+    std::size_t size() const;
+private:
+    const char* intern_locked(const std::string& name);
+    mutable std::vector<std::pair<int, const char*>> entries_;
+    std::vector<const char*> pool_; // lasting strdup copies: safe to return after unlock/clear
+};
+const char* resolve_client_item_classname(int role, bool linked, const char* remote_name, const char* local_server_name);
+#ifdef BLSE_OFFLINE_TESTS
+void item_classes_ensure_split_for_tests();
+void item_classes_reader_for_tests(const void* payload, std::size_t size);
+const char* item_classes_remote_get_for_tests(int index);
+#endif
 }
 #endif

@@ -47,6 +47,7 @@ bool follow(unsigned h, unsigned target) { if (target == 1) { followed.push_back
 #define entity_position fixture::position
 #define rtti_derives_from fixture::derives
 #define level_running fixture::running
+#define world_level_running fixture::running
 #define current_map fixture::map
 #define find_restored_entity fixture::restored
 #define set_enemy fixture::calm
@@ -61,6 +62,7 @@ bool follow(unsigned h, unsigned target) { if (target == 1) { followed.push_back
 #undef entity_position
 #undef rtti_derives_from
 #undef level_running
+#undef world_level_running
 #undef current_map
 #undef find_restored_entity
 #undef set_enemy

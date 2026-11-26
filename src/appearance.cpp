@@ -5,10 +5,13 @@
 #include "models.h"
 #include "game_entities.h"
 #include "game_events.h"
+#include "game_files.h"
 #include "entity_data.h"
 #include "menus.h"
 #include "patch_registry.h"
 #include "save_store.h"
+#include "split_link.h"
+#include "split_bridge.h"
 #include "log.h"
 #include "inline_hook.h"
 #include <windows.h>
@@ -63,6 +66,7 @@ struct Look {
     std::uint32_t handle = 0;
     const void* entity = nullptr;
     bool player = false;
+    bool remote = false; // 0.7.2: window process's copy of a look from the world process
     std::vector<BoneEntry> bones;
     std::vector<FlexHold> flex;
     std::vector<MaterialSwap> materials;
@@ -70,19 +74,27 @@ struct Look {
     std::vector<std::pair<void*, void*>> resolved;     // IMaterial* the model uses -> its replacement (null hides)
     Side client, server; // resolved again when the model or the modifiers change
     bool hitboxes() const {
+        if (remote) return false;
         for (const auto& b : bones) if (b.mod.options & bone_hitboxes) return true;
         return false;
     }
 };
 std::vector<Look> looks; // main thread
 int hitbox_looks = 0;     // looks with a `hitboxes` modifier (the server hook's quick test)
+std::vector<int> dirty_indices; // 0.7.2 (world): entity indices to sync to the window at tick end
+
+void mark_dirty(int index) {
+    if (split_role() != split_world || index <= 0 || index >= max_entities) return;
+    for (int existing : dirty_indices) if (existing == index) return;
+    try { dirty_indices.push_back(index); } catch (...) {}
+}
 
 void count_hitboxes() {
     hitbox_looks = 0;
     for (const Look& l : looks) if (l.hitboxes()) ++hitbox_looks;
 }
 void count_materials(); // below, with the material drawing
-bool alive(const Look& l) { return entity_from_handle(l.handle) == l.entity; }
+bool alive(const Look& l) { return !l.remote && entity_from_handle(l.handle) == l.entity; }
 int index_of(const Look& l) { return static_cast<int>(l.handle & 0x1fff); }
 bool on_main() { return GetCurrentThreadId() == main_thread_id; }
 
@@ -196,8 +208,11 @@ void forget_resolved(Look& l) { l.client.hdr = nullptr; l.server.hdr = nullptr; 
 // The entity's look, made if asked; a look whose entity is gone (its memory reused) is dropped.
 Look* look_of(const void* e, bool make) {
     for (std::size_t i = 0; i < looks.size();) {
+        if (looks[i].remote) { ++i; continue; }
         if (looks[i].entity == e && !alive(looks[i])) {
+            const int dead_idx = index_of(looks[i]);
             looks.erase(looks.begin() + static_cast<std::ptrdiff_t>(i));
+            mark_dirty(dead_idx);
             count_hitboxes(); // the quick tests of the bone and draw hooks
             count_materials();
             continue;
@@ -215,7 +230,7 @@ Look* look_of(const void* e, bool make) {
 }
 void drop_if_empty(const void* e) {
     for (std::size_t i = 0; i < looks.size(); ++i)
-        if (looks[i].entity == e && looks[i].bones.empty() && looks[i].flex.empty() && looks[i].materials.empty()) {
+        if (!looks[i].remote && looks[i].entity == e && looks[i].bones.empty() && looks[i].flex.empty() && looks[i].materials.empty()) {
             looks.erase(looks.begin() + static_cast<std::ptrdiff_t>(i));
             return;
         }
@@ -312,10 +327,21 @@ FadeToSkinFn fade_to_skin = nullptr;
 // Entities a mod gave an alpha below 255 (handle, alpha). The game fades characters only by the
 // draw blend (its skin cross-fade lowers it around the model's draw); m_clrRender's alpha alone
 // does nothing for them. BLSE lowers the blend around their InternalDrawModel (hook_internal_draw).
-std::vector<std::pair<std::uint32_t, int>> faded;
+struct FadedEntry { std::uint32_t handle = 0; int alpha = 255; bool remote = false; };
+std::vector<FadedEntry> faded;
 void set_faded(std::uint32_t handle, int alpha) {
-    faded.erase(std::remove_if(faded.begin(), faded.end(), [&](const std::pair<std::uint32_t, int>& f) { return f.first == handle; }), faded.end());
-    if (alpha < 255) faded.emplace_back(handle, alpha);
+    bool changed = false;
+    for (auto it = faded.begin(); it != faded.end();) {
+        if (!it->remote && it->handle == handle) {
+            if (alpha < 255 && it->alpha == alpha) return;
+            it = faded.erase(it);
+            changed = true;
+        } else {
+            ++it;
+        }
+    }
+    if (alpha < 255) { faded.push_back({handle, alpha, false}); changed = true; }
+    if (changed) mark_dirty(static_cast<int>(handle & 0x1fff));
 }
 
 int skin_families(const unsigned char* hdr) {
@@ -361,7 +387,7 @@ int group_value(int body, const BodyPart& p) { return p.count > 1 && p.base > 0 
 
 // The entity of a reference for colour and mode (any entity), on the main thread while a level runs.
 const void* any_entity(std::uint32_t ref) {
-    if (!server_ready || !on_main() || !level_running()) return nullptr;
+    if (!server_ready || !on_main() || !world_level_running()) return nullptr;
     return entity_from_ref(ref);
 }
 
@@ -522,15 +548,27 @@ bool read_textures(const unsigned char* hdr, Textures& t) {
         return false;
     }
 }
+bool material_exists_on_disk(const std::string& path) {
+    if (path.empty() || !game_files_available()) return false;
+    unsigned char buf[1];
+    unsigned total = 0;
+    const std::string vmt = "materials/" + path + ".vmt";
+    return read_game_file_start(vmt.c_str(), buf, 1, total) >= 0;
+}
+bool material_known(const std::string& path) {
+    if (material_system) return find_material(path) != nullptr;
+    return split_role() == split_world && material_exists_on_disk(path);
+}
 // The model's materials as paths (the folder each one is found in), in its order.
 std::vector<std::string> materials_of(const unsigned char* hdr) {
     std::vector<std::string> out;
     Textures t;
-    if (!hdr || !material_system || !read_textures(hdr, t)) return out;
+    const bool can_check = material_system != nullptr || (split_role() == split_world && game_files_available());
+    if (!hdr || !can_check || !read_textures(hdr, t)) return out;
     for (int i = 0; i < t.count; ++i) {
         for (int f = 0; f < t.folders; ++f) {
             std::string path = material_path((std::string(t.dirs[f]) + t.names[i]).c_str());
-            if (!find_material(path)) continue;
+            if (!material_known(path)) continue;
             if (std::find_if(out.begin(), out.end(), [&](const std::string& s) { return _stricmp(s.c_str(), path.c_str()) == 0; }) == out.end())
                 out.push_back(path);
             break;
@@ -555,6 +593,7 @@ bool set_material_internal(const void* e, const char* original, const char* repl
     if (path.empty()) return false;
     Look* l = look_of(e, replacement != nullptr);
     if (!l) return true;
+    const int idx = index_of(*l);
     auto it = std::find_if(l->materials.begin(), l->materials.end(), [&](const MaterialSwap& s) { return _stricmp(s.original.c_str(), path.c_str()) == 0; });
     if (!replacement) {
         if (it != l->materials.end()) {
@@ -564,13 +603,14 @@ bool set_material_internal(const void* e, const char* original, const char* repl
         }
     } else {
         const std::string to = material_path(replacement);
-        if (!to.empty() && !find_material(to)) { drop_if_empty(e); return false; } // loaded now, outside drawing
+        if (!to.empty() && !material_known(to)) { drop_if_empty(e); return false; } // loaded now, outside drawing
         if (it == l->materials.end()) l->materials.push_back({path, to, options});
         else { it->replacement = to; it->options = options; }
         if (options & look_keep) update_kept(e, "material", path.c_str(), &to);
         else update_kept(e, "material", path.c_str(), nullptr);
     }
     l->materials_for = nullptr; // found again at the next draw
+    mark_dirty(idx);
     count_materials();
     drop_if_empty(e);
     return true;
@@ -645,7 +685,7 @@ unsigned char* draw_client = nullptr;
 int faded_alpha(const void* entity) {
     if (!client_list) return -1;
     for (const auto& f : faded)
-        if (read_pointer(client_list + static_cast<std::size_t>(f.first & 0x1fff) * client_entry, 4) == entity) return f.second;
+        if (read_pointer(client_list + static_cast<std::size_t>(f.handle & 0x1fff) * client_entry, 4) == entity) return f.alpha;
     return -1;
 }
 bool call_get_blend(void* view, float& blend) {
@@ -781,6 +821,7 @@ bool redirect_call(unsigned char* base, std::uint32_t call_rva, const unsigned c
 bool set_bone_internal(const void* e, const char* bone, const BoneMod& mod) {
     Look* l = look_of(e, !mod.identity());
     if (!l) return true; // nothing to remove
+    const int idx = index_of(*l);
     const bool had_hitboxes = l->hitboxes();
     auto it = std::find_if(l->bones.begin(), l->bones.end(), [&](const BoneEntry& b) { return _stricmp(b.bone.c_str(), bone) == 0; });
     const bool was_kept = it != l->bones.end() && (it->mod.options & bone_keep);
@@ -799,6 +840,7 @@ bool set_bone_internal(const void* e, const char* bone, const BoneMod& mod) {
     } else if (was_kept) {
         update_kept(e, "bone", bone, nullptr);
     }
+    mark_dirty(idx);
     count_hitboxes();
     if (had_hitboxes || hitboxes_now) refresh_model_bones(e);
     drop_if_empty(e);
@@ -1089,10 +1131,161 @@ std::string bone_options_text(unsigned options) { return word_list(options, bone
 unsigned parse_flex_options(const char* text, bool& ok) { return parse_words(text, flex_words, 1, ok); }
 unsigned parse_look_options(const char* text, bool& ok) { return parse_words(text, look_words, 2, ok); }
 
+// ---------------------------------------------------------------- split bridge (0.7.2)
+void encode_look(LinkWriter& w, const LinkLook& look) {
+    w.u16(look.index);
+    w.u16(static_cast<std::uint16_t>(look.bones.size()));
+    for (const auto& b : look.bones) {
+        w.str(b.name);
+        w.vec3(b.mod.scale);
+        w.vec3(b.mod.offset);
+        w.vec3(b.mod.angles);
+        w.u8((b.mod.options & bone_alone) ? 1u : 0u);
+    }
+    w.u16(static_cast<std::uint16_t>(look.materials.size()));
+    for (const auto& m : look.materials) {
+        w.str(m.first);
+        w.str(m.second);
+    }
+    w.i16(look.alpha);
+}
+
+bool decode_look(LinkReader& r, LinkLook& out) {
+    out = LinkLook();
+    out.index = r.u16();
+    const std::uint16_t nbones = r.u16();
+    if (!r.ok() || out.index == 0 || out.index >= max_entities || nbones > max_studio_bones) return false;
+    try {
+        out.bones.reserve(nbones);
+        for (std::uint16_t i = 0; i < nbones; ++i) {
+            LinkLookBone b;
+            b.name = r.str();
+            r.vec3(b.mod.scale);
+            r.vec3(b.mod.offset);
+            r.vec3(b.mod.angles);
+            const std::uint8_t alone = r.u8();
+            if (!r.ok() || b.name.empty() || !b.mod.valid()) return false;
+            b.mod.options = alone ? bone_alone : 0u;
+            out.bones.push_back(std::move(b));
+        }
+        const std::uint16_t nmats = r.u16();
+        if (!r.ok() || nmats > 256) return false;
+        out.materials.reserve(nmats);
+        for (std::uint16_t i = 0; i < nmats; ++i) {
+            std::string orig = r.str();
+            std::string repl = r.str();
+            if (!r.ok() || orig.empty()) return false;
+            out.materials.emplace_back(std::move(orig), std::move(repl));
+        }
+        out.alpha = r.i16();
+        if (!r.ok() || out.alpha < -1 || out.alpha > 254) return false;
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+namespace {
+LinkLook build_link_look(int index) {
+    LinkLook out;
+    out.index = static_cast<std::uint16_t>(index);
+    for (const Look& l : looks) {
+        if (l.remote || index_of(l) != index) continue;
+        for (const BoneEntry& b : l.bones) out.bones.push_back({b.bone, b.mod});
+        for (const MaterialSwap& m : l.materials) out.materials.emplace_back(m.original, m.replacement);
+        break;
+    }
+    for (const FadedEntry& f : faded) {
+        if (!f.remote && static_cast<int>(f.handle & 0x1fff) == index) {
+            out.alpha = static_cast<std::int16_t>(f.alpha);
+            break;
+        }
+    }
+    return out;
+}
+
+void send_look_for(int index) {
+    if (split_role() != split_world || !split_linked() || index <= 0 || index >= max_entities) return;
+    const LinkLook msg = build_link_look(index);
+    LinkWriter w;
+    encode_look(w, msg);
+    split_bridge_send("look", w);
+}
+
+void flush_dirty_looks() {
+    if (dirty_indices.empty()) return;
+    std::vector<int> batch;
+    batch.swap(dirty_indices);
+    if (split_role() != split_world || !split_linked()) return;
+    for (int idx : batch) send_look_for(idx);
+}
+
+void send_look_snapshot() {
+    if (split_role() != split_world || !split_linked()) return;
+    std::vector<int> indices;
+    auto add = [&](int idx) {
+        if (idx <= 0 || idx >= max_entities) return;
+        for (int existing : indices) if (existing == idx) return;
+        indices.push_back(idx);
+    };
+    for (const Look& l : looks)
+        if (!l.remote && (!l.bones.empty() || !l.materials.empty())) add(index_of(l));
+    for (const FadedEntry& f : faded)
+        if (!f.remote && f.alpha < 255) add(static_cast<int>(f.handle & 0x1fff));
+    for (int idx : indices) send_look_for(idx);
+}
+
+void apply_remote_look(const LinkLook& msg) {
+    for (auto it = looks.begin(); it != looks.end();) {
+        if (it->remote && index_of(*it) == msg.index) it = looks.erase(it);
+        else ++it;
+    }
+    for (auto it = faded.begin(); it != faded.end();) {
+        if (it->remote && static_cast<int>(it->handle & 0x1fff) == msg.index) it = faded.erase(it);
+        else ++it;
+    }
+    if (!msg.bones.empty() || !msg.materials.empty()) {
+        looks.emplace_back();
+        Look& l = looks.back();
+        l.remote = true;
+        l.entity = nullptr;
+        l.handle = msg.index;
+        for (const auto& b : msg.bones) l.bones.push_back({b.name, b.mod});
+        for (const auto& m : msg.materials) l.materials.push_back({m.first, m.second, 0});
+    }
+    if (msg.alpha >= 0) faded.push_back({msg.index, msg.alpha, true});
+    count_materials();
+}
+
+void on_link_look(LinkReader& r) {
+    if (split_role() != split_screen) return;
+    LinkLook msg;
+    if (!decode_look(r, msg)) return;
+    apply_remote_look(msg);
+}
+
+void drop_remote_looks() {
+    looks.erase(std::remove_if(looks.begin(), looks.end(), [](const Look& l) { return l.remote; }), looks.end());
+    faded.erase(std::remove_if(faded.begin(), faded.end(), [](const FadedEntry& f) { return f.remote; }), faded.end());
+    count_materials();
+}
+
+void register_appearance_bridge() {
+    static bool registered = false;
+    if (registered) return;
+    registered = true;
+    split_bridge_on("look", on_link_look);
+    split_bridge_snapshot(send_look_snapshot);
+    split_bridge_on_drop(drop_remote_looks);
+}
+}
+
 // ---------------------------------------------------------------- the game
 bool init_appearance(void* vampire, const char* profile, unsigned long main_thread) {
+    register_appearance_bridge();
     main_thread_id = main_thread;
     looks.clear();
+    dirty_indices.clear();
     material_looks = 0;
     hitbox_looks = 0;
     faded.clear();
@@ -1104,6 +1297,7 @@ bool init_appearance(void* vampire, const char* profile, unsigned long main_thre
 }
 
 bool install_appearance_drawing(void* client_dll, const char** reason) {
+    register_appearance_bridge();
     if (reason) *reason = "";
     client_list = nullptr;
     if (!main_thread_id) main_thread_id = GetCurrentThreadId();
@@ -1156,9 +1350,11 @@ bool reset_bones(std::uint32_t ref, const char* bone) {
     if (!l) return true;
     if (bone) return set_bone_internal(e, bone, BoneMod());
     const bool had_hitboxes = l->hitboxes();
+    const int idx = index_of(*l);
     l->bones.clear();
     forget_resolved(*l);
     update_kept(e, "bone", nullptr, nullptr);
+    mark_dirty(idx);
     count_hitboxes();
     if (had_hitboxes) refresh_model_bones(e);
     drop_if_empty(e);
@@ -1282,7 +1478,10 @@ bool set_render_mode(std::uint32_t ref, int mode, int fx, unsigned options) {
     return e && set_mode_internal(e, mode, fx, options);
 }
 
-bool materials_available() { return server_ready && engine_patched && client_hooked && material_system && studio_render_checked >= 0; }
+bool materials_available() {
+    if (split_role() == split_world) return server_ready && game_files_available();
+    return server_ready && engine_patched && client_hooked && material_system && studio_render_checked >= 0;
+}
 
 bool set_entity_material(std::uint32_t ref, const char* original, const char* replacement, unsigned options) {
     if (!materials_available() || !valid_text(original) || (replacement && *replacement && !valid_text(replacement)) ||
@@ -1298,9 +1497,11 @@ bool remove_entity_material(std::uint32_t ref, const char* original) {
     if (!e) return false;
     if (original) return set_material_internal(e, original, nullptr, 0);
     if (Look* l = look_of(e, false)) {
+        const int idx = index_of(*l);
         l->materials.clear();
         l->resolved.clear();
         update_kept(e, "material", nullptr, nullptr);
+        mark_dirty(idx);
         count_materials();
         drop_if_empty(e);
     }
@@ -1318,7 +1519,8 @@ bool entity_materials(std::uint32_t ref, std::vector<std::pair<std::string, std:
 
 bool model_materials(std::uint32_t ref, std::vector<std::string>& out) {
     out.clear();
-    const void* e = server_ready && material_system ? model_entity(ref) : nullptr;
+    const bool can_check = material_system != nullptr || (split_role() == split_world && game_files_available());
+    const void* e = server_ready && can_check ? model_entity(ref) : nullptr;
     if (!e) return false;
     out = materials_of(static_cast<const unsigned char*>(model_header(e)));
     return true;
@@ -1394,16 +1596,19 @@ bool install_material_drawing(void* engine_dll, void* client_dll, const char** r
 }
 
 void appearance_tick() {
-    if (!server_ready || !on_main() || !level_running()) return;
+    if (!server_ready || !on_main() || !world_level_running()) return;
     if (reapply_pending) {
         reapply_pending = false;
         reapply_kept();
     }
     for (std::size_t i = 0; i < looks.size();) {
         Look& l = looks[i];
+        if (l.remote) { ++i; continue; }
         if (!alive(l)) { // gone (removed, or a load is replacing the level): the look ends; kept entries
                          // end in appearance_entity_removed, which a load does not call
+            const int dead_idx = index_of(l);
             looks.erase(looks.begin() + static_cast<std::ptrdiff_t>(i));
+            mark_dirty(dead_idx);
             count_hitboxes();
             count_materials();
             continue;
@@ -1411,28 +1616,43 @@ void appearance_tick() {
         if (!l.flex.empty()) write_holds(l);
         ++i;
     }
+    flush_dirty_looks();
 }
 
 void appearance_entity_removed(std::uint32_t handle) {
-    if (!server_ready || !on_main() || !level_running()) return;
+    if (!server_ready || !on_main() || !world_level_running()) return;
     const int index = static_cast<int>(handle & 0x1fff);
     if (index <= 1) return; // the player's stay
     for (std::size_t i = 0; i < looks.size(); ++i)
-        if (looks[i].handle == handle) { looks.erase(looks.begin() + static_cast<std::ptrdiff_t>(i)); count_hitboxes(); count_materials(); break; }
+        if (!looks[i].remote && looks[i].handle == handle) {
+            looks.erase(looks.begin() + static_cast<std::ptrdiff_t>(i));
+            mark_dirty(index);
+            count_hitboxes();
+            count_materials();
+            break;
+        }
     set_faded(handle, 255);
     forget_kept_of(index); // its entries would match another entity of its kind after a load
 }
 
 void appearance_level_changed() {
+    if (split_role() == split_world) {
+        for (const Look& l : looks)
+            if (!l.remote && (!l.bones.empty() || !l.materials.empty())) mark_dirty(index_of(l));
+        for (const FadedEntry& f : faded)
+            if (!f.remote) mark_dirty(static_cast<int>(f.handle & 0x1fff));
+    }
     looks.clear();
     material_looks = 0;
     faded.clear();
     hitbox_looks = 0;
     reapply_pending = store != nullptr;
+    if (split_role() == split_world) flush_dirty_looks();
+    else dirty_indices.clear();
 }
 
 void appearance_before_save() {
-    if (!store || !on_main() || !level_running()) return;
+    if (!store || !on_main() || !world_level_running()) return;
     std::vector<KeptLook> entries = read_kept();
     bool changed = false;
     for (auto& k : entries) {
@@ -1559,4 +1779,47 @@ void appearance_server_bones(void* self, float* bone_to_world, int mask) {
     }
     apply_guarded(n, l->server.parent, rebuilt, mods, bone_to_world);
 }
+
+#ifdef BLSE_OFFLINE_TESTS
+void appearance_test_set_dirty_and_flush(int index, const LinkLook& look) {
+    for (auto it = looks.begin(); it != looks.end();) {
+        if (!it->remote && index_of(*it) == index) it = looks.erase(it);
+        else ++it;
+    }
+    for (auto it = faded.begin(); it != faded.end();) {
+        if (!it->remote && static_cast<int>(it->handle & 0x1fff) == index) it = faded.erase(it);
+        else ++it;
+    }
+    if (!look.bones.empty() || !look.materials.empty()) {
+        looks.emplace_back();
+        Look& l = looks.back();
+        l.remote = false;
+        l.handle = static_cast<std::uint32_t>(index);
+        for (const auto& b : look.bones) l.bones.push_back({b.name, b.mod});
+        for (const auto& m : look.materials) l.materials.push_back({m.first, m.second, 0});
+    }
+    if (look.alpha >= 0) faded.push_back({static_cast<std::uint32_t>(index), look.alpha, false});
+    mark_dirty(index);
+    flush_dirty_looks();
+}
+void appearance_test_apply_remote_look(const LinkLook& look) { apply_remote_look(look); }
+void appearance_test_drop_remote() { drop_remote_looks(); }
+std::size_t appearance_test_remote_look_count() {
+    std::size_t n = 0;
+    for (const Look& l : looks) if (l.remote) ++n;
+    return n;
+}
+bool appearance_test_resolve_and_apply_remote(int index, const void* studio_hdr, const bool* rebuilt, float* bones) {
+    for (Look& l : looks) {
+        if (!l.remote || index_of(l) != index) continue;
+        if (!resolve(l, l.client, studio_hdr)) return false;
+        const int n = l.client.count;
+        const BoneMod* mods[max_studio_bones];
+        for (int b = 0; b < n; ++b) mods[b] = l.client.mod_of[b] >= 0 ? &l.bones[static_cast<std::size_t>(l.client.mod_of[b])].mod : nullptr;
+        apply_bone_mods(n, l.client.parent, rebuilt, mods, bones);
+        return true;
+    }
+    return false;
+}
+#endif
 }

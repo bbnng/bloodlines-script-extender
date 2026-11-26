@@ -73,6 +73,7 @@ Shows a short message through the game's own text messages. Use it for feedback 
 - `text` (str): the message. A text starting with `$` is looked up in the mods' [translation files](data.md#translated-strings) (b0.5.43).
 - `kind` (str, optional): `'center'` (default), `'top'` or `'console'`, see the table above. Another word raises `ValueError`.
 - Returns `1`. Raises `RuntimeError` if no level runs, or if this game version is not recognized.
+- In the game window's process of the [split mode](process-split.md) it returns `0` and shows nothing: the world process shows the text (its copy of your script makes the same call).
 
 ```python
 blse.show_text('The door is locked.')
@@ -553,3 +554,10 @@ def on_submit(topic, data):
         blse.hud_input('mymod_name', 0.35, 0.45, 0.3, 0.05, '')    # empty again
 blse.subscribe('blse.hud_text_submit', on_submit)
 ```
+
+## Split mode (0.7.2)
+
+- **HUD overlay, menus, windows and 3D scenes** are window-only: calling them from the world process returns `0` / `None` with one explanation in `blse_server.log`.
+- **Camera overrides, sounds and hiding the game's HUD** work from the world process too: `set_camera_view`, `clear_camera_view`, `set_camera_mode`, `play_sound`, `play_sound_at`, `play_sound_on`, `stop_sound` and `hide_game_hud` are bridged to the game window automatically (matching sounds played by both copies within 1 second play once). Inside an event that runs in both copies for the same trigger (a key press, HUD click, menu event or typed command), camera calls from the world copy do not override the window copy; if a camera move depends on world data (such as an entity's position), send it to the window copy with `blse.split_send` or apply it from a world-only event such as `blse.game_frame`.
+- **`show_text`** is world-only: in the game window's process it returns `0` (the world copy of the script shows the text).
+- **Camera queries (`camera_view`, `camera_mode`) and `hud_input_text`** stay window-only: in the world process `camera_view` returns `None`, `camera_mode` returns `-1`, and `hud_input_text` raises `ValueError`. See [Two game processes](process-split.md).

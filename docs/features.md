@@ -84,7 +84,7 @@ Everything BLSE gives mods, by area. How to use each part: [Python mods](python/
 
 - **Crash reports** – the game's own crash log gets a BLSE section saying which mod was running, and crashes the game does not report get a BLSE log with a minidump. Both say what the registers and the stack point to.
 - **Plugin isolation** – a plugin that crashes inside BLSE's code is disabled instead of taking the game down.
-- **Memory Limit Expansion's split mode** – BLSE runs in both of its processes and links them, so mods work there too; mods with a world part and a screen part send messages between the two ([Two game processes](python/process-split.md)).
+- **Memory Limit Expansion's split mode** – BLSE runs in both of its processes and links them, bridging appearance, player scale, particle effects, screen overlays, camera, sounds, game speed, hiding the game's HUD, character creation, item changes, new item classes, window events and typed commands automatically (0.7.2), so most single-player mods work as they are; mods whose HUD or menu shows world data send messages between the two copies ([Two game processes](python/process-split.md)).
 - **Build identification** – BLSE checks the game's files before touching its code, and each feature that needs the game's code checks it again before it hooks.
 - **Light when unused** – the bigger features install their hooks only when a mod first uses them, and the rest do no more than a quick check, so BLSE with no mods costs the game almost nothing.
 - **Leak check** – the console command `blse_debug` shows the game's memory and what BLSE holds, to compare across loads.

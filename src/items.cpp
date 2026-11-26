@@ -1,6 +1,8 @@
 #include "items.h"
 #include "blse_api.h"
 #include "game_files.h"
+#include "split_bridge.h"
+#include "split_link.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -143,13 +145,14 @@ const FieldSpec* field_named(const char* name) {
     for (const auto& f : fields) if (name && !_stricmp(f.name, name)) return &f;
     return nullptr;
 }
-struct Change { Owner owner; std::string classname; const FieldSpec* field; std::string text; int number; };
+struct Change { Owner owner; std::string classname; const FieldSpec* field; std::string text; int number; bool from_link; };
 struct Original { std::string classname; const FieldSpec* field; std::string text; int number; }; // the game's own value
 std::vector<Change>& changes() { static std::vector<Change> v; return v; }
 std::vector<Original>& originals() { static std::vector<Original> v; return v; }
 int seen_nodes = -1;        // both trees' node counts at the last application
 int seen_server_nodes = -1; // vampire.dll's, at the last look for new items
 std::vector<std::string>& known_classes() { static std::vector<std::string> v; return v; }
+bool items_split_wired = false;
 
 bool same_item(const std::string& a, const std::string& b) { return !_stricmp(a.c_str(), b.c_str()); }
 
@@ -191,9 +194,138 @@ bool parse_number(const char* text, int& out) {
     out = static_cast<int>(v);
     return true;
 }
+
+void write_item_link(LinkWriter& w, const ItemLinkMessage& m) {
+    w.u8(m.op);
+    w.str(m.owner);
+    w.str(m.classname);
+    w.str(m.field);
+    w.str(m.value);
+}
+
+bool read_item_link(LinkReader& r, ItemLinkMessage& out) {
+    out = ItemLinkMessage();
+    out.op = r.u8();
+    out.owner = r.str();
+    out.classname = r.str();
+    out.field = r.str();
+    out.value = r.str();
+    return (out.op == item_op_set || out.op == item_op_reset) && r.at_end();
+}
+
+void send_item_msg(const ItemLinkMessage& m) {
+    if (split_role() != split_world) return;
+    LinkWriter w;
+    write_item_link(w, m);
+    split_bridge_send("item", w);
+}
+
+int set_item_impl(Owner owner, const char* classname, const char* field_name, const char* value, bool from_link) {
+    const FieldSpec* field = field_named(field_name);
+    if (binding == Binding::unsupported || !classname || !*classname || std::strlen(classname) >= 128 || !field || !value) return -1;
+    int number = 0;
+    if (field->text ? std::strlen(value) >= field->limit : !parse_number(value, number)) return -1;
+    if (!field->text && number < 0) return -1; // prices and weights are not negative
+    const std::string cls = classname;
+    const std::string text = field->text ? value : "";
+    bool known = false;
+    for (auto& c : changes()) {
+        if (c.field != field || !same_item(c.classname, cls)) continue;
+        c.owner = owner; // the latest change wins
+        c.text = text;
+        c.number = number;
+        c.from_link = from_link;
+        known = true;
+    }
+    if (!known) changes().push_back({owner, cls, field, text, number, from_link});
+    const int written = write_value(cls, field, text, number) ? 1 : 0;
+    if (!from_link && split_role() == split_world) {
+        ItemLinkMessage m;
+        m.op = item_op_set;
+        m.owner = split_owner_name(owner);
+        m.classname = cls;
+        m.field = field->name;
+        m.value = field->text ? text : std::to_string(number);
+        send_item_msg(m);
+    }
+    return written;
+}
+
+bool reset_item_impl(Owner owner, const char* classname, bool from_link) {
+    if (!classname) return false;
+    bool any = false;
+    auto& v = changes();
+    for (auto it = v.begin(); it != v.end();) {
+        if (it->owner != owner || !same_item(it->classname, classname)) { ++it; continue; }
+        if (const Original* o = original_of(it->classname, it->field)) write_value(o->classname, o->field, o->text, o->number);
+        it = v.erase(it);
+        any = true;
+    }
+    if (any && !from_link && split_role() == split_world) {
+        ItemLinkMessage m;
+        m.op = item_op_reset;
+        m.owner = split_owner_name(owner);
+        m.classname = classname;
+        send_item_msg(m);
+    }
+    return any;
+}
+
+void send_all_item_changes() {
+    if (split_role() != split_world) return;
+    for (const auto& c : changes()) {
+        ItemLinkMessage m;
+        m.op = item_op_set;
+        m.owner = split_owner_name(c.owner);
+        m.classname = c.classname;
+        m.field = c.field->name;
+        m.value = c.field->text ? c.text : std::to_string(c.number);
+        send_item_msg(m);
+    }
+}
+
+void on_item_msg(LinkReader& r) {
+    if (split_role() != split_screen) return;
+    ItemLinkMessage m;
+    if (!read_item_link(r, m)) return;
+    const Owner owner = split_resolve_owner(m.owner);
+    if (m.op == item_op_set) set_item_impl(owner, m.classname.c_str(), m.field.c_str(), m.value.c_str(), true);
+    else if (m.op == item_op_reset) reset_item_impl(owner, m.classname.c_str(), true);
+}
+
+void on_item_drop() {
+    if (split_role() != split_screen) return;
+    auto& v = changes();
+    for (auto it = v.begin(); it != v.end();) {
+        if (!it->from_link) { ++it; continue; }
+        if (const Original* o = original_of(it->classname, it->field)) write_value(o->classname, o->field, o->text, o->number);
+        it = v.erase(it);
+    }
+}
+
+void ensure_items_split() {
+    if (items_split_wired) return;
+    items_split_wired = true;
+    split_bridge_on("item", on_item_msg);
+    split_bridge_snapshot(send_all_item_changes);
+    split_bridge_on_link(send_all_item_changes, nullptr);
+    split_bridge_on_drop(on_item_drop);
+}
+}
+
+std::string encode_item_link(const ItemLinkMessage& m) {
+    LinkWriter w;
+    write_item_link(w, m);
+    return w.data();
+}
+
+bool decode_item_link(const void* data, std::size_t size, ItemLinkMessage& out) {
+    LinkReader r(data, size);
+    return read_item_link(r, out);
 }
 
 bool init_items(HMODULE vampire, const char* profile) {
+    ensure_items_split();
     tree = nullptr;
     client_tree = nullptr;
     client_tree_set = false;
@@ -257,36 +389,13 @@ std::vector<std::string> item_classes() {
 }
 
 int set_item(Owner owner, const char* classname, const char* field_name, const char* value) {
-    const FieldSpec* field = field_named(field_name);
-    if (binding == Binding::unsupported || !classname || !*classname || std::strlen(classname) >= 128 || !field || !value) return -1;
-    int number = 0;
-    if (field->text ? std::strlen(value) >= field->limit : !parse_number(value, number)) return -1;
-    if (!field->text && number < 0) return -1; // prices and weights are not negative
-    const std::string cls = classname;
-    const std::string text = field->text ? value : "";
-    bool known = false;
-    for (auto& c : changes()) {
-        if (c.field != field || !same_item(c.classname, cls)) continue;
-        c.owner = owner; // the latest change wins
-        c.text = text;
-        c.number = number;
-        known = true;
-    }
-    if (!known) changes().push_back({owner, cls, field, text, number});
-    return write_value(cls, field, text, number) ? 1 : 0;
+    ensure_items_split();
+    return set_item_impl(owner, classname, field_name, value, false);
 }
 
 bool reset_item(Owner owner, const char* classname) {
-    if (!classname) return false;
-    bool any = false;
-    auto& v = changes();
-    for (auto it = v.begin(); it != v.end();) {
-        if (it->owner != owner || !same_item(it->classname, classname)) { ++it; continue; }
-        if (const Original* o = original_of(it->classname, it->field)) write_value(o->classname, o->field, o->text, o->number);
-        it = v.erase(it);
-        any = true;
-    }
-    return any;
+    ensure_items_split();
+    return reset_item_impl(owner, classname, false);
 }
 
 void reset_items_of(Owner owner) {

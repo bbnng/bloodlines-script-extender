@@ -898,3 +898,8 @@ speed = blse.time_scale()  # the speed the game runs at now, e.g. 0.3
 `blse.time_scale(scale)` returns `1`, or `0` if it was refused (logged; outside a running game's main thread). A number outside 0.001 to 10 raises `ValueError`. The engine ignores 0, which is why the smallest value is 0.001: at that speed one second of game time takes about 17 minutes. Values above 1 speed the game up.
 
 BLSE sets the engine's `host_timescale` setting; the game reads it every frame. Do not set `host_timescale` yourself with `set_cvar`: BLSE would not know about it, and the next request would overwrite it.
+
+## Split mode (0.7.2)
+
+- **Game speed (`time_scale`)** applies to both engines in split mode: whether requested from the world copy or the window copy, the slowest speed across both processes wins so movement and view stay smooth together.
+- **World functions (`spawn_entity`, `give_item`, `show_text`, etc.)** run in the world process; calling them from the linked window process safely returns `None` / `0` without crashing. See [Two game processes](process-split.md).

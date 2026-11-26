@@ -11,6 +11,7 @@
 // -s (to the screen); the game process is their server, and a world process connects when it starts.
 #include <windows.h>
 #include <cstddef>
+#include <cstdint>
 
 namespace blse {
 class MessageBus;
@@ -34,6 +35,25 @@ const char* split_install_client_level(HMODULE client);
 // restart) the painted frames try until the hook is in. Main thread.
 void split_client_level_wanted();
 void split_client_level_tick();
-bool split_client_level();   // the game shows a level of the world's process
+bool split_client_level();       // the game shows a level of the world's process (and is linked)
+bool split_client_level_shown(); // the game shows a level of the world's process (even if the link just dropped)
+// 0.7.2: runs a lightweight callback on the reader thread for a specific internal topic (e.g. item classes).
+void split_link_set_reader_hook(const char* topic, void (*fn)(const void* payload, std::size_t size));
+
+// 0.7.2: process-split feature gates. Return true when the caller is in the wrong process for a
+// window-only feature (role 1) or a world-only feature (role 2 while linked). When `feature` and
+// `explanation` are given, logs one line per feature and process.
+bool split_refuse_window_feature(const char* feature, const char* explanation);
+bool split_refuse_world_feature(const char* feature, const char* explanation);
+// Pure link-poll transition step (0.7.2): decides down/up notifications and whether to drain incoming.
+struct SplitLinkPollAction {
+    bool fire_down = false;
+    bool fire_up = false;
+    bool take_incoming = false;
+};
+SplitLinkPollAction split_link_poll_step(bool& last_linked, std::uint64_t& last_gen, bool now_linked, std::uint64_t now_gen);
+#ifdef BLSE_OFFLINE_TESTS
+void split_set_role_for_tests(int role, bool linked);
+#endif
 }
 #endif

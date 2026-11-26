@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.2 (2026-11-26)
+
+### Split mode (Memory Limit Expansion)
+
+Most single-player Python mods and plugins now work in Memory Limit Expansion's split mode without changes, while single-player behaviour is unchanged:
+
+- **No crash on window `spawn_entity` and clear refusals:** server-only world calls (`spawn_entity`, etc.) are gated on the process running a server level, entity reads are fenced in the linked window process, and wrong-process calls (HUD overlay, menus and 3D scenes in the world; saved data, `db_set`, `entity_set` and `wear_outfit` in the linked window) return `0` / `None` / `False` with one explanation in the log.
+- **Bridge core, save/load events, targets and link reliability:** added `blse.split_link` (`BLSE_MSG_SPLIT_LINK`, payload `'1'` / `'0'`), snapshot replay after the window shows a level, cleanup when the world disconnects, `saveload` hooks (save/load events, `look_target`, `stealth_state`) installed in the world process, fallback `blse.new_game` fixed, and queue/reconnect hardening.
+- **Appearance and player scale across the split:** bone modifiers, per-entity material swaps, alpha fades and scaled player movement (`view` / `collision` prediction) set in the world process are drawn and predicted in the game window (including `keep` across saves and level changes).
+- **Particle effects and screen overlays across the split:** world, entity and screen particle effects and full-screen overlays (`blse.fx_*`, `blse.screen_effect`) work from either process in split mode, with precache requests bridged to the world and no double-restart on mirrored calls.
+- **Camera, sounds, game speed and hiding the game's HUD:** camera overrides/mode, sounds (with 1-second cross-process deduplication so mirrored calls play once), shared `time_scale` across both engines, and `hide_game_hud` work from the world process in split mode.
+- **Window events and typed console commands reach the world copy:** key, HUD click and menu events (except `blse.mouse_move`) are forwarded to the world process when subscribed, `is_key_down` / `key_state` mirrors key state in the world, and typed console commands run in both copies with world output printed with a `[world] ` prefix. **Note for split-aware mods:** world copies that subscribe to key, click or menu events now receive them there; check `blse.split_role()` / `split_role` if the world copy should ignore them.
+- **Character creation across the split:** all `blse.chargen_*` events arrive in both processes, clan rules and filters apply in the world, and accepting a character ends the window session cleanly without a false `chargen_cancelled`. The world process now reads the window's messages while it is paused or on the main menu (Character Creation, menus, typed commands), so they no longer wait until a level runs or resumes.
+- **Clan list on the character sheet:** a blocked clan picked from the sheet's clan list now gives the next allowed clan after it (past the current one), as the arrows do, so the list never keeps showing a refused clan.
+- **Item changes and new item classes in the window:** `set_item` / `reset_item` sync to `client.dll`'s item tree (barter and inventory) and new item classes (`add_item_class` / `blse/items.txt`) report their own names and icons in the window process.
+- **Docs:** a [Memory Limit Expansion](docs/memory-limit-expansion.md) page for players and mod authors: what works in split mode and what to send when reporting a problem.
+
 ## 0.7.1 (2026-11-26)
 
 ### New for mod authors

@@ -25,6 +25,8 @@
 
 namespace blse {
 class SaveStore;
+class LinkWriter;
+class LinkReader;
 
 // ---- bones
 constexpr unsigned bone_hitboxes = 2, bone_keep = 8, bone_alone = 16; // the same bits as scale_hitboxes / scale_keep
@@ -172,5 +174,24 @@ std::string format_looks(const std::vector<KeptLook>& entries);
 std::vector<KeptLook> parse_looks(const std::string& text);
 std::string format_bone_mod(const BoneMod& mod);
 bool parse_bone_mod(const std::string& text, BoneMod& out);
+
+// ---- split bridge codec & helpers (0.7.2, exposed for tests)
+struct LinkLookBone { std::string name; BoneMod mod; };
+struct LinkLook {
+    std::uint16_t index = 0;
+    std::vector<LinkLookBone> bones;
+    std::vector<std::pair<std::string, std::string>> materials;
+    std::int16_t alpha = -1; // -1 none, else 0..254
+    bool empty() const { return bones.empty() && materials.empty() && alpha < 0; }
+};
+void encode_look(LinkWriter& w, const LinkLook& look);
+bool decode_look(LinkReader& r, LinkLook& out);
+#ifdef BLSE_OFFLINE_TESTS
+void appearance_test_set_dirty_and_flush(int index, const LinkLook& look);
+void appearance_test_apply_remote_look(const LinkLook& look);
+void appearance_test_drop_remote();
+std::size_t appearance_test_remote_look_count();
+bool appearance_test_resolve_and_apply_remote(int index, const void* studio_hdr, const bool* rebuilt, float* bones);
+#endif
 }
 #endif

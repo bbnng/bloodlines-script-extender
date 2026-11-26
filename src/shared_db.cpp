@@ -1,5 +1,6 @@
 #include "shared_db.h"
 #include "save_store.h"
+#include "split_link.h"
 #include <windows.h>
 
 namespace blse {
@@ -39,6 +40,7 @@ void set_shared_db_store(SaveStore* s, unsigned long main_thread) {
 }
 
 bool db_get(const std::string& path, Json& out) {
+    if (split_refuse_world_feature(nullptr, nullptr)) return false;
     if (!json_path_valid(path)) return false;
     const Json* doc = current_db();
     const Json* at = doc ? json_path_get(*doc, path) : nullptr;
@@ -48,6 +50,7 @@ bool db_get(const std::string& path, Json& out) {
 }
 
 bool db_set(const std::string& path, const Json* value) {
+    if (split_refuse_world_feature("saved data", "kept by the world process of the split; not saved here")) return false;
     if (path.empty() || !json_path_valid(path)) return false; // the root stays an object
     if (value && json_depth(*value) > json_max_value_depth) return false; // the stored document must read back
     const Json* now = current_db();
@@ -71,6 +74,7 @@ bool db_set(const std::string& path, const Json* value) {
 
 bool db_keys(const std::string& path, std::vector<std::string>& out) {
     out.clear();
+    if (split_refuse_world_feature(nullptr, nullptr)) return false;
     if (!json_path_valid(path)) return false;
     const Json* doc = current_db();
     const Json* at = doc ? json_path_get(*doc, path) : nullptr;

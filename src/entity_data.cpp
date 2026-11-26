@@ -4,6 +4,7 @@
 #include "menus.h"
 #include "models.h"
 #include "save_store.h"
+#include "split_link.h"
 #include "json_files.h"
 #include <windows.h>
 #include <algorithm>
@@ -85,7 +86,8 @@ int read_int(const void* e, std::size_t offset) {
 bool test_level_running = false;
 #endif
 bool ready() {
-    bool running = level_running();
+    if (split_refuse_world_feature(nullptr, nullptr)) return false;
+    bool running = world_level_running();
 #ifdef BLSE_OFFLINE_TESTS
     running = running || test_level_running;
 #endif
@@ -187,6 +189,7 @@ bool valid_entity_data_key(const char* key) {
 }
 
 bool entity_data_set(std::uint32_t ref, const char* key, const std::string* typed) {
+    if (split_refuse_world_feature("saved data", "kept by the world process of the split; not saved here")) return false;
     if (!valid_entity_data_key(key) || (typed && !valid_typed(*typed))) return false;
     bool player = false;
     EntityRecord* r = nullptr;
@@ -234,6 +237,7 @@ bool entity_data_keys(std::uint32_t ref, std::vector<std::string>& keys) {
 }
 
 int entity_data_clear(std::uint32_t ref, const char* prefix) {
+    if (split_refuse_world_feature("saved data", "kept by the world process of the split; not saved here")) return -1;
     bool player = false;
     EntityRecord* r = record_of(ref, false, player);
     if (!r) return load() && entity_from_ref(ref) ? 0 : -1;
@@ -473,13 +477,13 @@ bool init_entity_actions(void* vampire, const char* profile) {
 }
 
 bool entity_velocity(std::uint32_t ref, float (&velocity)[3]) {
-    if (GetCurrentThreadId() != data_thread || !level_running()) return false;
+    if (GetCurrentThreadId() != data_thread || !world_level_running()) return false;
     const void* e = entity_from_ref(ref);
     return e && read_vector(static_cast<const unsigned char*>(e) + abs_velocity, velocity);
 }
 
 bool push_entity(std::uint32_t ref, const float (&velocity)[3], bool add) {
-    if (GetCurrentThreadId() != data_thread || !level_running()) return false;
+    if (GetCurrentThreadId() != data_thread || !world_level_running()) return false;
     for (float f : velocity)
         if (!std::isfinite(f) || std::fabs(f) > 10000.0f) return false;
     const VectorFn fn = add ? impulse_fn : set_velocity_fn;
@@ -503,7 +507,7 @@ bool push_entity(std::uint32_t ref, const float (&velocity)[3], bool add) {
 }
 
 bool entity_position(std::uint32_t ref, float (&origin)[3]) {
-    if (GetCurrentThreadId() != data_thread || !level_running()) return false;
+    if (GetCurrentThreadId() != data_thread || !world_level_running()) return false;
     const void* e = entity_from_ref(ref);
     const void* at = e ? call_abs_origin(e) : nullptr;
     return at && read_vector(at, origin);
@@ -536,7 +540,7 @@ unsigned parse_find_flags(const char* text, bool& ok) {
 
 bool find_entities(const float (&center)[3], float radius, const char* classname, unsigned flags, int limit, std::vector<FoundEntity>& out) {
     out.clear();
-    if (GetCurrentThreadId() != data_thread || !level_running() || !(radius >= 0) || !std::isfinite(radius)) return false;
+    if (GetCurrentThreadId() != data_thread || !world_level_running() || !(radius >= 0) || !std::isfinite(radius)) return false;
     for (float c : center) if (!std::isfinite(c)) return false;
     if (limit <= 0 || limit > 512) limit = 512;
     const void* player = entity_by_index(1);

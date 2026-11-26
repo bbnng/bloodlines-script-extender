@@ -44,6 +44,7 @@
 #include "time_scale.h"
 #include "game_hud.h"
 #include "split_link.h"
+#include "split_bridge.h"
 #include "log.h"
 #include <algorithm>
 #include <cstdio>
@@ -61,6 +62,15 @@ BLSE_LogFn fallback_sink = nullptr;
 const char* PluginManager::plugin_name(Owner owner) {
     for (const auto& n : named()) if (n.owner == owner) return n.name->c_str();
     return nullptr;
+}
+
+Owner PluginManager::owner_of(const char* name) {
+    if (!name || !*name) return 0;
+    for (const auto& n : named()) {
+        if (n.crashed && *n.crashed) continue;
+        if (n.name && !_stricmp(n.name->c_str(), name)) return n.owner;
+    }
+    return 0;
 }
 
 const PluginMeta* PluginManager::own_plugin(const char* name) const {
@@ -370,6 +380,7 @@ int BLSE_CALL PluginManager::save_set(void* ctx, const char* key, const void* da
     HostCallScope host_call_("save_set");
     auto* s = session(ctx);
     if (!s || !s->manager->saves_) return 0;
+    if (split_refuse_world_feature("saved data", "kept by the world process of the split; not saved here")) return 0;
     try { return s->manager->saves_->set(key, data, size) ? 1 : 0; } catch (...) { return 0; }
 }
 
@@ -377,7 +388,7 @@ int BLSE_CALL PluginManager::save_get(void* ctx, const char* key, void* buffer, 
     HostCallScope host_call_("save_get");
     auto* s = session(ctx);
     if (size) *size = 0;
-    if (!s || !s->manager->saves_) return 0;
+    if (!s || !s->manager->saves_ || split_refuse_world_feature(nullptr, nullptr)) return 0;
     try {
         std::string value;
         if (!s->manager->saves_->get(key, value)) return 0;
@@ -391,6 +402,7 @@ int BLSE_CALL PluginManager::save_set_versioned(void* ctx, const char* key, uint
     HostCallScope host_call_("save_set_versioned");
     auto* s = session(ctx);
     if (!s || !s->manager->saves_) return 0;
+    if (split_refuse_world_feature("saved data", "kept by the world process of the split; not saved here")) return 0;
     try {
         const std::string vkey = version_key(key);
         if (vkey.empty()) return 0;
@@ -585,43 +597,53 @@ void BLSE_CALL PluginManager::run_dialog_filter(BLSE_DialogLine* d, void* user) 
     if (!guarded(call, fault)) n->session->manager->disable(*n->session, "its dialogue filter", fault, before);
 }
 
+namespace {
+bool refuse_world_hud() {
+    return split_refuse_window_feature("HUD overlay", "this is the world process of the split; the HUD is drawn by the game window's process");
+}
+bool refuse_world_input() {
+    return split_refuse_window_feature("input", "this is the world process of the split; input is handled by the game window's process");
+}
+}
+
 int BLSE_CALL PluginManager::hud_set(void* ctx, const char* id, const char* text, float x, float y, uint32_t color, int size) {
     HostCallScope host_call_("hud_set");
     auto* s = session(ctx);
-    if (!s || !s->manager->hud_) return 0;
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
     try { return s->manager->hud_->set(s->owner, id, text, x, y, color, size) == HudSet::ok ? 1 : 0; } catch (...) { return 0; }
 }
 
 int BLSE_CALL PluginManager::hud_remove(void* ctx, const char* id) {
     HostCallScope host_call_("hud_remove");
     auto* s = session(ctx);
-    return s && s->manager->hud_ && s->manager->hud_->remove(s->owner, id) ? 1 : 0;
+    return s && s->manager->hud_ && !refuse_world_hud() && s->manager->hud_->remove(s->owner, id) ? 1 : 0;
 }
 
 int BLSE_CALL PluginManager::hud_box(void* ctx, const char* id, float x, float y, float w, float h, uint32_t color, uint32_t border) {
     HostCallScope host_call_("hud_box");
     auto* s = session(ctx);
-    if (!s || !s->manager->hud_) return 0;
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
     try { return s->manager->hud_->set_box(s->owner, id, x, y, w, h, color, border) == HudSet::ok ? 1 : 0; } catch (...) { return 0; }
 }
 
 int BLSE_CALL PluginManager::hud_image(void* ctx, const char* id, const char* material, float x, float y, float w, float h, uint32_t color) {
     HostCallScope host_call_("hud_image");
     auto* s = session(ctx);
-    if (!s || !s->manager->hud_) return 0;
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
     try { return s->manager->hud_->set_image(s->owner, id, material, x, y, w, h, color) == HudSet::ok ? 1 : 0; } catch (...) { return 0; }
 }
 
 int BLSE_CALL PluginManager::hud_clickable(void* ctx, const char* id, int clickable) {
     HostCallScope host_call_("hud_clickable");
     auto* s = session(ctx);
-    return s && s->manager->hud_ && s->manager->hud_->set_clickable(s->owner, id, clickable != 0) ? 1 : 0;
+    return s && s->manager->hud_ && !refuse_world_hud() && s->manager->hud_->set_clickable(s->owner, id, clickable != 0) ? 1 : 0;
 }
 
 int BLSE_CALL PluginManager::hud_cursor(void* ctx, int on) {
     HostCallScope host_call_("hud_cursor");
     auto* s = session(ctx);
-    return s && set_cursor_mode(s->owner, on != 0) ? 1 : 0;
+    if (!s || refuse_world_hud()) return 0;
+    return set_cursor_mode(s->owner, on != 0) ? 1 : 0;
 }
 
 int BLSE_CALL PluginManager::key_state(void* ctx, const char* key) {
@@ -651,7 +673,8 @@ int BLSE_CALL PluginManager::key_binding(void* ctx, const char* key, char* buffe
 int BLSE_CALL PluginManager::block_key(void* ctx, const char* key, int blocked) {
     HostCallScope host_call_("block_key");
     auto* s = session(ctx);
-    const int k = s && key ? key_from_name(key) : -1;
+    if (!s || refuse_world_input()) return 0;
+    const int k = key ? key_from_name(key) : -1;
     if (k < 0 || !input_available()) return 0;
     try { key_blocks().set(s->owner, k, blocked != 0); } catch (...) { return 0; }
     return 1;
@@ -661,7 +684,7 @@ int BLSE_CALL PluginManager::hud_input(void* ctx, const char* id, float x, float
                                        int max_chars, uint32_t background, uint32_t border, uint32_t text_color) {
     HostCallScope host_call_("hud_input");
     auto* s = session(ctx);
-    if (!s || !s->manager->hud_) return 0;
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
     try { return s->manager->hud_->set_input(s->owner, id, x, y, w, h, text, size, max_chars, background, border, text_color) == HudSet::ok ? 1 : 0; }
     catch (...) { return 0; }
 }
@@ -669,7 +692,7 @@ int BLSE_CALL PluginManager::hud_input(void* ctx, const char* id, float x, float
 int BLSE_CALL PluginManager::hud_focus(void* ctx, const char* id) {
     HostCallScope host_call_("hud_focus");
     auto* s = session(ctx);
-    if (!s || !s->manager->hud_) return 0;
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
     HudOverlay& hud = *s->manager->hud_;
     if (!id || !*id) {
         const HudElement* f = hud.focused();
@@ -684,7 +707,7 @@ int BLSE_CALL PluginManager::hud_input_text(void* ctx, const char* id, char* buf
     if (size) *size = 0;
     if (buffer && capacity) buffer[0] = 0;
     auto* s = session(ctx);
-    const HudElement* e = s && s->manager->hud_ ? s->manager->hud_->find(s->owner, id) : nullptr;
+    const HudElement* e = s && s->manager->hud_ && !refuse_world_hud() ? s->manager->hud_->find(s->owner, id) : nullptr;
     if (!e || e->kind != HudKind::input) return 0;
     std::string text;
     try { text = narrow(e->text); } catch (...) { return 0; }
@@ -700,7 +723,7 @@ int BLSE_CALL PluginManager::hud_input_text(void* ctx, const char* id, char* buf
 int BLSE_CALL PluginManager::hud_align(void* ctx, const char* id, int align) {
     HostCallScope host_call_("hud_align");
     auto* s = session(ctx);
-    if (!s || !s->manager->hud_ || align < 0 || align > 2) return 0;
+    if (!s || !s->manager->hud_ || refuse_world_hud() || align < 0 || align > 2) return 0;
     return s->manager->hud_->set_align(s->owner, id, static_cast<HudAlign>(align)) ? 1 : 0;
 }
 
@@ -708,7 +731,7 @@ int BLSE_CALL PluginManager::hud_size(void* ctx, const char* id, float* w, float
     HostCallScope host_call_("hud_size");
     auto* s = session(ctx);
     float fw = 0, fh = 0;
-    if (!s || !s->manager->hud_ || !s->manager->hud_->size_of(s->owner, id, fw, fh)) return 0;
+    if (!s || !s->manager->hud_ || refuse_world_hud() || !s->manager->hud_->size_of(s->owner, id, fw, fh)) return 0;
     if (w) *w = fw;
     if (h) *h = fh;
     return 1;
@@ -717,7 +740,8 @@ int BLSE_CALL PluginManager::hud_size(void* ctx, const char* id, float* w, float
 int BLSE_CALL PluginManager::press_key(void* ctx, const char* key, int mode) {
     HostCallScope host_call_("press_key");
     auto* s = session(ctx);
-    const int k = s && key ? key_from_name(key) : -1;
+    if (!s || refuse_world_input()) return 0;
+    const int k = key ? key_from_name(key) : -1;
     return k >= 0 && blse::press_key(k, mode, s->owner) ? 1 : 0;
 }
 
@@ -881,6 +905,7 @@ LoadResult PluginManager::load(const std::wstring& path, DWORD* system_error) {
     Fault fault;
     try {
         OwnerScope scope(s->owner);
+        MirroredScope mirrored;
         const Checkpoint inside = checkpoint();
         auto call = [&] { accepted = entry(api); };
         ok = guarded(call, fault);
@@ -1057,7 +1082,7 @@ int BLSE_CALL PluginManager::player_target(void* ctx, int kind, char* buffer, si
 int BLSE_CALL PluginManager::hud_valign(void* ctx, const char* id, int valign) {
     HostCallScope host_call_("hud_valign");
     auto* s = session(ctx);
-    if (!s || !s->manager->hud_ || valign < 0 || valign > 2) return 0;
+    if (!s || !s->manager->hud_ || refuse_world_hud() || valign < 0 || valign > 2) return 0;
     return s->manager->hud_->set_valign(s->owner, id, static_cast<HudVAlign>(valign)) ? 1 : 0;
 }
 
@@ -1538,14 +1563,16 @@ int BLSE_CALL PluginManager::camera_set(void* ctx, int third_person, int fov) {
 
 int BLSE_CALL PluginManager::play_sound(void* ctx, const char* file, float volume, int pitch) {
     HostCallScope host_call_("play_sound");
-    if (!session(ctx)) return 0;
-    return blse::play_sound(file, volume, pitch) ? 1 : 0;
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    return blse::play_sound(file, volume, pitch, s->owner) ? 1 : 0;
 }
 
 int BLSE_CALL PluginManager::stop_sound(void* ctx, const char* file) {
     HostCallScope host_call_("stop_sound");
-    if (!session(ctx)) return 0;
-    return blse::stop_sound(file) ? 1 : 0;
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    return blse::stop_sound(file, 0, s->owner) ? 1 : 0;
 }
 
 // ---------------------------------------------------------------- More menus, camera view, positional sounds (b0.5.31)
@@ -1594,21 +1621,24 @@ int BLSE_CALL PluginManager::camera_view(void* ctx, float origin[3], float angle
 
 int BLSE_CALL PluginManager::play_sound_at(void* ctx, const char* file, const float origin[3], float volume, int pitch, float attenuation) {
     HostCallScope host_call_("play_sound_at");
-    if (!session(ctx) || !origin) return 0;
+    auto* s = session(ctx);
+    if (!s || s->crashed || !origin) return 0;
     const float o[3] = {origin[0], origin[1], origin[2]};
-    return blse::play_sound_at(file, o, volume, pitch, attenuation) ? 1 : 0;
+    return blse::play_sound_at(file, o, volume, pitch, attenuation, s->owner) ? 1 : 0;
 }
 
 int BLSE_CALL PluginManager::play_sound_on(void* ctx, const char* file, uint32_t entity, float volume, int pitch, float attenuation) {
     HostCallScope host_call_("play_sound_on");
-    if (!session(ctx)) return 0;
-    return blse::play_sound_on(file, static_cast<int>(entity & 0x1fff), volume, pitch, attenuation) ? 1 : 0;
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    return blse::play_sound_on(file, static_cast<int>(entity & 0x1fff), volume, pitch, attenuation, s->owner) ? 1 : 0;
 }
 
 int BLSE_CALL PluginManager::stop_sound_on(void* ctx, const char* file, uint32_t entity) {
     HostCallScope host_call_("stop_sound_on");
-    if (!session(ctx)) return 0;
-    return blse::stop_sound(file, static_cast<int>(entity & 0x1fff)) ? 1 : 0;
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    return blse::stop_sound(file, static_cast<int>(entity & 0x1fff), s->owner) ? 1 : 0;
 }
 
 int BLSE_CALL PluginManager::sound_length(void* ctx, const char* file, float* seconds) {
@@ -1653,7 +1683,7 @@ int BLSE_CALL PluginManager::combat_npcs(void* ctx, char* buffer, size_t capacit
     HostCallScope host_call_("combat_npcs");
     if (size) *size = 0;
     if (buffer && capacity) buffer[0] = 0;
-    if (!session(ctx) || !level_running()) return 0;
+    if (!session(ctx) || !world_level_running()) return 0;
     try {
         std::string all;
         char number[16];
@@ -1778,14 +1808,14 @@ int BLSE_CALL PluginManager::menu_add_text_entry(void* ctx, const char* screen, 
 int BLSE_CALL PluginManager::hud_multiline(void* ctx, const char* id, int multiline) {
     HostCallScope host_call_("hud_multiline");
     auto* s = session(ctx);
-    if (!s || !s->manager->hud_) return 0;
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
     return s->manager->hud_->set_multiline(s->owner, id, multiline != 0) ? 1 : 0;
 }
 
 int BLSE_CALL PluginManager::hud_hint(void* ctx, const char* id, const char* hint) {
     HostCallScope host_call_("hud_hint");
     auto* s = session(ctx);
-    if (!s || !s->manager->hud_) return 0;
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
     try { return s->manager->hud_->set_hint(s->owner, id, hint) ? 1 : 0; } catch (...) { return 0; }
 }
 
@@ -2324,7 +2354,7 @@ int BLSE_CALL PluginManager::menu_block(void* ctx, const char* screen, int block
 int BLSE_CALL PluginManager::hud_in_menus(void* ctx, const char* id, int on) {
     HostCallScope host_call_("hud_in_menus");
     auto* s = session(ctx);
-    return s && s->manager->hud_ && s->manager->hud_->set_in_menus(s->owner, id, on != 0) ? 1 : 0;
+    return s && s->manager->hud_ && !refuse_world_hud() && s->manager->hud_->set_in_menus(s->owner, id, on != 0) ? 1 : 0;
 }
 
 // ---- appearance (b0.5.47)
@@ -2534,24 +2564,24 @@ int BLSE_CALL PluginManager::npc_weapon(void* ctx, uint32_t npc, char* classname
 int BLSE_CALL PluginManager::hud_line(void* ctx, const char* id, float x0, float y0, float x1, float y1, uint32_t color, int width) {
     HostCallScope host_call_("hud_line");
     auto* s = session(ctx);
-    if (!s || !s->manager->hud_) return 0;
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
     try { return s->manager->hud_->set_line(s->owner, id, x0, y0, x1, y1, color, width) == HudSet::ok ? 1 : 0; } catch (...) { return 0; }
 }
 int BLSE_CALL PluginManager::hud_polygon(void* ctx, const char* id, const float* xy, size_t count, uint32_t color, uint32_t border, int strip) {
     HostCallScope host_call_("hud_polygon");
     auto* s = session(ctx);
-    if (!s || !s->manager->hud_ || count > static_cast<size_t>(max_shape_points)) return 0;
+    if (!s || !s->manager->hud_ || refuse_world_hud() || count > static_cast<size_t>(max_shape_points)) return 0;
     try { return s->manager->hud_->set_polygon(s->owner, id, xy, static_cast<int>(count), color, border, strip != 0) == HudSet::ok ? 1 : 0; } catch (...) { return 0; }
 }
 int BLSE_CALL PluginManager::hud_rotate(void* ctx, const char* id, float degrees) {
     HostCallScope host_call_("hud_rotate");
     auto* s = session(ctx);
-    return s && s->manager->hud_ && s->manager->hud_->set_rotation(s->owner, id, degrees) ? 1 : 0;
+    return s && s->manager->hud_ && !refuse_world_hud() && s->manager->hud_->set_rotation(s->owner, id, degrees) ? 1 : 0;
 }
 int BLSE_CALL PluginManager::hud_font(void* ctx, const char* id, const char* face, int weight, int flags) {
     HostCallScope host_call_("hud_font");
     auto* s = session(ctx);
-    if (!s || !s->manager->hud_) return 0;
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
     try { return s->manager->hud_->set_font(s->owner, id, face, weight, flags) ? 1 : 0; } catch (...) { return 0; }
 }
 int BLSE_CALL PluginManager::screen_size(void* ctx, int* width, int* height) {
@@ -3341,7 +3371,7 @@ int BLSE_CALL PluginManager::fx_start(void* ctx, const char* id, const char* def
         FxPlace p;
         FxOptions o;
         if (!fx_place_of(place, p) || !fx_options_of(options, o)) return 0;
-        return fx_ok(fx_manager().start(s->owner, id, definition, p, o), "fx_start", id);
+        return fx_ok(blse::fx_start(s->owner, id, definition, p, o), "fx_start", id);
     } catch (...) { return 0; }
 }
 int BLSE_CALL PluginManager::fx_move(void* ctx, const char* id, const BLSE_FxPlace* place) {
@@ -3351,7 +3381,7 @@ int BLSE_CALL PluginManager::fx_move(void* ctx, const char* id, const BLSE_FxPla
     try {
         FxPlace p;
         if (!fx_place_of(place, p)) return 0;
-        return fx_ok(fx_manager().move(s->owner, id, p), "fx_move", id);
+        return fx_ok(blse::fx_move(s->owner, id, p), "fx_move", id);
     } catch (...) { return 0; }
 }
 int BLSE_CALL PluginManager::fx_options(void* ctx, const char* id, const BLSE_FxOptions* options) {
@@ -3361,14 +3391,14 @@ int BLSE_CALL PluginManager::fx_options(void* ctx, const char* id, const BLSE_Fx
     try {
         FxOptions o;
         if (!fx_options_of(options, o)) return 0;
-        return fx_ok(fx_manager().set_options(s->owner, id, o), "fx_options", id);
+        return fx_ok(blse::fx_set_options(s->owner, id, o), "fx_options", id);
     } catch (...) { return 0; }
 }
 int BLSE_CALL PluginManager::fx_stop(void* ctx, const char* id, int now) {
     HostCallScope host_call_("fx_stop");
     auto* s = session(ctx);
     if (!s || s->crashed) return 0;
-    try { return fx_manager().stop(s->owner, id, now != 0) ? 1 : 0; } catch (...) { return 0; }
+    try { return blse::fx_stop(s->owner, id, now != 0) ? 1 : 0; } catch (...) { return 0; }
 }
 int BLSE_CALL PluginManager::fx_list(void* ctx, char* buffer, size_t capacity, size_t* size) {
     HostCallScope host_call_("fx_list");
@@ -3377,7 +3407,7 @@ int BLSE_CALL PluginManager::fx_list(void* ctx, char* buffer, size_t capacity, s
     if (!s) return 0;
     try {
         std::string text;
-        for (const auto& id : fx_manager().list(s->owner)) { text += id; text += '\n'; }
+        for (const auto& id : blse::fx_list(s->owner)) { text += id; text += '\n'; }
         for (const auto& id : screen_overlay_ids(s->owner)) { text += "overlay:"; text += id; text += '\n'; }
         copy_out(text, buffer, capacity, size);
         return 1;
@@ -3494,7 +3524,8 @@ int BLSE_CALL PluginManager::skill_result(void* ctx, uint32_t entity, const char
 int BLSE_CALL PluginManager::hud_cursor_pointer(void* ctx, int shown) {
     HostCallScope host_call_("hud_cursor_pointer");
     auto* s = session(ctx);
-    return s && set_cursor_pointer(s->owner, shown != 0) ? 1 : 0;
+    if (!s || refuse_world_hud()) return 0;
+    return set_cursor_pointer(s->owner, shown != 0) ? 1 : 0;
 }
 
 int BLSE_CALL PluginManager::time_scale(void* ctx, float scale) {

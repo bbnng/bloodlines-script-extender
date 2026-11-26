@@ -160,7 +160,7 @@ void schedule_text(const void* schedule, char (&out)[128]) {
     }
 }
 
-bool ready() { return available && GetCurrentThreadId() == main_thread && level_running(); }
+bool ready() { return available && GetCurrentThreadId() == main_thread && world_level_running(); }
 bool is_npc(const void* e) { return e && rtti_derives_from(e, ".?AVCAI_BaseNPC@@"); }
 // An NPC by index or handle, or null.
 void* npc_of(std::uint32_t ref) {
@@ -541,7 +541,7 @@ NpcAiResult install_npc_ai(HMODULE vampire, const char* profile, MessageBus& mes
 bool npc_ai_available() { return available; }
 
 void npc_ai_tick() {
-    if (!available || GetCurrentThreadId() != main_thread || !level_running()) return;
+    if (!available || GetCurrentThreadId() != main_thread || !world_level_running()) return;
     try { follow_tick(); } catch (...) {}
     try { state_tick(); } catch (...) {}
 }

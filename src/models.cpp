@@ -8,6 +8,8 @@
 #include "entity_data.h"
 #include "appearance.h"
 #include "outfits.h"
+#include "split_link.h"
+#include "split_bridge.h"
 #include <windows.h>
 #include <cctype>
 #include <cmath>
@@ -180,23 +182,71 @@ bool call_set_size(const void* entity, const float* mins, const float* maxs) {
 }
 const void* at(const void* entity, std::size_t offset) { return static_cast<const unsigned char*>(entity) + offset; }
 
+// Sets one movement copy to the game's values times the scales (1 = the game's own).
+void apply_movement_copy(Movement& m, float hull, float eyes) {
+    if (!m.base) return;
+    float* object = reinterpret_cast<float*>(m.base + m.rva);
+    void* vtable = nullptr;
+    if (!read_floats(object, reinterpret_cast<float*>(&vtable), 1) || vtable != m.base + m.vtable_rva) return; // not constructed (or not ours)
+    if (!m.saved) {
+        if (hull == 1.0f && eyes == 1.0f) return;
+        if (!read_floats(object, m.original, 29)) return;
+        m.saved = true;
+    }
+    float values[29];
+    std::memcpy(values, m.original, sizeof(values));
+    for (int i = hull_first; i <= hull_last; ++i) values[i] *= hull;
+    for (int i = eyes_first; i <= eyes_last; ++i) values[i] *= eyes;
+    write_floats(object + hull_first, values + hull_first, eyes_last - hull_first + 1);
+}
+
+float applied_hull = 1.0f, applied_eyes = 1.0f;
+float last_sent_hull = 1.0f, last_sent_eyes = 1.0f;
+
+void send_movement_pair(float hull, float eyes) {
+    if (split_role() != split_world || !split_linked()) return;
+    LinkWriter w;
+    w.f32(hull);
+    w.f32(eyes);
+    split_bridge_send("move", w);
+}
+
+void send_movement_snapshot() {
+    if (split_role() != split_world || !split_linked()) return;
+    if (applied_hull != 1.0f || applied_eyes != 1.0f) send_movement_pair(applied_hull, applied_eyes);
+}
+
+void on_link_move(LinkReader& r) {
+    if (split_role() != split_screen) return;
+    const float hull = r.f32();
+    const float eyes = r.f32();
+    if (!r.ok() || !std::isfinite(hull) || !std::isfinite(eyes)) return;
+    if (hull < min_model_scale || hull > max_model_scale || eyes < min_model_scale || eyes > max_model_scale) return;
+    apply_movement_copy(movements[1], hull, eyes);
+}
+
+void drop_remote_movement() {
+    apply_movement_copy(movements[1], 1.0f, 1.0f);
+}
+
+void register_models_bridge() {
+    static bool registered = false;
+    if (registered) return;
+    registered = true;
+    split_bridge_on("move", on_link_move);
+    split_bridge_snapshot(send_movement_snapshot);
+    split_bridge_on_drop(drop_remote_movement);
+}
+
 // Sets the movement copies to the game's values times the scales (1 = the game's own).
 void apply_movement(float hull, float eyes) {
-    for (Movement& m : movements) {
-        if (!m.base) continue;
-        float* object = reinterpret_cast<float*>(m.base + m.rva);
-        void* vtable = nullptr;
-        if (!read_floats(object, reinterpret_cast<float*>(&vtable), 1) || vtable != m.base + m.vtable_rva) continue; // not constructed (or not ours)
-        if (!m.saved) {
-            if (hull == 1.0f && eyes == 1.0f) continue;
-            if (!read_floats(object, m.original, 29)) continue;
-            m.saved = true;
-        }
-        float values[29];
-        std::memcpy(values, m.original, sizeof(values));
-        for (int i = hull_first; i <= hull_last; ++i) values[i] *= hull;
-        for (int i = eyes_first; i <= eyes_last; ++i) values[i] *= eyes;
-        write_floats(object + hull_first, values + hull_first, eyes_last - hull_first + 1);
+    for (Movement& m : movements) apply_movement_copy(m, hull, eyes);
+    applied_hull = hull;
+    applied_eyes = eyes;
+    if (split_role() == split_world && (hull != last_sent_hull || eyes != last_sent_eyes)) {
+        last_sent_hull = hull;
+        last_sent_eyes = eyes;
+        send_movement_pair(hull, eyes);
     }
 }
 
@@ -419,7 +469,7 @@ void scale_player_eyes(const Scaled& r, float factor) {
 
 // Just before the game saves: kept entries of this level note where their entities are now.
 void refresh_kept_positions() {
-    if (!kept_store || GetCurrentThreadId() != model_thread || !level_running()) return;
+    if (!kept_store || GetCurrentThreadId() != model_thread || !world_level_running()) return;
     std::vector<KeptScale> entries = read_kept();
     bool changed = false;
     for (auto& k : entries) {
@@ -474,13 +524,14 @@ bool install_save_guard(HMODULE engine) {
 
 // The entity if it is a CBaseAnimating and its model can be read now.
 const void* animating(std::uint32_t ref) {
-    if (!models_available() || GetCurrentThreadId() != model_thread || !level_running()) return nullptr;
+    if (!models_available() || GetCurrentThreadId() != model_thread || !world_level_running()) return nullptr;
     const void* e = entity_from_ref(ref);
     return e && rtti_derives_from(e, animating_type) ? e : nullptr;
 }
 }
 
 bool init_models(void* vampire, const char* profile, unsigned long main_thread) {
+    register_models_bridge();
     get_model_ptr = nullptr;
     get_bone_position = nullptr;
     model_thread = main_thread;
@@ -496,6 +547,7 @@ bool init_models(void* vampire, const char* profile, unsigned long main_thread) 
     get_bone_position = reinterpret_cast<GetBonePositionFn>(bone);
     // The options (b0.5.38): each part works only where its code matched.
     scaled.clear();
+    applied_hull = applied_eyes = last_sent_hull = last_sent_eyes = 1.0f;
     server_base = base;
     movements[0] = Movement();
     movements[0].base = base;
@@ -522,6 +574,7 @@ unsigned scale_parts_available() {
 bool models_available() { return get_model_ptr && get_bone_position; }
 
 bool install_model_scale_drawing(void* client_dll, const char** reason) {
+    register_models_bridge();
     if (reason) *reason = "";
     if (!client_dll) { if (reason) *reason = "client.dll is not loaded"; return false; }
     auto* site = static_cast<unsigned char*>(client_dll) + rva_build_call - build_call_at;
@@ -598,7 +651,7 @@ bool bone_position(std::uint32_t ref, const char* bone, float (&origin)[3], floa
 }
 
 bool entity_box(std::uint32_t ref, float (&mins)[3], float (&maxs)[3]) {
-    if (GetCurrentThreadId() != model_thread || !level_running()) return false;
+    if (GetCurrentThreadId() != model_thread || !world_level_running()) return false;
     const void* e = entity_from_ref(ref);
     return e && read_floats(at(e, box_mins), mins, 3) && read_floats(at(e, box_maxs), maxs, 3);
 }
@@ -669,7 +722,7 @@ bool set_model_scale(std::uint32_t ref, float scale, unsigned parts) {
 }
 
 void models_tick() {
-    if (GetCurrentThreadId() != model_thread || !level_running()) return;
+    if (GetCurrentThreadId() != model_thread || !world_level_running()) return;
     if (reapply_pending) {
         // Kept scales of this map's entities and the player's, once the level runs (b0.5.39).
         reapply_pending = false;
@@ -748,7 +801,7 @@ void models_tick() {
 }
 
 void models_entity_removed(std::uint32_t handle) {
-    if (!kept_store || GetCurrentThreadId() != model_thread || !level_running()) return;
+    if (!kept_store || GetCurrentThreadId() != model_thread || !world_level_running()) return;
     const int index = static_cast<int>(handle & 0x1fff);
     if (index <= 1) return;
     // Its kept entry would match another entity of its kind after a load.
@@ -765,6 +818,14 @@ void models_level_changed() {
     apply_movement(1.0f, 1.0f); // the game's own movement values (for a player BLSE had scaled)
     reapply_pending = kept_store != nullptr;
 }
+
+#ifdef BLSE_OFFLINE_TESTS
+void models_test_reset_move_state() {
+    register_models_bridge();
+    applied_hull = applied_eyes = last_sent_hull = last_sent_eyes = 1.0f;
+}
+void models_test_send_move(float hull, float eyes) { apply_movement(hull, eyes); }
+#endif
 
 void set_models_store(SaveStore* store) { kept_store = store; }
 

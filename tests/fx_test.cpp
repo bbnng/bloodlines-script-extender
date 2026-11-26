@@ -395,6 +395,60 @@ void overlays() {
     CHECK(l.remove(1, "a", &removed) && removed.material == "effects/Obfuscate_overlay");
     CHECK(!l.remove(1, "a"));
     CHECK(l.ids(2).size() == 1 && l.ids(1).empty());
+    // 0.7.2: remove_from_link only removes link-origin overlays.
+    ScreenOverlay loc = o; loc.owner = 2; loc.id = "local"; loc.from_link = false;
+    ScreenOverlay lnk = o; lnk.owner = 2; lnk.id = "remote"; lnk.from_link = true;
+    CHECK(l.set(loc) == OverlayResult::ok && l.set(lnk) == OverlayResult::ok);
+    auto dropped = l.remove_from_link();
+    CHECK(dropped.size() == 1 && dropped[0].id == "remote");
+    CHECK(l.find(2, "local") != nullptr && l.find(2, "remote") == nullptr);
+}
+
+void split_link_records() {
+    struct ResolvedFake : Fake {
+        bool last_resolved = false;
+        int last_index = 0;
+        int last_point = -1;
+        FxMake make(FxRecord& r) override {
+            last_resolved = r.resolved;
+            last_index = r.client_index;
+            last_point = r.point;
+            return Fake::make(r);
+        }
+    } b;
+    FxManager m(b);
+    // Resolved link record passes resolved index & bone point to backend without server lookup.
+    CHECK(m.start_from_link(10, "e1", "fire", entity(7, FxAttach::bone, "Bip01 Head"), FxOptions(), true, 7, 14) == FxResult::ok);
+    CHECK(b.last_resolved && b.last_index == 7 && b.last_point == 14);
+    CHECK(b.count("make e1") == 1);
+    // Identical link start is ignored (no restart, no kill), but refreshes lifetime on an existing link record.
+    FxOptions timed; timed.life = 2.0f;
+    CHECK(m.start_from_link(10, "e_life", "fire", entity(7, FxAttach::bone, "Bip01 Head"), timed, true, 7, 14) == FxResult::ok);
+    m.tick(0.75f); m.tick(0.75f); // 1.5s elapsed (dt > 1.0 is treated as a hitch)
+    FxStateInfo life_info;
+    CHECK(m.state(10, "e_life", life_info) && life_info.age > 1.4f);
+    CHECK(m.start_from_link(10, "e_life", "fire", entity(7, FxAttach::bone, "Bip01 Head"), timed, true, 7, 14) == FxResult::ok);
+    CHECK(b.count("make e_life") == 1 && !b.called("kill e_life"));
+    CHECK(m.state(10, "e_life", life_info) && life_info.age == 0.0f);
+    m.tick(0.75f); m.tick(0.75f); // 1.5s after refresh < 2.0s life: still alive (would have expired at 3.0s without the refresh)
+    CHECK(m.state(10, "e_life", life_info));
+    m.tick(0.6f); // 2.1s after refresh: now expires
+    CHECK(!m.state(10, "e_life", life_info));
+
+    CHECK(m.start_from_link(10, "e1", "fire", entity(7, FxAttach::bone, "Bip01 Head"), FxOptions(), true, 7, 14) == FxResult::ok);
+    CHECK(b.count("make e1") == 1 && !b.called("kill e1"));
+    // Different options or definition on link start still replaces.
+    FxOptions o; o.alpha = 0.5f; o.alpha_set = true;
+    CHECK(m.start_from_link(10, "e1", "fire", entity(7, FxAttach::bone, "Bip01 Head"), o, true, 7, 14) == FxResult::ok);
+    CHECK(b.count("make e1") == 2 && b.called("kill e1"));
+    // Local identical start still replaces (single player / local unchanged).
+    CHECK(m.start(20, "loc", "fire", world(1, 2, 3), FxOptions()) == FxResult::ok);
+    CHECK(m.start(20, "loc", "fire", world(1, 2, 3), FxOptions()) == FxResult::ok);
+    CHECK(b.count("make loc") == 2 && b.called("kill loc"));
+    // remove_from_link removes only link records, keeping local ones.
+    m.remove_from_link();
+    FxStateInfo info;
+    CHECK(!m.state(10, "e1", info) && m.state(20, "loc", info));
 }
 }
 
@@ -406,6 +460,7 @@ int main() {
     screen_effects_across_levels();
     restart_and_options();
     overlays();
+    split_link_records();
     if (failures) { std::printf("fx tests: %d failure(s)\n", failures); return 1; }
     std::puts("Effects tests passed");
     return 0;

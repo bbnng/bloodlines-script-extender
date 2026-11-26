@@ -14,6 +14,7 @@
 #include "models.h"
 #include "module_check.h"
 #include "save_store.h"
+#include "split_link.h"
 #include "blse_api.h"
 #include <algorithm>
 #include <cctype>
@@ -528,7 +529,7 @@ std::string refused_key(const std::string& model, bool male) { return lower(mode
 // True when the slot cannot be put on now (`error` says why).
 bool refuse_before_fill(const Slot& s, std::string& error) {
     void* p = player();
-    if (!p || !level_running() || in_beast_form(p)) return false; // applied later; checked then
+    if (!p || !world_level_running() || in_beast_form(p)) return false; // applied later; checked then
     const bool male = is_male(p);
     const std::string target = model_for_slot(s, clan_of(p), male);
     if (target.empty()) { error = male ? "it has no male model for this clan" : "it has no female model for this clan"; return true; }
@@ -613,8 +614,12 @@ void model_applied(void* p, const std::string& path) {
 
 // Sets the slot's model on the player now. False with `error` (the slot is left as it is).
 bool apply_now(std::string& error) {
+    if (split_refuse_world_feature("outfits", "kept by the world process of the split; cannot be changed here")) {
+        error = "outfits belong to the world process of the split";
+        return false;
+    }
     void* p = player();
-    if (!p || !level_running()) { apply_pending = true; return true; }
+    if (!p || !world_level_running()) { apply_pending = true; return true; }
     if (in_beast_form(p)) { apply_pending = true; return true; }
     const bool male = is_male(p);
     const std::string target = slot_model_for(clan_of(p), male);
@@ -651,7 +656,7 @@ bool apply_now(std::string& error) {
 // The game's own model again (the slot must already be empty).
 void restore_game_model() {
     void* p = player();
-    if (!p || !level_running() || in_beast_form(p)) {
+    if (!p || !world_level_running() || in_beast_form(p)) {
         restore_pending = true;
         InterlockedExchange(&restore_guard, restore_name.empty() ? 0 : 1); // see hook_body
         return;
@@ -839,7 +844,7 @@ void set_outfits_store(SaveStore* s) { store = s; }
 bool outfits_available() { return available; }
 
 void outfits_tick() {
-    if (!available || !on_main() || !level_running()) return;
+    if (!available || !on_main() || !world_level_running()) return;
     try {
         if (reload_pending) {
             reload_pending = false;
@@ -1069,7 +1074,7 @@ int register_outfit(Owner owner, const OutfitDef& def, std::string* error) {
         }
     }
     // A changed definition of the worn outfit is shown at once.
-    if (worn && on_main() && slot.kind == Kind::outfit && slot.id == d.id && level_running()) {
+    if (worn && on_main() && slot.kind == Kind::outfit && slot.id == d.id && world_level_running()) {
         for (const auto& m : applied_materials) remove_entity_material(1, m.c_str());
         applied_materials.clear();
         std::string ignored;
@@ -1141,6 +1146,10 @@ bool find_outfit(const char* id, OutfitDef& out) {
 }
 
 int wear_outfit(const char* id, std::string* error) {
+    if (split_refuse_world_feature("outfits", "kept by the world process of the split; cannot be changed here")) {
+        if (error) *error = "outfits belong to the world process of the split";
+        return 0;
+    }
     OutfitDef d;
     if (!find_outfit(id, d)) {
         if (checked && !available) { if (error) *error = "not available for this game build"; return -1; }
@@ -1150,7 +1159,7 @@ int wear_outfit(const char* id, std::string* error) {
     if (slot.kind == Kind::outfit && slot.id == d.id) {
         // Already worn: put it on again if the player does not show it (e.g. something set another
         // model past the hook), else nothing to do.
-        void* p = on_main() && level_running() ? player() : nullptr;
+        void* p = on_main() && world_level_running() ? player() : nullptr;
         if (!p || in_beast_form(p) || (!applied_model.empty() && same_model(current_model(p), applied_model))) return 1;
         std::string why;
         if (apply_now(why)) return 1;
@@ -1164,6 +1173,7 @@ int wear_outfit(const char* id, std::string* error) {
 }
 
 bool take_off_outfit() {
+    if (split_refuse_world_feature("outfits", "kept by the world process of the split; cannot be changed here")) return false;
     if (!on_main() || slot.kind == Kind::none) return false;
     empty_slot("remove");
     return true;
@@ -1172,6 +1182,10 @@ bool take_off_outfit() {
 std::string worn_outfit() { return slot.kind == Kind::outfit ? slot.id : std::string(); }
 
 int set_player_model(const char* model, unsigned options, std::string* error) {
+    if (split_refuse_world_feature("outfits", "kept by the world process of the split; cannot be changed here")) {
+        if (error) *error = "outfits belong to the world process of the split";
+        return 0;
+    }
     if (!model || !*model) {
         if (checked && !available) { if (error) *error = "not available for this game build"; return -1; }
         if (slot.kind != Kind::model) return 1;

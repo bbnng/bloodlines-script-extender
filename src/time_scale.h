@@ -36,6 +36,9 @@ private:
 };
 // The value written to host_timescale ("0.01", "0.3", "2"). Exposed for tests.
 std::string format_time_scale(float scale);
+// 0.7.2 split bridge helpers (pure, for tests).
+float combined_time_scale(float own, float remote);
+bool time_scale_is_active(bool own_active, float remote);
 
 // Once per engine start: watches level ends; requests from before are dropped (the engine starts at 1).
 void init_time_scale(MessageBus& bus, DWORD main_thread, void (*log)(const char*));

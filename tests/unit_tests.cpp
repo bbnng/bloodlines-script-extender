@@ -58,6 +58,8 @@
 #include "shared_db.h"
 #include "damage.h"
 #include "appearance.h"
+#include "split_link.h"
+#include "split_bridge.h"
 #include "chargen.h"
 #include "menu_sounds.h"
 #include "draw_callbacks.h"
@@ -6462,6 +6464,1180 @@ void test_scenes() {
     }
 }
 
+static void test_split_gates() {
+    SECTION("split gates: world_level_running, entity fence and wrong-process refusals (0.7.2)");
+    // Role 0 (single player): world_level_running() matches level_running() in every state.
+    split_set_role_for_tests(split_none, false);
+    set_client_level_running(false);
+    for (bool active : {false, true}) {
+        for (bool inside : {false, true}) {
+            set_level_state_for_tests(active, inside);
+            CHECK(world_level_running() == level_running());
+            CHECK(world_level_running() == (active && !inside));
+        }
+    }
+    // Role 2 (window process) showing the world's level with no local server level:
+    // level_running() is true (client-side features), world_level_running() is false (server-side).
+    split_set_role_for_tests(split_screen, true);
+    set_level_state_for_tests(false, false);
+    set_client_level_running(true);
+    CHECK(level_running() && !world_level_running());
+    {
+        std::string err;
+        const float origin[3] = {0, 0, 0};
+        const std::uint32_t h = spawn_entity("prop_physics", origin, 0.0f, {}, err);
+        CHECK(h == no_entity && err.find("not now") != std::string::npos);
+    }
+    // Entity lookups return null in linked role 2 even with a populated entity list.
+    {
+        static FakeEntity player;
+        std::memset(fake_list, 0, sizeof(fake_list));
+        put_entity(1, 3, &player, "player", "hero");
+        set_entity_list(&fake_list_global);
+        CHECK(entity_by_index(1) == nullptr);
+        CHECK(entity_from_handle(handle_of(1, 3)) == nullptr);
+        CHECK(find_entity_by_name("hero") == nullptr);
+        // Unlinked role 2 (fallback) and role 0 see entities as usual.
+        split_set_role_for_tests(split_screen, false);
+        CHECK(entity_by_index(1) == &player);
+        CHECK(entity_from_handle(handle_of(1, 3)) == &player);
+        CHECK(find_entity_by_name("hero") == &player);
+        split_set_role_for_tests(split_none, false);
+        CHECK(entity_by_index(1) == &player);
+        set_entity_list(nullptr);
+    }
+    // Saved data & outfits refused in linked role 2; accepted in role 0 and unlinked role 2.
+    {
+        struct MemStore : SaveStore {
+            std::map<std::string, std::string> values;
+            bool set(const char* k, const void* d, std::size_t n) override { if (!d) values.erase(k); else values[k].assign(static_cast<const char*>(d), n); return true; }
+            bool get(const char* k, std::string& o) override { auto i = values.find(k); if (i == values.end()) return false; o = i->second; return true; }
+            bool set_reserved(const char* k, const void* d, std::size_t n) override { return set(k, d, n); }
+            bool get_reserved(const char* k, std::string& o) override { return get(k, o); }
+        } store;
+        set_shared_db_store(&store, GetCurrentThreadId());
+        Json v = Json::make(Json::integer); v.i = 42;
+        split_set_role_for_tests(split_none, false);
+        CHECK(db_set("p1.val", &v));
+        Json got;
+        CHECK(db_get("p1.val", got) && got.i == 42);
+        split_set_role_for_tests(split_screen, true);
+        CHECK(!db_set("p1.val", &v));
+        CHECK(!db_get("p1.val", got));
+        std::vector<std::string> keys;
+        CHECK(!db_keys("p1", keys));
+        std::string why;
+        CHECK(wear_outfit("any", &why) == 0 && why.find("world process") != std::string::npos);
+        CHECK(!take_off_outfit());
+        CHECK(set_player_model("models/test.mdl", 0, &why) == 0 && why.find("world process") != std::string::npos);
+        split_set_role_for_tests(split_screen, false);
+        CHECK(db_get("p1.val", got) && got.i == 42);
+        set_shared_db_store(nullptr, 0);
+    }
+    // Role 1 (world): HUD overlay, scenes and menu_block refused; role 0 accepted.
+    {
+        fake::reset();
+        py::Api api = fake::api();
+        MessageBus bus;
+        PythonModule mod(api, bus, {"0.7.2", nullptr}, capture);
+        CHECK(mod.install());
+        HudOverlay ph;
+        mod.set_hud(&ph);
+        split_set_role_for_tests(split_world, true);
+        Object* r = fake::call("hud_set", {fake::str("a"), fake::str("hi"), fake::integer(0), fake::integer(0)});
+        CHECK(as_int(r) == 0 && ph.elements().empty() && !fake::error); py::decref(r);
+        r = fake::call("hud_box", {fake::str("b"), fake::integer(0), fake::integer(0), fake::real(0.1), fake::real(0.1)});
+        CHECK(as_int(r) == 0 && ph.elements().empty() && !fake::error); py::decref(r);
+        r = fake::call("hud_cursor", {fake::integer(1)});
+        CHECK(as_int(r) == 0 && !fake::error); py::decref(r);
+        CHECK(scene_set(1, "s", 0, 0, 0.2f, 0.2f) == SceneResult::unavailable);
+        CHECK(!menu_block(1, "inventory", true));
+        // Role 0: accepted as today.
+        split_set_role_for_tests(split_none, false);
+        r = fake::call("hud_set", {fake::str("a"), fake::str("hi"), fake::integer(0), fake::integer(0)});
+        CHECK(as_int(r) == 1 && ph.elements().size() == 1); py::decref(r);
+        CHECK(menu_block(1, "inventory", true));
+        menu_unblock_owner(1);
+        mod.set_hud(nullptr);
+        fake::reset();
+    }
+    // Clean up global test state.
+    set_level_state_for_tests(false, false);
+    set_client_level_running(false);
+    split_set_role_for_tests(split_none, false);
+}
+
+static void test_split_bridge() {
+    SECTION("split bridge core: codec, dedupe, owners, mirrored scope and bus (0.7.2)");
+    // Binary codec round trip of every type.
+    {
+        LinkWriter w;
+        const float vin[3] = {1.5f, -2.25f, 300.0f};
+        w.u8(0xABu);
+        w.u16(0x1234u);
+        w.i16(-12345);
+        w.u32(0xDEADBEEFu);
+        w.i32(-987654321);
+        w.f32(3.25f);
+        w.str("hello world");
+        w.str(static_cast<const char*>(nullptr));
+        w.vec3(vin);
+        CHECK(w.ok());
+        LinkReader r(w.data().data(), w.data().size());
+        CHECK(r.ok());
+        CHECK(r.u8() == 0xABu);
+        CHECK(r.u16() == 0x1234u);
+        CHECK(r.i16() == -12345);
+        CHECK(r.u32() == 0xDEADBEEFu);
+        CHECK(r.i32() == -987654321);
+        CHECK(r.f32() == 3.25f);
+        CHECK(r.str() == "hello world");
+        CHECK(r.str().empty());
+        float vout[3] = {};
+        r.vec3(vout);
+        CHECK(r.ok() && r.at_end());
+        CHECK(vout[0] == 1.5f && vout[1] == -2.25f && vout[2] == 300.0f);
+        // Overrun marks reader !ok().
+        CHECK(r.u8() == 0 && !r.ok());
+        // Truncated string length marks !ok().
+        std::string bad = w.data();
+        bad.resize(3); // version + 2 bytes, short for full payload
+        LinkReader rt(bad.data(), bad.size());
+        CHECK(rt.ok());
+        (void)rt.u32();
+        CHECK(!rt.ok());
+        // Wrong version byte or empty payload -> !ok().
+        const char bad_ver[2] = {2, 0};
+        CHECK(!LinkReader(bad_ver, 2).ok());
+        CHECK(!LinkReader("", 0).ok());
+        // Overlong string -> !writer.ok().
+        LinkWriter wlong;
+        wlong.str(std::string(70000, 'a'));
+        CHECK(!wlong.ok());
+    }
+    // OneShotDedupe: same side never drops; other side within 1 s drops once; after 1 s keeps; ring wrap.
+    {
+        OneShotDedupe d;
+        const std::uint64_t k1 = fnv1a_f32_100(fnv1a_str(fnv1a_begin(), "sound.wav"), 0.751f);
+        const std::uint64_t k1_near = fnv1a_f32_100(fnv1a_str(fnv1a_begin(), "sound.wav"), 0.754f);
+        CHECK(k1 == k1_near); // rounded to 1/100
+        CHECK(!d.drop(k1, 10.0, false));
+        CHECK(!d.drop(k1, 10.2, false)); // same side never drops
+        CHECK(d.drop(k1, 10.5, true));   // other side within 1 s drops once (consumes 10.0)
+        CHECK(d.drop(k1, 10.6, true));   // consumes 10.2
+        CHECK(!d.drop(k1, 10.7, true));  // nothing left to consume
+        CHECK(!d.drop(k1, 12.0, false)); // > 1 s later: kept
+        // Ring wrap (> 64 entries) evicts old entry.
+        d.clear();
+        CHECK(!d.drop(999, 100.0, false));
+        for (std::uint64_t i = 1; i <= OneShotDedupe::capacity; ++i) CHECK(!d.drop(1000 + i, 100.1, false));
+        CHECK(!d.drop(999, 100.2, true)); // 999 was evicted
+    }
+    // RemoteOwners: python, known local plugin, unknown synthetic distinct and reserved.
+    {
+        RemoteOwners ro;
+        auto lookup = [](const char* n) -> Owner { return n && !_stricmp(n, "known_mod") ? static_cast<Owner>(42) : static_cast<Owner>(0); };
+        CHECK(ro.owner_for("python", lookup) == python_owner);
+        CHECK(ro.owner_for("known_mod", lookup) == 42);
+        const Owner syn_a = ro.owner_for("alpha", lookup);
+        const Owner syn_b = ro.owner_for("beta", lookup);
+        CHECK(syn_a != 0 && syn_a != internal_owner && syn_a != python_owner);
+        CHECK(syn_b != 0 && syn_b != internal_owner && syn_b != python_owner);
+        CHECK(syn_a != syn_b);
+        CHECK(ro.owner_for("alpha", lookup) == syn_a); // stable
+        auto name_lookup = [](Owner o) -> const char* { return o == 42 ? "known_mod" : nullptr; };
+        CHECK(RemoteOwners::name_of(python_owner, name_lookup) == "python");
+        CHECK(RemoteOwners::name_of(42, name_lookup) == "known_mod");
+        CHECK(RemoteOwners::name_of(99, name_lookup).empty());
+    }
+    // split_mirrored_topic and MirroredScope nesting.
+    {
+        CHECK(split_mirrored_topic(BLSE_MSG_POST_LOAD));
+        CHECK(split_mirrored_topic(BLSE_MSG_ENGINE_RESTART));
+        CHECK(split_mirrored_topic(BLSE_MSG_LEVEL_INIT));
+        CHECK(split_mirrored_topic(BLSE_MSG_LEVEL_SHUTDOWN));
+        CHECK(!split_mirrored_topic(BLSE_MSG_GAME_FRAME));
+        CHECK(!split_mirrored_topic(BLSE_MSG_DAMAGE));
+        CHECK(!split_mirrored_topic("custom.topic"));
+        CHECK(!split_mirrored());
+        {
+            MirroredScope outer;
+            CHECK(split_mirrored());
+            {
+                MirroredScope inner;
+                CHECK(split_mirrored());
+            }
+            CHECK(split_mirrored());
+        }
+        CHECK(!split_mirrored());
+    }
+    // MessageBus::revision, external_subscriber_count, and mirrored publish scope.
+    {
+        MessageBus bus;
+        CHECK(bus.revision() == 0);
+        bool seen_mirrored = false, seen_local = true;
+        auto cb_m = [](const char*, const void*, std::size_t, void* u) { *static_cast<bool*>(u) = split_mirrored(); };
+        const Subscription s_int = bus.subscribe(internal_owner, BLSE_MSG_KEY_DOWN, cb_m, &seen_local);
+        CHECK(bus.revision() == 1);
+        CHECK(bus.subscriber_count(BLSE_MSG_KEY_DOWN) == 1 && bus.external_subscriber_count(BLSE_MSG_KEY_DOWN) == 0);
+        const Subscription s_ext = bus.subscribe(5, BLSE_MSG_KEY_DOWN, cb_m, &seen_local);
+        CHECK(bus.revision() == 2);
+        CHECK(bus.subscriber_count(BLSE_MSG_KEY_DOWN) == 2 && bus.external_subscriber_count(BLSE_MSG_KEY_DOWN) == 1);
+        bus.publish(BLSE_MSG_KEY_DOWN, "F5", 2);
+        CHECK(!seen_local);
+        const Subscription s_li = bus.subscribe(5, BLSE_MSG_LEVEL_INIT, cb_m, &seen_mirrored);
+        bus.publish(BLSE_MSG_LEVEL_INIT, "sm_hub_1", 8);
+        CHECK(seen_mirrored && !split_mirrored());
+        CHECK(bus.unsubscribe(5, s_ext) && bus.revision() == 4);
+        CHECK(bus.external_subscriber_count(BLSE_MSG_KEY_DOWN) == 0);
+        bus.remove_owner(5);
+        CHECK(bus.revision() == 5);
+        bus.remove_owner(5); // nothing removed -> revision unchanged
+        CHECK(bus.revision() == 5);
+        (void)s_int;
+        (void)s_li;
+    }
+    // Deferred Python delivery preserves split_mirrored() from when it was queued.
+    {
+        fake::reset();
+        py::Api api = fake::api();
+        MessageBus bus;
+        PythonModule mod(api, bus, {"0.7.2", nullptr}, capture);
+        CHECK(mod.install());
+        std::vector<bool> observed;
+        Object* cb = fake::func([&](Object*) -> Object* {
+            observed.push_back(split_mirrored());
+            py::incref(&fake::none_obj);
+            return &fake::none_obj;
+        });
+        Object* tok = fake::call("subscribe", {fake::str("custom.def"), cb});
+        CHECK(as_int(tok) > 0); py::decref(tok);
+        {
+            InternalsScope in;
+            {
+                MirroredScope ms;
+                bus.publish("custom.def", "a", 1);
+            }
+            bus.publish("custom.def", "b", 1);
+        }
+        CHECK(observed.empty() && mod.deferred_count() == 2);
+        mod.flush_deferred();
+        CHECK(observed.size() == 2 && observed[0] == true && observed[1] == false);
+        CHECK(!split_mirrored());
+        fake::reset();
+    }
+    CHECK(std::strcmp(BLSE_MSG_SPLIT_LINK, "blse.split_link") == 0);
+    // link poll transitions handle drop without draining stale incoming, and fast 1->0->1 reconnects.
+    {
+        bool last_linked = false;
+        std::uint64_t last_gen = 0;
+        // Idle disconnected: nothing happens.
+        auto a = split_link_poll_step(last_linked, last_gen, false, 0);
+        CHECK(!a.fire_down && !a.fire_up && !a.take_incoming && !last_linked);
+        // First connect (gen 1): fire_up + take_incoming.
+        a = split_link_poll_step(last_linked, last_gen, true, 1);
+        CHECK(!a.fire_down && a.fire_up && a.take_incoming && last_linked && last_gen == 1);
+        // Steady connected (same gen): take_incoming only.
+        a = split_link_poll_step(last_linked, last_gen, true, 1);
+        CHECK(!a.fire_down && !a.fire_up && a.take_incoming && last_linked && last_gen == 1);
+        // Fast 1->0->1 reconnect between polls (gen 2): fire_down, then fire_up, then take new incoming.
+        a = split_link_poll_step(last_linked, last_gen, true, 2);
+        CHECK(a.fire_down && a.fire_up && a.take_incoming && last_linked && last_gen == 2);
+        // Drop (1->0): fire_down only, NEVER take stale incoming.
+        a = split_link_poll_step(last_linked, last_gen, false, 2);
+        CHECK(a.fire_down && !a.fire_up && !a.take_incoming && !last_linked);
+        // Reconnect after drop (gen 3): fire_up + take_incoming.
+        a = split_link_poll_step(last_linked, last_gen, true, 3);
+        CHECK(!a.fire_down && a.fire_up && a.take_incoming && last_linked && last_gen == 3);
+    }
+}
+
+static void test_split_appearance() {
+    SECTION("split appearance and player scale bridge (0.7.2)");
+    // encode_look / decode_look round trip.
+    {
+        LinkLook in;
+        in.index = 7;
+        BoneMod bm;
+        bm.scale[0] = 2.0f; bm.scale[1] = 1.5f; bm.scale[2] = 0.5f;
+        bm.offset[0] = 1.0f; bm.offset[1] = -2.0f; bm.offset[2] = 3.5f;
+        bm.angles[0] = 10.0f; bm.angles[1] = -20.0f; bm.angles[2] = 30.0f;
+        bm.options = bone_alone;
+        in.bones.push_back({"Bip01 Head", bm});
+        in.materials.emplace_back("models/character/body", "");
+        in.materials.emplace_back("models/character/coat", "models/character/coat_alt");
+        in.alpha = 120;
+        LinkWriter w;
+        encode_look(w, in);
+        CHECK(w.ok());
+        LinkReader r(w.data().data(), w.data().size());
+        LinkLook out;
+        CHECK(decode_look(r, out) && r.at_end());
+        CHECK(out.index == 7 && out.bones.size() == 1 && out.materials.size() == 2 && out.alpha == 120);
+        CHECK(out.bones[0].name == "Bip01 Head" && out.bones[0].mod.scale[0] == 2.0f && (out.bones[0].mod.options & bone_alone));
+        CHECK(out.materials[0].first == "models/character/body" && out.materials[0].second.empty());
+        CHECK(out.materials[1].second == "models/character/coat_alt");
+        // Empty look = removal.
+        LinkLook empty;
+        empty.index = 7;
+        LinkWriter we;
+        encode_look(we, empty);
+        LinkReader re(we.data().data(), we.data().size());
+        LinkLook empty_out;
+        CHECK(decode_look(re, empty_out) && empty_out.index == 7 && empty_out.empty());
+        // More than max_studio_bones refused.
+        LinkWriter wbad;
+        wbad.u16(7);
+        wbad.u16(static_cast<std::uint16_t>(max_studio_bones + 1));
+        LinkReader rbad(wbad.data().data(), wbad.data().size());
+        LinkLook bad_out;
+        CHECK(!decode_look(rbad, bad_out));
+        // Invalid alpha refused.
+        LinkWriter walpha;
+        walpha.u16(7); walpha.u16(0); walpha.u16(0); walpha.i16(255);
+        LinkReader ralpha(walpha.data().data(), walpha.data().size());
+        CHECK(!decode_look(ralpha, bad_out));
+    }
+    // Remote look resolved by bone names on a fake studiohdr_t matches local apply_bone_mods.
+    {
+        // Build a minimal 2-bone studiohdr_t: bone 0 "Root" (parent -1), bone 1 "Head" (parent 0).
+        std::vector<unsigned char> hdr(0x400, 0);
+        const int n = 2, table = 0x100;
+        std::memcpy(hdr.data() + 0xf0, &n, 4);
+        std::memcpy(hdr.data() + 0xf4, &table, 4);
+        const char* names[2] = {"Root", "Head"};
+        const int parents[2] = {-1, 0};
+        for (int b = 0; b < 2; ++b) {
+            const int bone_at = table + b * 0xa0;
+            const int name_at = 0x300 + b * 32;
+            const int rel = name_at - bone_at;
+            std::memcpy(hdr.data() + bone_at, &rel, 4);
+            std::memcpy(hdr.data() + bone_at + 4, &parents[b], 4);
+            std::memcpy(hdr.data() + name_at, names[b], std::strlen(names[b]) + 1);
+        }
+        BoneMod bm;
+        bm.scale[0] = bm.scale[1] = bm.scale[2] = 2.0f;
+        bm.offset[2] = 5.0f;
+        LinkLook ll;
+        ll.index = 9;
+        ll.bones.push_back({"head", bm}); // case-insensitive bone match
+        appearance_test_apply_remote_look(ll);
+        CHECK(appearance_test_remote_look_count() == 1);
+        float remote_bones[24] = {
+            1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 10,
+            1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 20,
+        };
+        float local_bones[24];
+        std::memcpy(local_bones, remote_bones, sizeof(remote_bones));
+        const bool rebuilt[2] = {true, true};
+        const BoneMod* mods[2] = {nullptr, &bm};
+        apply_bone_mods(2, parents, rebuilt, mods, local_bones);
+        CHECK(appearance_test_resolve_and_apply_remote(9, hdr.data(), rebuilt, remote_bones));
+        for (int i = 0; i < 24; ++i) CHECK(std::fabs(remote_bones[i] - local_bones[i]) < 1e-5f);
+        appearance_test_drop_remote();
+        CHECK(appearance_test_remote_look_count() == 0);
+    }
+    // Dirty set & move bridge with fake sender; role 0 sends nothing.
+    {
+        static std::vector<std::pair<std::string, std::string>> sent;
+        sent.clear();
+        split_bridge_set_test_sender([](const char* name, const std::string& payload) { sent.emplace_back(name, payload); });
+        // Role 0: no messages.
+        split_set_role_for_tests(split_none, false);
+        models_test_reset_move_state();
+        models_test_send_move(0.5f, 0.5f);
+        LinkLook ll;
+        ll.index = 5;
+        ll.alpha = 100;
+        appearance_test_set_dirty_and_flush(5, ll);
+        CHECK(sent.empty());
+        // Role 1 linked: sends look and move when changed, nothing when unchanged.
+        split_set_role_for_tests(split_world, true);
+        models_test_reset_move_state();
+        models_test_send_move(0.5f, 0.5f);
+        CHECK(sent.size() == 1 && sent[0].first == "move");
+        models_test_send_move(0.5f, 0.5f); // unchanged -> no message
+        CHECK(sent.size() == 1);
+        appearance_test_set_dirty_and_flush(5, ll);
+        CHECK(sent.size() == 2 && sent[1].first == "look");
+        LinkReader rl(sent[1].second.data(), sent[1].second.size());
+        LinkLook decoded;
+        CHECK(decode_look(rl, decoded) && decoded.index == 5 && decoded.alpha == 100);
+        // Clearing sends an empty removal message.
+        LinkLook clear_ll;
+        clear_ll.index = 5;
+        appearance_test_set_dirty_and_flush(5, clear_ll);
+        CHECK(sent.size() == 3 && sent[2].first == "look");
+        LinkReader rc(sent[2].second.data(), sent[2].second.size());
+        LinkLook decoded_clear;
+        CHECK(decode_look(rc, decoded_clear) && decoded_clear.index == 5 && decoded_clear.empty());
+        // Clean up.
+        models_test_send_move(1.0f, 1.0f);
+        split_bridge_set_test_sender(nullptr);
+        split_set_role_for_tests(split_none, false);
+    }
+}
+
+static void test_split_fx() {
+    SECTION("split particle effects and screen overlays bridge (0.7.2)");
+    // FxLinkMessage codec for all 5 ops.
+    {
+        FxLinkMessage in;
+        in.op = fx_op_start;
+        in.owner = "mod.alpha";
+        in.id = "aura";
+        in.definition = "fire_aura";
+        in.place.kind = FxPlaceKind::entity;
+        in.place.position[0] = 1.5f; in.place.position[1] = -2.0f; in.place.position[2] = 3.25f;
+        in.place.angles[0] = 10.0f; in.place.angles[1] = 20.0f; in.place.angles[2] = 30.0f;
+        in.entity_index = 42;
+        in.place.entity = 42;
+        in.place.attach = FxAttach::bone;
+        in.point = 9;
+        in.place.name = "Bip01 Head";
+        in.place.screen = FxScreen::border;
+        in.options.rate = 2.5f; in.options.rate_set = true;
+        in.options.size = 1.5f; in.options.size_set = true;
+        in.options.alpha = 0.75f; in.options.alpha_set = true;
+        in.options.rgb = 0x112233; in.options.color_set = true;
+        in.options.third_person = true;
+        in.options.until_death = true;
+        in.options.life = 12.5f;
+        const std::string bytes = encode_fx_link(in);
+        FxLinkMessage out;
+        CHECK(decode_fx_link(bytes.data(), bytes.size(), out));
+        CHECK(out.op == fx_op_start && out.owner == "mod.alpha" && out.id == "aura" && out.definition == "fire_aura");
+        CHECK(out.place.kind == FxPlaceKind::entity && out.entity_index == 42 && out.point == 9);
+        CHECK(out.place.attach == FxAttach::bone && out.place.name == "Bip01 Head" && out.place.screen == FxScreen::border);
+        CHECK(out.options.rate_set && out.options.rate == 2.5f && out.options.size_set && out.options.size == 1.5f);
+        CHECK(out.options.alpha_set && out.options.alpha == 0.75f && out.options.color_set && out.options.rgb == 0x112233);
+        CHECK(out.options.third_person && out.options.until_death && out.options.life == 12.5f);
+
+        // move op
+        FxLinkMessage mv;
+        mv.op = fx_op_move;
+        mv.owner = "python";
+        mv.id = "w1";
+        mv.place.kind = FxPlaceKind::world;
+        mv.place.position[0] = 100.0f; mv.place.position[1] = 200.0f; mv.place.position[2] = 300.0f;
+        const std::string mv_bytes = encode_fx_link(mv);
+        FxLinkMessage mv_out;
+        CHECK(decode_fx_link(mv_bytes.data(), mv_bytes.size(), mv_out));
+        CHECK(mv_out.op == fx_op_move && mv_out.place.kind == FxPlaceKind::world && mv_out.place.position[0] == 100.0f);
+
+        // options op
+        FxLinkMessage op;
+        op.op = fx_op_options;
+        op.owner = "python";
+        op.id = "w1";
+        op.options.alpha = 0.25f; op.options.alpha_set = true;
+        const std::string op_bytes = encode_fx_link(op);
+        FxLinkMessage op_out;
+        CHECK(decode_fx_link(op_bytes.data(), op_bytes.size(), op_out));
+        CHECK(op_out.op == fx_op_options && op_out.options.alpha_set && op_out.options.alpha == 0.25f);
+
+        // stop op
+        FxLinkMessage st;
+        st.op = fx_op_stop;
+        st.owner = "python";
+        st.id = "w1";
+        st.now = true;
+        const std::string st_bytes = encode_fx_link(st);
+        FxLinkMessage st_out;
+        CHECK(decode_fx_link(st_bytes.data(), st_bytes.size(), st_out));
+        CHECK(st_out.op == fx_op_stop && st_out.now);
+
+        // owner_gone op
+        FxLinkMessage og;
+        og.op = fx_op_owner_gone;
+        og.owner = "mod.alpha";
+        const std::string og_bytes = encode_fx_link(og);
+        FxLinkMessage og_out;
+        CHECK(decode_fx_link(og_bytes.data(), og_bytes.size(), og_out));
+        CHECK(og_out.op == fx_op_owner_gone && og_out.owner == "mod.alpha");
+        CHECK(!decode_fx_link(og_bytes.data(), 1, og_out));
+    }
+
+    // OverlayLinkMessage codec for all 4 ops.
+    {
+        OverlayLinkMessage in;
+        in.op = overlay_op_set;
+        in.owner = "python";
+        in.id = "tint";
+        in.material = "effects/redvision";
+        in.alpha = 0.6f;
+        in.blur = 0.004f;
+        in.expand = 0.1f;
+        in.rgb = 0xAA2211;
+        in.frame = frame_delay;
+        in.order = -5;
+        in.visible = true;
+        const std::string bytes = encode_overlay_link(in);
+        OverlayLinkMessage out;
+        CHECK(decode_overlay_link(bytes.data(), bytes.size(), out));
+        CHECK(out.op == overlay_op_set && out.owner == "python" && out.id == "tint" && out.material == "effects/redvision");
+        CHECK(out.alpha == 0.6f && out.blur == 0.004f && out.expand == 0.1f && out.rgb == 0xAA2211);
+        CHECK(out.frame == frame_delay && out.order == -5 && out.visible);
+
+        OverlayLinkMessage al;
+        al.op = overlay_op_alpha; al.owner = "python"; al.id = "tint"; al.alpha = 0.25f;
+        const std::string al_b = encode_overlay_link(al);
+        CHECK(decode_overlay_link(al_b.data(), al_b.size(), out) && out.op == overlay_op_alpha && out.alpha == 0.25f);
+
+        OverlayLinkMessage rm;
+        rm.op = overlay_op_remove; rm.owner = "python"; rm.id = "tint";
+        const std::string rm_b = encode_overlay_link(rm);
+        CHECK(decode_overlay_link(rm_b.data(), rm_b.size(), out) && out.op == overlay_op_remove && out.id == "tint");
+
+        OverlayLinkMessage og;
+        og.op = overlay_op_owner_gone; og.owner = "mod.beta";
+        const std::string og_b = encode_overlay_link(og);
+        CHECK(decode_overlay_link(og_b.data(), og_b.size(), out) && out.op == overlay_op_owner_gone && out.owner == "mod.beta");
+    }
+
+    // RemoteFxTable operations: start, move, options, stop, owner_gone, list, state.
+    {
+        RemoteFxTable table;
+        FxPlace p;
+        p.kind = FxPlaceKind::entity;
+        p.entity = 7;
+        p.attach = FxAttach::bone;
+        p.name = "Bip01 Head";
+        FxOptions o;
+        o.alpha = 0.8f; o.alpha_set = true; o.until_death = true;
+        CHECK(table.start(11, "mod.a", "e1", "fire", p, 7, 12, 0x1007, o, true) == FxResult::ok);
+        CHECK(table.list(11).size() == 1 && table.list(11)[0] == "e1");
+        FxStateInfo info;
+        CHECK(table.state(11, "e1", info) && info.made && !info.pending && info.definition == "fire" && info.options.until_death);
+        FxPlace p2;
+        p2.kind = FxPlaceKind::world;
+        p2.position[0] = 10.0f; p2.position[1] = 20.0f; p2.position[2] = 30.0f;
+        CHECK(table.move(11, "e1", p2, 0, -1, 0) == FxResult::ok);
+        CHECK(table.state(11, "e1", info) && info.place.kind == FxPlaceKind::world && info.place.position[0] == 10.0f);
+        o.rate = 2.0f; o.rate_set = true;
+        CHECK(table.set_options(11, "e1", o) == FxResult::ok);
+        CHECK(table.state(11, "e1", info) && info.options.rate_set && info.options.rate == 2.0f);
+        CHECK(table.start(22, "mod.b", "e2", "smoke", p2, 0, -1, 0, o, false) == FxResult::ok);
+        CHECK(table.state(22, "e2", info) && !info.made && info.pending);
+        RemoteFxEntry removed;
+        CHECK(table.stop(11, "e1", &removed) && removed.owner_name == "mod.a");
+        CHECK(!table.stop(11, "e1"));
+        auto gone = table.remove_owner(22);
+        CHECK(gone.size() == 1 && gone[0].id == "e2" && table.size() == 0);
+    }
+
+    // Window role 2 screen-place forwarding vs mirrored no-op vs role 0 unchanged.
+    {
+        static std::vector<std::pair<std::string, std::string>> sent;
+        sent.clear();
+        split_bridge_set_test_sender([](const char* name, const std::string& payload) {
+            sent.push_back({name, payload});
+        });
+        FxPlace sc;
+        sc.kind = FxPlaceKind::screen;
+        sc.screen = FxScreen::border;
+        FxOptions o;
+        // Role 0: no bridge message sent.
+        split_set_role_for_tests(split_none, false);
+        (void)fx_start(python_owner, "sp", "fire", sc, o);
+        CHECK(sent.empty());
+        // Role 2 linked, local context: sends fx_screen start, supports fx_list/fx_state/fx_set_options/fx_move, and stops cleanly.
+        MessageBus fx_bus;
+        init_fx(fx_bus, GetCurrentThreadId(), nullptr);
+        split_set_role_for_tests(split_screen, true);
+        CHECK(fx_start(python_owner, "s_loc", "fire", sc, o) == FxResult::ok);
+        CHECK(sent.size() == 1 && sent[0].first == "fx_screen");
+        FxLinkMessage decoded;
+        CHECK(decode_fx_link(sent[0].second.data(), sent[0].second.size(), decoded) && decoded.op == fx_op_start && decoded.place.screen == FxScreen::border);
+        // fx_list and fx_state include window-started screen effects, and fx_set_options updates state.
+        const auto listed = fx_list(python_owner);
+        CHECK(listed.size() == 1 && listed[0] == "s_loc");
+        FxStateInfo sinfo;
+        CHECK(fx_state(python_owner, "s_loc", sinfo) && sinfo.definition == "fire" && sinfo.place.kind == FxPlaceKind::screen && sinfo.place.screen == FxScreen::border);
+        FxOptions o2 = o; o2.alpha = 0.4f; o2.alpha_set = true;
+        CHECK(fx_set_options(python_owner, "s_loc", o2) == FxResult::ok);
+        CHECK(sent.size() == 2 && sent[1].first == "fx_screen");
+        CHECK(fx_state(python_owner, "s_loc", sinfo) && sinfo.options.alpha_set && sinfo.options.alpha == 0.4f);
+        FxPlace sc2 = sc; sc2.screen = FxScreen::center;
+        CHECK(fx_move(python_owner, "s_loc", sc2) == FxResult::ok);
+        CHECK(sent.size() == 3 && sent[2].first == "fx_screen");
+        CHECK(fx_state(python_owner, "s_loc", sinfo) && sinfo.place.screen == FxScreen::center);
+        CHECK(fx_stop(python_owner, "s_loc", true));
+        CHECK(sent.size() == 4 && sent[3].first == "fx_screen");
+        CHECK(decode_fx_link(sent[3].second.data(), sent[3].second.size(), decoded) && decoded.op == fx_op_stop && decoded.now);
+        CHECK(!fx_state(python_owner, "s_loc", sinfo));
+        // snapshot drop keeps window_screen_fx (screen effects survive level changes), while link_down clears it.
+        CHECK(fx_start(python_owner, "s_keep", "fire", sc, o) == FxResult::ok);
+        split_bridge_run_drop_for_tests();
+        CHECK(fx_state(python_owner, "s_keep", sinfo));
+        split_bridge_clear_bus_for_tests();
+        split_bridge_link_changed(false);
+        CHECK(!fx_state(python_owner, "s_keep", sinfo));
+        // Role 2 linked, mirrored context: no-op returning ok, no message sent.
+        const std::size_t before_mir = sent.size();
+        {
+            MirroredScope mirrored;
+            CHECK(fx_start(python_owner, "s_mir", "fire", sc, o) == FxResult::ok);
+            CHECK(sent.size() == before_mir);
+        }
+        split_bridge_set_test_sender(nullptr);
+        split_set_role_for_tests(split_none, false);
+    }
+}
+
+static void test_split_camera_sound_speed_hud() {
+    SECTION("split camera, sound, game speed and HUD hide bridge (0.7.2)");
+    // CameraLinkMessage codec for all 4 ops.
+    {
+        CameraLinkMessage in;
+        in.op = camera_op_view;
+        in.owner = "mod.cam";
+        in.has_origin = true; in.origin[0] = 10.0f; in.origin[1] = -20.5f; in.origin[2] = 64.0f;
+        in.has_angles = true; in.angles[0] = 5.0f; in.angles[1] = 180.0f; in.angles[2] = 0.0f;
+        in.keep_mode = true;
+        const std::string bytes = encode_camera_link(in);
+        CameraLinkMessage out;
+        CHECK(decode_camera_link(bytes.data(), bytes.size(), out));
+        CHECK(out.op == camera_op_view && out.owner == "mod.cam" && out.has_origin && out.has_angles && out.keep_mode);
+        CHECK(out.origin[0] == 10.0f && out.origin[1] == -20.5f && out.angles[1] == 180.0f);
+
+        CameraLinkMessage cl; cl.op = camera_op_clear;
+        const std::string cl_b = encode_camera_link(cl);
+        CHECK(decode_camera_link(cl_b.data(), cl_b.size(), out) && out.op == camera_op_clear);
+
+        CameraLinkMessage og; og.op = camera_op_owner_gone; og.owner = "python";
+        const std::string og_b = encode_camera_link(og);
+        CHECK(decode_camera_link(og_b.data(), og_b.size(), out) && out.op == camera_op_owner_gone && out.owner == "python");
+
+        CameraLinkMessage md; md.op = camera_op_mode; md.third = true;
+        const std::string md_b = encode_camera_link(md);
+        CHECK(decode_camera_link(md_b.data(), md_b.size(), out) && out.op == camera_op_mode && out.third);
+    }
+
+    // SoundLinkMessage codec and dedupe (window own call + world copy within 1 s -> once; 2 s apart -> twice).
+    {
+        SoundLinkMessage in;
+        in.op = sound_op_at;
+        in.owner = "python";
+        in.file = "player/pl_wade2.wav";
+        in.volume = 0.8f;
+        in.pitch = 105;
+        in.attenuation = 0.75f;
+        in.origin[0] = 1.0f; in.origin[1] = 2.0f; in.origin[2] = 3.0f;
+        in.entity_index = 0;
+        const std::string bytes = encode_sound_link(in);
+        SoundLinkMessage out;
+        CHECK(decode_sound_link(bytes.data(), bytes.size(), out));
+        CHECK(out.op == sound_op_at && out.owner == "python" && out.file == "player/pl_wade2.wav");
+        CHECK(out.volume == 0.8f && out.pitch == 105 && out.attenuation == 0.75f && out.origin[2] == 3.0f);
+
+        OneShotDedupe dedupe;
+        const std::uint64_t k = sound_dedupe_key(out);
+        CHECK(!dedupe.drop(k, 10.0, false)); // window own call plays
+        CHECK(dedupe.drop(k, 10.2, true));   // world copy 0.2 s later dropped
+        CHECK(!dedupe.drop(k, 12.2, false)); // 2.0 s later: plays again
+        CHECK(!dedupe.drop(k, 14.5, true));  // 2.3 s later: plays again
+    }
+
+    // combined_time_scale and time_scale_is_active (including speedups > 1.0).
+    {
+        CHECK(combined_time_scale(1.0f, 1.0f) == 1.0f);
+        CHECK(combined_time_scale(0.5f, 1.0f) == 0.5f);
+        CHECK(combined_time_scale(1.0f, 0.3f) == 0.3f);
+        CHECK(combined_time_scale(0.5f, 0.2f) == 0.2f);
+        CHECK(combined_time_scale(2.0f, 1.0f) == 2.0f);
+        CHECK(combined_time_scale(1.0f, 2.0f) == 2.0f);
+        CHECK(combined_time_scale(2.0f, 0.5f) == 0.5f);
+        CHECK(combined_time_scale(2.0f, 3.0f) == 2.0f);
+        CHECK(!time_scale_is_active(false, 1.0f));
+        CHECK(time_scale_is_active(true, 1.0f));
+        CHECK(time_scale_is_active(false, 0.3f));
+        CHECK(time_scale_is_active(false, 2.0f));
+    }
+
+    // world process allows set_player_fov via sound_thread when init_camera never ran.
+    {
+        CHECK(!camera_thread_allows_fov(split_none, 0, 100, 100));
+        CHECK(camera_thread_allows_fov(split_none, 100, 100, 100));
+        CHECK(!camera_thread_allows_fov(split_none, 100, 100, 200));
+        CHECK(camera_thread_allows_fov(split_world, 0, 100, 100));
+        CHECK(!camera_thread_allows_fov(split_world, 0, 100, 200));
+        CHECK(!camera_thread_allows_fov(split_world, 0, 0, 100));
+        CHECK(!camera_thread_allows_fov(split_screen, 0, 100, 100));
+    }
+
+    // HudHides effective state with remote flag, and the window level-end clears remote_hidden.
+    {
+        HudHides h;
+        CHECK(!game_hud_effective_hidden(h, false));
+        CHECK(game_hud_effective_hidden(h, true));
+        h.set(1, true);
+        CHECK(game_hud_effective_hidden(h, false));
+        CHECK(game_hud_effective_hidden(h, true));
+        h.set(1, false);
+        CHECK(!game_hud_effective_hidden(h, false));
+
+        MessageBus hud_bus;
+        init_game_hud(hud_bus, GetCurrentThreadId(), nullptr);
+        split_set_role_for_tests(split_screen, true);
+        {
+            LinkWriter w;
+            w.u8(1u);
+            split_bridge_dispatch("blse.link.hudhide", w.data());
+        }
+        CHECK(game_hud_hidden());
+        hud_bus.publish(BLSE_MSG_LEVEL_SHUTDOWN, "", 0);
+        CHECK(!game_hud_hidden());
+        split_set_role_for_tests(split_none, false);
+    }
+
+    // Role 0 sends nothing; role 1 sends camera, sound (except mirrored), and hudhide.
+    {
+        static std::vector<std::pair<std::string, std::string>> sent;
+        sent.clear();
+        split_bridge_set_test_sender([](const char* name, const std::string& payload) {
+            sent.push_back({name, payload});
+        });
+        MessageBus bus;
+        init_game_hud(bus, GetCurrentThreadId(), nullptr);
+        init_camera(nullptr);
+        init_sound(nullptr);
+        set_level_state_for_tests(true, false);
+
+        // Role 0: no messages sent.
+        split_set_role_for_tests(split_none, false);
+        const float pos[3] = {1.0f, 2.0f, 3.0f};
+        (void)set_camera_view(python_owner, pos, nullptr, false);
+        (void)play_sound("player/pl_wade2.wav", 1.0f, 100, python_owner);
+        CHECK(set_game_hud_hidden(python_owner, true));
+        CHECK(set_game_hud_hidden(python_owner, false));
+        CHECK(sent.empty());
+
+        // Role 1 linked: camera view/clear, sound (non-mirrored vs mirrored), hudhide.
+        split_set_role_for_tests(split_world, true);
+        CHECK(set_camera_view(python_owner, pos, nullptr, true));
+        CHECK(sent.size() == 1 && sent[0].first == "camera");
+        CHECK(camera_view_overridden());
+        clear_camera_view_of(python_owner);
+        CHECK(sent.size() == 2 && sent[1].first == "camera");
+        CHECK(!camera_view_overridden());
+        CHECK(play_sound("player/pl_wade2.wav", 1.0f, 100, python_owner));
+        CHECK(sent.size() == 3 && sent[2].first == "sound");
+        {
+            MirroredScope mirrored;
+            CHECK(play_sound("player/pl_wade2.wav", 1.0f, 100, python_owner));
+            CHECK(sent.size() == 3); // mirrored: returns 1, sends nothing
+        }
+        CHECK(set_game_hud_hidden(python_owner, true));
+        CHECK(sent.size() == 4 && sent[3].first == "hudhide");
+        CHECK(set_game_hud_hidden(python_owner, false));
+        CHECK(sent.size() == 5 && sent[4].first == "hudhide");
+
+        set_level_state_for_tests(false, false);
+        split_bridge_set_test_sender(nullptr);
+        split_set_role_for_tests(split_none, false);
+    }
+}
+
+static void test_split_events_and_commands() {
+    SECTION("split window events, key mirror and console command bridge (0.7.2)");
+    // Interest computation: external subscribers only, internal ignored, mouse_move excluded.
+    {
+        MessageBus bus;
+        const std::uint64_t r0 = bus.revision();
+        auto noop = [](const char*, const void*, std::size_t, void*) {};
+        bus.subscribe(internal_owner, BLSE_MSG_KEY_DOWN, noop, nullptr);
+        bus.subscribe(10, BLSE_MSG_MOUSE_MOVE, noop, nullptr);
+        CHECK(bus.revision() > r0);
+        CHECK(split_compute_interest(bus).empty());
+        const Subscription s1 = bus.subscribe(10, BLSE_MSG_KEY_DOWN, noop, nullptr);
+        const Subscription s2 = bus.subscribe(10, BLSE_MSG_MENU_OPENED, noop, nullptr);
+        const auto list = split_compute_interest(bus);
+        CHECK(list.size() == 2 && list[0] == BLSE_MSG_KEY_DOWN && list[1] == BLSE_MSG_MENU_OPENED);
+        bus.unsubscribe(10, s1);
+        bus.unsubscribe(10, s2);
+        CHECK(split_compute_interest(bus).empty());
+    }
+
+    // Publish tap: called after local subscribers, only for wanted topics (plus key_down/up with publish=0), never in role 0.
+    {
+        static std::vector<std::string> order;
+        static std::vector<std::pair<std::string, std::string>> sent;
+        order.clear();
+        sent.clear();
+        split_bridge_set_test_sender([](const char* name, const std::string& payload) {
+            order.push_back(std::string("tap:") + name);
+            sent.push_back({name, payload});
+        });
+
+        MessageBus bus;
+        bus.subscribe(10, BLSE_MSG_MENU_OPENED, [](const char*, const void*, std::size_t, void*) {
+            order.push_back("local");
+        }, nullptr);
+        bus.set_publish_tap([](const char* topic, const void* payload, std::size_t size) {
+            split_bridge_tap_for_tests(topic, payload, size);
+        });
+
+        // Role 0: tap does nothing.
+        split_set_role_for_tests(split_none, false);
+        split_bridge_set_wanted_for_tests({BLSE_MSG_MENU_OPENED});
+        bus.publish(BLSE_MSG_MENU_OPENED, "inv", 3);
+        CHECK(sent.empty() && order.size() == 1 && order[0] == "local");
+
+        // Role 2 linked: local runs first, then tap forwards menu_opened with publish=1.
+        order.clear();
+        split_set_role_for_tests(split_screen, true);
+        bus.publish(BLSE_MSG_MENU_OPENED, "inv", 3);
+        CHECK(order.size() == 2 && order[0] == "local" && order[1] == "tap:event");
+        CHECK(sent.size() == 1);
+        {
+            LinkReader r(sent[0].second.data(), sent[0].second.size());
+            CHECK(r.str() == BLSE_MSG_MENU_OPENED && r.str() == "inv" && r.u8() == 1 && r.at_end());
+        }
+        // key_down while interest is non-empty (menu_opened only): forwarded with publish=0 for key mirror.
+        const std::string kp = key_payload(key_from_name("F6"), "game");
+        bus.publish(BLSE_MSG_KEY_DOWN, kp.data(), kp.size());
+        CHECK(sent.size() == 2);
+        {
+            LinkReader r(sent[1].second.data(), sent[1].second.size());
+            CHECK(r.str() == BLSE_MSG_KEY_DOWN && r.str() == kp && r.u8() == 0 && r.at_end());
+        }
+        // Unwanted non-key topic (mouse_move): not forwarded.
+        bus.publish(BLSE_MSG_MOUSE_MOVE, "0,0", 3);
+        CHECK(sent.size() == 2);
+
+        // World event handler: updates mirrored key state and publishes inside MirroredScope when publish=1.
+        MessageBus world_bus;
+        static int world_got = 0;
+        static bool world_mirrored = false;
+        world_got = 0;
+        world_mirrored = false;
+        world_bus.subscribe(10, BLSE_MSG_KEY_DOWN, [](const char*, const void*, std::size_t, void*) {
+            ++world_got;
+            world_mirrored = split_mirrored();
+        }, nullptr);
+        split_set_role_for_tests(split_world, true);
+        split_bridge_init(world_bus, nullptr);
+        const int f6 = key_from_name("F6");
+        CHECK(key_state(f6) == 0);
+        // publish=0 updates key_state without publishing on world_bus.
+        {
+            LinkWriter w;
+            w.str(BLSE_MSG_KEY_DOWN); w.str(kp); w.u8(0);
+            split_bridge_dispatch("blse.link.event", w.data());
+        }
+        CHECK(key_state(f6) == 1 && world_got == 0);
+        // publish=1 publishes on world_bus inside MirroredScope.
+        {
+            LinkWriter w;
+            w.str(BLSE_MSG_KEY_DOWN); w.str(kp); w.u8(1);
+            split_bridge_dispatch("blse.link.event", w.data());
+        }
+        CHECK(key_state(f6) == 1 && world_got == 1 && world_mirrored);
+        // key_up clears key_state.
+        {
+            LinkWriter w;
+            w.str(BLSE_MSG_KEY_UP); w.str(kp); w.u8(0);
+            split_bridge_dispatch("blse.link.event", w.data());
+        }
+        CHECK(key_state(f6) == 0);
+
+        split_bridge_clear_bus_for_tests();
+        split_bridge_set_wanted_for_tests({});
+        split_bridge_set_test_sender(nullptr);
+        split_set_role_for_tests(split_none, false);
+    }
+
+    // ConsoleRegistry::run: argument tokenization, print capture, MirroredScope active, line prefixing.
+    {
+        struct FakeConsole : ConsoleEngine {
+            std::string printed;
+            bool contains(const EngineCommand*) override { return true; }
+            bool name_taken(const char*) override { return false; }
+            bool add(EngineCommand*) override { return true; }
+            void arguments(std::vector<const char*>&, const char*&) override {}
+            void print(const char* text) override { if (text) printed += text; }
+        } fake;
+        ConsoleRegistry reg(GetCurrentThreadId(), [](const char*) {});
+        reg.attach(&fake);
+        struct Got { int argc = 0; std::string a1, a2, raw; bool mirrored = false; ConsoleRegistry* reg = nullptr; } got;
+        got.reg = &reg;
+        CHECK(reg.add(10, "sb_test_cmd", "help", [](void* user, const CommandArgs& a) {
+            auto* g = static_cast<Got*>(user);
+            g->argc = a.argc;
+            if (a.argc > 1) g->a1 = a.argv[1];
+            if (a.argc > 2) g->a2 = a.argv[2];
+            g->raw = a.args ? a.args : "";
+            g->mirrored = split_mirrored();
+            g->reg->print("line one\nline two\n");
+        }, &got) == AddCommand::ok);
+        std::string captured;
+        CHECK(reg.run("sb_test_cmd", "alpha \"two words\"", &captured));
+        CHECK(got.argc == 3 && got.a1 == "alpha" && got.a2 == "two words" && got.raw == "alpha \"two words\"");
+        CHECK(got.mirrored);
+        CHECK(captured == "line one\nline two\n");
+        CHECK(split_prefix_world_lines(captured) == "[world] line one\n[world] line two\n");
+        CHECK(!reg.run("no_such_cmd", "", &captured));
+    }
+
+    // key_state in world requests on-demand key mirroring even with zero window-event subscriptions.
+    {
+        static std::vector<std::pair<std::string, std::string>> sent;
+        sent.clear();
+        split_bridge_reset_key_mirror_for_tests();
+        split_bridge_set_wanted_for_tests({});
+        split_bridge_set_test_sender([](const char* name, const std::string& payload) {
+            sent.push_back({name, payload});
+        });
+
+        // Window with empty wanted list and no key_watch: key_down sends nothing (zero traffic).
+        split_set_role_for_tests(split_screen, true);
+        const std::string kp = key_payload(key_from_name("SHIFT"), "game");
+        split_bridge_tap_for_tests(BLSE_MSG_KEY_DOWN, kp.data(), kp.size());
+        CHECK(sent.empty());
+
+        // World calls key_state -> sends key_watch once.
+        split_set_role_for_tests(split_world, true);
+        const int shift = key_from_name("SHIFT");
+        CHECK(key_state(shift) == 0);
+        CHECK(sent.size() == 1 && sent[0].first == "key_watch");
+        CHECK(key_state(shift) == 0);
+        CHECK(sent.size() == 1); // sent only once per connection
+
+        // Window receives key_watch -> now forwards key_down/key_up with publish=0 even with empty wanted.
+        const std::string watch_msg = sent[0].second;
+        sent.clear();
+        split_set_role_for_tests(split_screen, true);
+        split_bridge_dispatch("blse.link.key_watch", watch_msg);
+        split_bridge_tap_for_tests(BLSE_MSG_KEY_DOWN, kp.data(), kp.size());
+        CHECK(sent.size() == 1 && sent[0].first == "event");
+        {
+            LinkReader r(sent[0].second.data(), sent[0].second.size());
+            CHECK(r.str() == BLSE_MSG_KEY_DOWN && r.str() == kp && r.u8() == 0 && r.at_end());
+        }
+        // Link down in window clears key_watch.
+        split_bridge_clear_bus_for_tests();
+        split_bridge_link_changed(false);
+        sent.clear();
+        split_bridge_tap_for_tests(BLSE_MSG_KEY_DOWN, kp.data(), kp.size());
+        CHECK(sent.empty());
+
+        split_bridge_reset_key_mirror_for_tests();
+        split_bridge_set_test_sender(nullptr);
+        split_set_role_for_tests(split_none, false);
+    }
+
+    // large world console output is chunked on newline boundaries below LinkWriter's 64 KB string limit.
+    {
+        CHECK(split_chunk_world_output("").empty());
+        const auto one = split_chunk_world_output("short\n", 100);
+        CHECK(one.size() == 1 && one[0] == "short\n");
+        const auto lines = split_chunk_world_output("aaaa\nbbbb\ncccc\n", 10);
+        CHECK(lines.size() == 2 && lines[0] == "aaaa\nbbbb\n" && lines[1] == "cccc\n");
+        const std::string big(130000, 'x');
+        const auto big_chunks = split_chunk_world_output(big);
+        CHECK(big_chunks.size() == 3);
+        std::size_t total = 0;
+        for (const auto& c : big_chunks) {
+            LinkWriter w;
+            w.str(c);
+            CHECK(w.ok() && c.size() <= 60000);
+            total += c.size();
+        }
+        CHECK(total == big.size());
+    }
+}
+
+static void test_split_chargen() {
+    SECTION("split character creation bridge (0.7.2)");
+    // Codec for all ops 0..9.
+    {
+        for (std::uint8_t op = chargen_op_started; op <= chargen_op_finished; ++op) {
+            ChargenLinkMessage in{op, "alpha", "beta"};
+            const std::string bytes = encode_chargen_link(in);
+            ChargenLinkMessage out;
+            CHECK(decode_chargen_link(bytes.data(), bytes.size(), out));
+            CHECK(out.op == op && out.a == "alpha" && out.b == "beta");
+        }
+        ChargenLinkMessage bad;
+        CHECK(!decode_chargen_link("\x01\x0A\x00\x00", 4, bad)); // op 10 invalid
+    }
+
+    // State-machine test: window start -> world active; world finished -> window session ends, no cancelled at shutdown.
+    {
+        static std::vector<std::pair<std::string, std::string>> sent;
+        static std::vector<std::string> events;
+        static bool saw_mirrored = false;
+        sent.clear();
+        events.clear();
+        saw_mirrored = false;
+        split_bridge_set_test_sender([](const char* name, const std::string& payload) {
+            sent.push_back({name, payload});
+        });
+
+        MessageBus bus;
+        auto record = [](const char* topic, const void* data, std::size_t size, void*) {
+            events.push_back(std::string(topic) + ":" + std::string(static_cast<const char*>(data), size));
+            if (split_mirrored()) saw_mirrored = true;
+        };
+        bus.subscribe(10, BLSE_MSG_CHARGEN_STARTED, record, nullptr);
+        bus.subscribe(10, BLSE_MSG_CHARGEN_STEP, record, nullptr);
+        bus.subscribe(10, BLSE_MSG_CHARGEN_FINISHED, record, nullptr);
+        bus.subscribe(10, BLSE_MSG_CHARGEN_CANCELLED, record, nullptr);
+
+        // Role 0 unchanged: start sends nothing.
+        split_set_role_for_tests(split_none, false);
+        chargen_test_bind(bus, GetCurrentThreadId());
+        chargen_test_start(1);
+        CHECK(chargen_active() && sent.empty());
+        chargen_level_shutdown();
+        CHECK(!chargen_active() && sent.empty());
+
+        // Window (role 2 linked): start sends op 0 (started).
+        events.clear();
+        sent.clear();
+        split_set_role_for_tests(split_screen, true);
+        chargen_test_bind(bus, GetCurrentThreadId());
+        chargen_test_start(1);
+        CHECK(chargen_active() && sent.size() == 1 && sent[0].first == "chargen");
+        const std::string started_msg = sent[0].second;
+
+        // World (role 1 linked): receives op 0 -> session becomes active and publishes started in MirroredScope.
+        events.clear();
+        saw_mirrored = false;
+        split_set_role_for_tests(split_world, true);
+        chargen_test_bind(bus, GetCurrentThreadId());
+        CHECK(!chargen_active());
+        split_bridge_dispatch("blse.link.chargen", started_msg);
+        CHECK(chargen_active() && events.size() == 1 && events[0] == "blse.chargen_started:1" && saw_mirrored);
+        // Step updates world session and publishes.
+        split_bridge_dispatch("blse.link.chargen", encode_chargen_link({chargen_op_step, "Trait_Male_vs_Female", ""}));
+        CHECK(events.size() == 2 && events[1] == "blse.chargen_step:Trait_Male_vs_Female");
+
+        // Window receives world's finished (op 9) -> ends window session so level_shutdown emits NO cancelled.
+        events.clear();
+        split_set_role_for_tests(split_screen, true);
+        chargen_test_bind(bus, GetCurrentThreadId());
+        chargen_test_start(1);
+        CHECK(chargen_active());
+        events.clear();
+        split_bridge_dispatch("blse.link.chargen", encode_chargen_link({chargen_op_finished, "done", ""}));
+        CHECK(!chargen_active());
+        CHECK(events.size() == 1 && events[0] == "blse.chargen_finished:done");
+        chargen_level_shutdown();
+        CHECK(events.size() == 1); // no chargen_cancelled emitted!
+
+        split_bridge_set_test_sender(nullptr);
+        split_set_role_for_tests(split_none, false);
+    }
+}
+
+static void test_split_items() {
+    SECTION("split item changes and new item classes bridge (0.7.2)");
+    // ItemLinkMessage codec (set and reset).
+    {
+        ItemLinkMessage in{item_op_set, "python", "item_g_bloodpack", "price", "42"};
+        const std::string bytes = encode_item_link(in);
+        ItemLinkMessage out;
+        CHECK(decode_item_link(bytes.data(), bytes.size(), out));
+        CHECK(out.op == item_op_set && out.owner == "python" && out.classname == "item_g_bloodpack");
+        CHECK(out.field == "price" && out.value == "42");
+
+        ItemLinkMessage rst{item_op_reset, "mod.shop", "item_g_bloodpack", "", ""};
+        const std::string rb = encode_item_link(rst);
+        CHECK(decode_item_link(rb.data(), rb.size(), out) && out.op == item_op_reset && out.owner == "mod.shop");
+        CHECK(!decode_item_link("\x01\x05", 2, out));
+    }
+
+    // RemoteItemClasses index map (set, update, remove via empty name, clear).
+    {
+        RemoteItemClasses map;
+        map.set(17, "item_w_sbtest");
+        CHECK(map.size() == 1);
+        const char* p = map.get(17);
+        CHECK(p != nullptr && std::strcmp(p, "item_w_sbtest") == 0);
+        map.set(17, "item_w_other");
+        CHECK(map.size() == 1 && std::strcmp(map.get(17), "item_w_other") == 0);
+        map.set(17, ""); // empty name removes
+        CHECK(map.size() == 0 && map.get(17) == nullptr);
+        map.set(19, "item_w_sbtest");
+        map.clear();
+        CHECK(map.size() == 0 && map.get(19) == nullptr);
+        CHECK(std::strcmp(p, "item_w_sbtest") == 0); // interned pointer stays valid after clear
+    }
+
+    // Pure classname decision helper: role 0 uses server path only; role 2 linked checks remote map first.
+    {
+        const char* remote = "item_w_sbtest";
+        const char* local = "item_w_baseball_bat";
+        CHECK(resolve_client_item_classname(split_none, false, remote, local) == local);
+        CHECK(resolve_client_item_classname(split_none, true, remote, local) == local);
+        CHECK(resolve_client_item_classname(split_screen, true, remote, local) == remote);
+        CHECK(resolve_client_item_classname(split_screen, true, nullptr, local) == local);
+        CHECK(resolve_client_item_classname(split_screen, false, remote, local) == local);
+    }
+
+    // World sends item set/reset over bridge; role 0 sends nothing.
+    {
+        static std::vector<std::pair<std::string, std::string>> sent;
+        sent.clear();
+        split_bridge_set_test_sender([](const char* name, const std::string& payload) {
+            sent.push_back({name, payload});
+        });
+        items_engine_restart(); // binding = unknown so set_item remembers without a real tree
+        split_set_role_for_tests(split_none, false);
+        CHECK(set_item(77, "item_g_bloodpack", "price", "5") == 0);
+        CHECK(reset_item(77, "item_g_bloodpack"));
+        CHECK(sent.empty());
+
+        split_set_role_for_tests(split_world, true);
+        CHECK(set_item(77, "item_g_bloodpack", "price", "1") == 0);
+        CHECK(sent.size() == 1 && sent[0].first == "item");
+        ItemLinkMessage decoded;
+        CHECK(decode_item_link(sent[0].second.data(), sent[0].second.size(), decoded));
+        CHECK(decoded.op == item_op_set && decoded.classname == "item_g_bloodpack" && decoded.field == "price" && decoded.value == "1");
+        CHECK(reset_item(77, "item_g_bloodpack"));
+        CHECK(sent.size() == 2 && sent[1].first == "item");
+        CHECK(decode_item_link(sent[1].second.data(), sent[1].second.size(), decoded) && decoded.op == item_op_reset);
+
+        split_bridge_set_test_sender(nullptr);
+        split_set_role_for_tests(split_none, false);
+    }
+
+    // snapshot_begin drop hooks on the main thread must not wipe reader-thread iclass entries;
+    // index 0 clears in pipe order, and link-down still clears.
+    {
+        item_classes_ensure_split_for_tests();
+        split_set_role_for_tests(split_screen, true);
+        auto push_iclass = [](std::uint16_t idx, const char* name) {
+            LinkWriter w;
+            w.u16(idx);
+            w.str(name);
+            item_classes_reader_for_tests(w.data().data(), w.data().size());
+        };
+        // Stale entry from an earlier level, then snapshot reset (index 0) + live item (index 42).
+        push_iclass(12, "item_w_stale");
+        CHECK(item_classes_remote_get_for_tests(12) && std::strcmp(item_classes_remote_get_for_tests(12), "item_w_stale") == 0);
+        push_iclass(0, "");
+        CHECK(item_classes_remote_get_for_tests(12) == nullptr);
+        push_iclass(42, "item_w_sbtest");
+        CHECK(item_classes_remote_get_for_tests(42) && std::strcmp(item_classes_remote_get_for_tests(42), "item_w_sbtest") == 0);
+        // Overlong name or out-of-range index ignored.
+        push_iclass(43, std::string(130, 'a').c_str());
+        CHECK(item_classes_remote_get_for_tests(43) == nullptr);
+        push_iclass(static_cast<std::uint16_t>(max_entities), "item_w_oob");
+        CHECK(item_classes_remote_get_for_tests(max_entities) == nullptr);
+        // Main-thread snapshot_begin runs drop hooks AFTER reader thread already processed iclass: entry must survive.
+        split_bridge_run_drop_for_tests();
+        CHECK(item_classes_remote_get_for_tests(42) && std::strcmp(item_classes_remote_get_for_tests(42), "item_w_sbtest") == 0);
+        // Link loss clears it.
+        split_bridge_clear_bus_for_tests();
+        split_bridge_link_changed(false);
+        CHECK(item_classes_remote_get_for_tests(42) == nullptr);
+        split_set_role_for_tests(split_none, false);
+    }
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0); // a crash must not swallow the output
     test_message_bus();
@@ -6522,6 +7698,14 @@ int main() {
     test_thread_crash_log();
     test_crash_report();
     test_log();
+    test_split_gates();
+    test_split_bridge();
+    test_split_appearance();
+    test_split_fx();
+    test_split_camera_sound_speed_hud();
+    test_split_events_and_commands();
+    test_split_chargen();
+    test_split_items();
     // Last: the shared input-string pool deliberately lives for the process lifetime.
     SECTION("input replacement string lifetime limit");
     GameVariant pooled = {};

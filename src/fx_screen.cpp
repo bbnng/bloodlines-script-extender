@@ -6,6 +6,8 @@
 #include "log.h"
 #include "module_check.h"
 #include "patch_registry.h"
+#include "split_bridge.h"
+#include "split_link.h"
 #include <windows.h>
 #include <cmath>
 #include <cstring>
@@ -334,10 +336,79 @@ bool file_exists(const std::string& material) {
     unsigned total = 0;
     return read_game_file_start(("materials/" + material + ".vmt").c_str(), head, sizeof(head), total) >= 0;
 }
+
+constexpr char topic_overlay[] = "overlay";
+bool split_overlay_wired = false;
+
+void write_overlay_link(LinkWriter& w, const OverlayLinkMessage& m) {
+    w.u8(m.op);
+    w.str(m.owner);
+    w.str(m.id);
+    if (m.op == overlay_op_set) {
+        w.str(m.material);
+        w.f32(m.alpha);
+        w.f32(m.blur);
+        w.f32(m.expand);
+        w.u32(m.rgb);
+        w.u8(static_cast<std::uint8_t>(m.frame));
+        w.u8(static_cast<std::uint8_t>(static_cast<std::int8_t>(m.order)));
+        w.u8(m.visible ? 1u : 0u);
+    } else if (m.op == overlay_op_alpha) {
+        w.f32(m.alpha);
+    }
 }
 
-OverlayResult screen_overlay_set(Owner owner, const char* id, const char* material, float alpha, float blur, float expand, std::uint32_t rgb,
-                                 int frame, int order) {
+bool read_overlay_link(LinkReader& r, OverlayLinkMessage& out) {
+    out = OverlayLinkMessage();
+    out.op = r.u8();
+    out.owner = r.str();
+    out.id = r.str();
+    if (out.op == overlay_op_set) {
+        out.material = r.str();
+        out.alpha = r.f32();
+        out.blur = r.f32();
+        out.expand = r.f32();
+        out.rgb = r.u32();
+        out.frame = r.u8();
+        out.order = static_cast<int>(static_cast<std::int8_t>(r.u8()));
+        out.visible = r.u8() != 0;
+    } else if (out.op == overlay_op_alpha) {
+        out.alpha = r.f32();
+    } else if (out.op != overlay_op_remove && out.op != overlay_op_owner_gone) {
+        return false;
+    }
+    return r.at_end();
+}
+
+void send_overlay_msg(const OverlayLinkMessage& m) {
+    LinkWriter w;
+    write_overlay_link(w, m);
+    split_bridge_send(topic_overlay, w);
+}
+
+void send_overlay_set(const ScreenOverlay& o) {
+    OverlayLinkMessage m;
+    m.op = overlay_op_set;
+    m.owner = split_owner_name(o.owner);
+    m.id = o.id;
+    m.material = o.material;
+    m.alpha = o.alpha;
+    m.blur = o.blur;
+    m.expand = o.expand;
+    m.rgb = o.rgb;
+    m.frame = o.frame;
+    m.order = o.order;
+    m.visible = o.visible;
+    send_overlay_msg(m);
+}
+
+void send_overlay_snapshot() {
+    if (split_role() != split_world) return;
+    for (const auto& o : overlays.all()) send_overlay_set(o);
+}
+
+OverlayResult set_local_overlay(Owner owner, const char* id, const char* material, float alpha, float blur, float expand, std::uint32_t rgb,
+                                int frame, int order, bool from_link, bool visible = true) {
     if (!material || !*material) return screen_overlay_remove(owner, id) ? OverlayResult::ok : OverlayResult::no_overlay;
     ScreenOverlay o;
     o.owner = owner;
@@ -350,7 +421,8 @@ OverlayResult screen_overlay_set(Owner owner, const char* id, const char* materi
     o.rgb = rgb;
     o.frame = frame;
     o.order = order;
-    // Checked as the list will check it, before the game is touched.
+    o.visible = visible;
+    o.from_link = from_link;
     {
         ScreenOverlayList probe;
         if (probe.set(o) == OverlayResult::invalid) return OverlayResult::invalid;
@@ -371,18 +443,108 @@ OverlayResult screen_overlay_set(Owner owner, const char* id, const char* materi
         if (!same_material) release(o);
         return r;
     }
-    if (had && changed) release(previous); // the old material's reference
-    if (!changed && !same_material && had) release(o); // looked up again although the list kept the old handle
-    // A blur radius on a material without $blur can never show (ScreenFeedbackOverlay ignores it).
+    if (had && changed) release(previous);
+    if (!changed && !same_material && had) release(o);
     const ScreenOverlay* now = overlays.find(owner, o.id.c_str());
     if (now && now->blur > 0 && now->handle && (changed || !had || previous.blur <= 0) && !has_blur(now->handle))
         log::writef("fx: screen_effect('%s'): %s has no $blur, so 'blur' does nothing", o.id.c_str(), o.material.c_str());
     return OverlayResult::ok;
 }
 
+void on_overlay_message(LinkReader& r) {
+    if (split_role() != split_screen) return;
+    OverlayLinkMessage m;
+    if (!read_overlay_link(r, m)) return;
+    const Owner owner = split_resolve_owner(m.owner);
+    switch (m.op) {
+    case overlay_op_set:
+        set_local_overlay(owner, m.id.c_str(), m.material.c_str(), m.alpha, m.blur, m.expand, m.rgb, m.frame, m.order, true, m.visible);
+        break;
+    case overlay_op_alpha:
+        screen_overlay_alpha(owner, m.id.c_str(), m.alpha);
+        break;
+    case overlay_op_remove:
+        screen_overlay_remove(owner, m.id.c_str());
+        break;
+    case overlay_op_owner_gone:
+        screen_overlays_remove_owner(owner);
+        break;
+    default: break;
+    }
+}
+
+void on_overlay_drop() {
+    if (split_role() != split_screen) return;
+    for (auto& gone : overlays.remove_from_link()) release(gone);
+}
+
+void on_overlay_link_up() {
+    if (split_role() == split_world) send_overlay_snapshot();
+}
+}
+
+std::string encode_overlay_link(const OverlayLinkMessage& m) {
+    LinkWriter w;
+    write_overlay_link(w, m);
+    return w.data();
+}
+
+bool decode_overlay_link(const void* data, std::size_t size, OverlayLinkMessage& out) {
+    LinkReader r(data, size);
+    return read_overlay_link(r, out);
+}
+
+void init_screen_overlays_split() {
+    if (split_overlay_wired) return;
+    split_overlay_wired = true;
+    split_bridge_on(topic_overlay, on_overlay_message);
+    split_bridge_snapshot(send_overlay_snapshot);
+    split_bridge_on_link(on_overlay_link_up, nullptr);
+    split_bridge_on_drop(on_overlay_drop);
+}
+
+OverlayResult screen_overlay_set(Owner owner, const char* id, const char* material, float alpha, float blur, float expand, std::uint32_t rgb,
+                                 int frame, int order) {
+    if (split_role() == split_world) {
+        if (!material || !*material) return screen_overlay_remove(owner, id) ? OverlayResult::ok : OverlayResult::no_overlay;
+        ScreenOverlay o;
+        o.owner = owner;
+        o.id = id ? id : "";
+        o.material = material;
+        for (char& c : o.material) if (c == '\\') c = '/';
+        o.alpha = alpha;
+        o.blur = blur;
+        o.expand = expand;
+        o.rgb = rgb;
+        o.frame = frame;
+        o.order = order;
+        {
+            ScreenOverlayList probe;
+            if (probe.set(o) == OverlayResult::invalid) return OverlayResult::invalid;
+        }
+        if (!game_files_available()) return OverlayResult::unavailable;
+        const ScreenOverlay* existing = overlays.find(owner, o.id.c_str());
+        const bool same_material = existing && _stricmp(existing->material.c_str(), o.material.c_str()) == 0;
+        if (!same_material && !file_exists(o.material)) return OverlayResult::no_material;
+        const OverlayResult r = overlays.set(o);
+        if (r != OverlayResult::ok) return r;
+        if (const ScreenOverlay* stored = overlays.find(owner, o.id.c_str())) send_overlay_set(*stored);
+        return OverlayResult::ok;
+    }
+    return set_local_overlay(owner, id, material, alpha, blur, expand, rgb, frame, order, false);
+}
+
 bool screen_overlay_remove(Owner owner, const char* id) {
     ScreenOverlay gone;
     if (!overlays.remove(owner, id, &gone)) return false;
+    if (split_role() == split_world) {
+        OverlayLinkMessage m;
+        m.op = overlay_op_remove;
+        m.owner = split_owner_name(owner);
+        m.id = id ? id : "";
+        send_overlay_msg(m);
+        return true;
+    }
     release(gone);
     return true;
 }
@@ -391,6 +553,14 @@ bool screen_overlay_alpha(Owner owner, const char* id, float alpha) {
     ScreenOverlay* o = overlays.find(owner, id);
     if (!o || !std::isfinite(alpha) || alpha < 0 || alpha > 1) return false;
     o->alpha = alpha;
+    if (split_role() == split_world) {
+        OverlayLinkMessage m;
+        m.op = overlay_op_alpha;
+        m.owner = split_owner_name(owner);
+        m.id = id ? id : "";
+        m.alpha = alpha;
+        send_overlay_msg(m);
+    }
     return true;
 }
 
@@ -398,16 +568,35 @@ std::vector<std::string> screen_overlay_ids(Owner owner) { return overlays.ids(o
 const ScreenOverlay* screen_overlay(Owner owner, const char* id) { return overlays.find(owner, id); }
 
 void screen_overlays_remove_owner(Owner owner) {
-    for (auto& o : overlays.remove_owner(owner)) release(o);
+    auto gone = overlays.remove_owner(owner);
+    if (split_role() == split_world) {
+        if (!gone.empty()) {
+            OverlayLinkMessage m;
+            m.op = overlay_op_owner_gone;
+            m.owner = split_owner_name(owner);
+            send_overlay_msg(m);
+        }
+        return;
+    }
+    for (auto& o : gone) release(o);
 }
 
 bool screen_overlays_available(const char** why) {
+    if (split_role() == split_world) {
+        const bool ok = game_files_available();
+        if (why) *why = ok ? "" : "game files are unavailable";
+        return ok;
+    }
     const bool ok = check_client() && check_materials();
     if (why) *why = ok ? "" : (client_ok ? "MaterialSystem.dll's FindMaterial differs" : reason);
     return ok;
 }
 
 void screen_overlays_engine_restart(Owner python) {
+    if (split_role() == split_world) {
+        screen_overlays_remove_owner(python);
+        return;
+    }
     // A new client.dll has no redirect; the material system may be new too (its materials are then
     // looked up again at the next tick).
     checked_client = nullptr;
@@ -425,6 +614,7 @@ void screen_overlays_engine_restart(Owner python) {
 }
 
 void screen_overlays_tick() {
+    if (split_role() == split_world) return;
     if (!overlays.size()) return;
     if (patched_client != GetModuleHandleW(L"client.dll")) install();
     // Materials from a material system that was loaded again are looked up again.

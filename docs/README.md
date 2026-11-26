@@ -12,6 +12,7 @@ BLSE is in beta, but its API is stable: later versions only add to it, so mods m
 | Make your first mod, **without any programming** | [Start here: your first mod](start-here.md): a step-by-step guide that changes an item, adds a new sword and puts it in a shop |
 | Make things happen in the game (react to events, show text, add commands) | [Getting started with Python mods](python/getting-started.md): starts from zero, no Python knowledge needed |
 | Write native C++ plugins | [Plugins: getting started](plugins/getting-started.md) (for programmers) |
+| Play or mod with Memory Limit Expansion (also its split mode) | [Memory Limit Expansion](memory-limit-expansion.md) |
 
 Every mod is one folder in `Bin/loader/blse/mods`. It can hold three kinds of things, and one mod can mix them:
 

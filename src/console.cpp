@@ -1,5 +1,7 @@
 #include "console.h"
 #include "module_check.h"
+#include "split_bridge.h"
+#include "split_link.h"
 #include <cstdio>
 #include <cstring>
 namespace blse {
@@ -91,7 +93,9 @@ void ConsoleRegistry::clear_handlers(Owner owner) {
 }
 
 void ConsoleRegistry::print(const char* text) {
-    if (engine_ && text) engine_->print(text);
+    if (!text) return;
+    if (capture_) *capture_ += text;
+    if (engine_) engine_->print(text);
 }
 
 void ConsoleRegistry::dispatch(const EngineCommand& command) {
@@ -109,7 +113,8 @@ void ConsoleRegistry::dispatch(const EngineCommand& command) {
     const char* args = "";
     engine_->arguments(argv, args);
     if (argv.empty()) argv.push_back(e.name.c_str());
-    const CommandArgs a = {static_cast<int>(argv.size()), argv.data(), args ? args : ""};
+    const std::string arg_copy = args ? args : "";
+    const CommandArgs a = {static_cast<int>(argv.size()), argv.data(), arg_copy.c_str()};
     try {
         OwnerScope scope(e.owner);
         e.handler(e.user, a);
@@ -119,6 +124,67 @@ void ConsoleRegistry::dispatch(const EngineCommand& command) {
         engine_->print(line);
         log_(line);
     }
+    // 0.7.2: forward typed commands from the game window to the world process.
+    if (split_role() == split_screen && split_linked() && !split_mirrored()) {
+        LinkWriter w;
+        w.str(e.name);
+        w.str(arg_copy);
+        split_bridge_send("cmd", w);
+    }
+}
+
+namespace {
+void tokenize_args(const char* name, const char* args, std::vector<std::string>& storage, std::vector<const char*>& argv) {
+    storage.clear();
+    argv.clear();
+    storage.push_back(name ? name : "");
+    const char* p = args ? args : "";
+    while (*p) {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p) break;
+        std::string tok;
+        if (*p == '"') {
+            ++p;
+            while (*p && *p != '"') tok.push_back(*p++);
+            if (*p == '"') ++p;
+        } else {
+            while (*p && *p != ' ' && *p != '\t') tok.push_back(*p++);
+        }
+        storage.push_back(std::move(tok));
+    }
+    argv.reserve(storage.size());
+    for (const auto& s : storage) argv.push_back(s.c_str());
+}
+}
+
+bool ConsoleRegistry::run(const char* name, const char* args, std::string* captured) {
+    if (GetCurrentThreadId() != thread_ || !name || !*name) return false;
+    Entry* found = nullptr;
+    for (auto& e : entries_) {
+        if (_stricmp(e->name.c_str(), name) == 0) { found = e.get(); break; }
+    }
+    if (!found || !found->handler) return false;
+    std::vector<std::string> storage;
+    std::vector<const char*> argv;
+    tokenize_args(found->name.c_str(), args, storage, argv);
+    const CommandArgs a = {static_cast<int>(argv.size()), argv.data(), args ? args : ""};
+    struct CaptureGuard {
+        std::string*& slot;
+        std::string* prev;
+        CaptureGuard(std::string*& s, std::string* next) : slot(s), prev(s) { slot = next; }
+        ~CaptureGuard() { slot = prev; }
+    } capture_guard(capture_, captured);
+    try {
+        MirroredScope mirrored;
+        OwnerScope scope(found->owner);
+        found->handler(found->user, a);
+    } catch (...) {
+        char line[160];
+        sprintf_s(line, "%.63s: the command failed with a C++ exception\n", found->name.c_str());
+        print(line);
+        if (log_) log_(line);
+    }
+    return true;
 }
 
 bool ConsoleRegistry::execute(const char* line) {

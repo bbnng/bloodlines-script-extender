@@ -86,7 +86,9 @@ bool __fastcall hook_level_init(void* self, void* edx, const char* map, const ch
 }
 
 void (*game_loaded_fn)(const char*) = nullptr;
+volatile LONG game_frames = 0; // GameFrame calls, so a world RunFrame without one is known (paused)
 void __fastcall hook_game_frame(void* self, void* edx, bool simulating) {
+    InterlockedIncrement(&game_frames);
     original_game_frame(self, edx, simulating);
     run_safe_point();
     if (load_pending) {
@@ -266,6 +268,13 @@ void set_game_loaded_callback(void (*callback)(const char* map)) { game_loaded_f
 bool client_level_active = false; // the game process of a process split shows the world's level (split_link.cpp)
 void set_client_level_running(bool running) { client_level_active = running; }
 bool level_running() { return (level_active || client_level_active) && !inside_level_call; }
+bool world_level_running() { return level_active && !inside_level_call; }
+#ifdef BLSE_OFFLINE_TESTS
+void set_level_state_for_tests(bool server_active, bool inside_call) {
+    level_active = server_active;
+    inside_level_call = inside_call;
+}
+#endif
 
 const void* follow_jumps(const void* code) {
     const auto* p = static_cast<const unsigned char*>(code);
@@ -387,4 +396,43 @@ GameEventsResult install_game_events(HMODULE vampire, MessageBus& message_bus, D
 }
 
 const char* current_map() { return map_now; }
+
+// 0.7.2: Memory Expansion's world process. Its loop calls the engine's IDedicatedServerAPI::RunFrame
+// (VENGINE_HLDS_API_VERSION001, slot 2) every tick; on the main menu (no level yet) and while the world
+// is paused (the game's menus and Character Creation, sv.paused) the engine runs no GameFrame, so nothing
+// at a safe point runs. Single player does its menu/console/chargen work in the same process, but here
+// the window's messages wait in the link: `paused_work` reads them in such frames.
+namespace {
+typedef bool(__fastcall* RunFrameFn)(void*, void*);
+RunFrameFn original_run_frame = nullptr;
+void (*paused_work)() = nullptr;
+constexpr int slot_run_frame = 2;
+bool __fastcall hook_run_frame(void* self, void* edx) {
+    const LONG before = game_frames;
+    const bool result = original_run_frame(self, edx);
+    if (game_frames == before && paused_work && !inside_level_call && GetCurrentThreadId() == main_thread) {
+        try { paused_work(); } catch (...) {}
+    }
+    return result;
+}
+}
+
+const char* install_world_paused_frames(HMODULE engine, void (*work)()) {
+    if (!engine) return "engine.dll is not loaded";
+    if (!main_thread) return "game events are not installed";
+    auto create = reinterpret_cast<CreateInterfaceFn>(GetProcAddress(engine, "CreateInterface"));
+    int code = 0;
+    void* hlds = create ? create("VENGINE_HLDS_API_VERSION001", &code) : nullptr;
+    if (!hlds || !module_contains(engine, hlds)) return "engine.dll's VENGINE_HLDS_API_VERSION001 interface not found";
+    void** vtable = *static_cast<void***>(hlds);
+    if (!module_contains(engine, vtable) || !module_contains(engine, vtable + slot_run_frame)) return "engine.dll's dedicated server table looks wrong";
+    paused_work = work;
+    if (vtable[slot_run_frame] == reinterpret_cast<void*>(hook_run_frame)) return nullptr; // already
+    HMODULE owner = module_of(vtable[slot_run_frame]);
+    if (!owner || !is_module_code(owner, vtable[slot_run_frame])) return "the dedicated server's RunFrame is not code";
+    original_run_frame = reinterpret_cast<RunFrameFn>(vtable[slot_run_frame]);
+    void* old = nullptr;
+    if (!swap_slot(&vtable[slot_run_frame], reinterpret_cast<void*>(hook_run_frame), &old)) return "could not write the dedicated server's table";
+    return nullptr;
+}
 }

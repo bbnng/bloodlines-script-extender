@@ -11,6 +11,7 @@
 #include "model_anims.h"
 #include "appearance.h"
 #include "patch_registry.h"
+#include "split_link.h"
 #include <windows.h>
 #include <cmath>
 #include <cstdio>
@@ -1698,6 +1699,8 @@ void scene_model_counts(std::size_t& added, int& engine_known, std::size_t& refu
 
 // ======================================================================== the API
 SceneResult scene_set(Owner owner, const char* id, float x, float y, float w, float h) {
+    if (split_refuse_window_feature("3D scenes", "this is the world process of the split; scenes are drawn by the game window's process"))
+        return SceneResult::unavailable;
     if (!valid_scene_id(id)) return SceneResult::invalid;
     SceneStore& store = scene_store();
     store.sync(hud_overlay());

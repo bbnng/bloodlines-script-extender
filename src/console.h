@@ -102,6 +102,10 @@ public:
     bool execute(const char* line);
     // Called by EngineCommand::dispatch.
     void dispatch(const EngineCommand& command);
+    // 0.7.2: runs a registered command by name and argument string (used in the world process for
+    // commands forwarded from the game window's console). Runs inside MirroredScope; if `captured`
+    // is non-null, output sent through print() during the handler is appended to it too.
+    bool run(const char* name, const char* args, std::string* captured = nullptr);
     // Names of registered commands, for the built-in `blse` command.
     std::vector<std::string> names() const;
 private:
@@ -116,6 +120,7 @@ private:
     DWORD thread_;
     void (*log_)(const char*);
     ConsoleEngine* engine_ = nullptr;
+    std::string* capture_ = nullptr;
     std::vector<std::unique_ptr<Entry>> entries_;
 };
 

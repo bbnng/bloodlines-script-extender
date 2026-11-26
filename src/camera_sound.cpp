@@ -4,6 +4,8 @@
 #include "module_check.h"
 #include "inline_hook.h"
 #include "game_files.h"
+#include "split_bridge.h"
+#include "split_link.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -232,11 +234,14 @@ bool bind_camera() {
 }
 }
 
+void ensure_camera_sound_split();
+
 bool init_camera(HMODULE client) {
     input_object = nullptr;
     toggle_fn = nullptr;
     camera_module = client;
     camera_thread = GetCurrentThreadId();
+    ensure_camera_sound_split();
     return client != nullptr;
 }
 
@@ -257,23 +262,184 @@ bool switch_mode(bool third) {
 bool switched_third_person = false; // BLSE switched to third person for a placed camera
 bool restore_pending = false;       // ... and switches back at the next game frame (the level changed)
 int restore_tries = 0;
+OneShotDedupe sound_dedupe;
+
+double sound_now_seconds() {
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    return freq.QuadPart ? static_cast<double>(now.QuadPart) / static_cast<double>(freq.QuadPart) : 0.0;
+}
+
+std::string sound_owner_name(Owner owner) {
+    const Owner eff = owner ? owner : current_owner();
+    return eff ? split_owner_name(eff) : "python";
+}
+
+void write_camera_link(LinkWriter& w, const CameraLinkMessage& m) {
+    w.u8(m.op);
+    w.str(m.owner);
+    if (m.op == camera_op_view) {
+        w.u8(m.has_origin ? 1u : 0u);
+        w.vec3(m.origin);
+        w.u8(m.has_angles ? 1u : 0u);
+        w.vec3(m.angles);
+        w.u8(m.keep_mode ? 1u : 0u);
+    } else if (m.op == camera_op_mode) {
+        w.u8(m.third ? 1u : 0u);
+    }
+}
+
+bool read_camera_link(LinkReader& r, CameraLinkMessage& out) {
+    out = CameraLinkMessage();
+    out.op = r.u8();
+    out.owner = r.str();
+    if (out.op == camera_op_view) {
+        out.has_origin = r.u8() != 0;
+        r.vec3(out.origin);
+        out.has_angles = r.u8() != 0;
+        r.vec3(out.angles);
+        out.keep_mode = r.u8() != 0;
+    } else if (out.op == camera_op_mode) {
+        out.third = r.u8() != 0;
+    } else if (out.op != camera_op_clear && out.op != camera_op_owner_gone) {
+        return false;
+    }
+    return r.at_end();
+}
+
+void send_camera_msg(const CameraLinkMessage& m) {
+    LinkWriter w;
+    write_camera_link(w, m);
+    split_bridge_send("camera", w);
+}
+
+void write_sound_link(LinkWriter& w, const SoundLinkMessage& m) {
+    w.u8(m.op);
+    w.str(m.owner);
+    w.str(m.file);
+    w.f32(m.volume);
+    w.i32(m.pitch);
+    w.f32(m.attenuation);
+    w.vec3(m.origin);
+    w.u16(m.entity_index);
+}
+
+bool read_sound_link(LinkReader& r, SoundLinkMessage& out) {
+    out = SoundLinkMessage();
+    out.op = r.u8();
+    out.owner = r.str();
+    out.file = r.str();
+    out.volume = r.f32();
+    out.pitch = r.i32();
+    out.attenuation = r.f32();
+    r.vec3(out.origin);
+    out.entity_index = r.u16();
+    if (out.op > sound_op_stop) return false;
+    return r.at_end();
+}
+
+void send_sound_msg(const SoundLinkMessage& m) {
+    LinkWriter w;
+    write_sound_link(w, m);
+    split_bridge_send("sound", w);
+}
+
+bool emit_play_sound(const char* file, float volume, int pitch) {
+    if (!sound_ready() || !valid_file(file)) return false;
+    float attenuation = 0.0f;
+    clamp_sound(volume, pitch, attenuation);
+    return call_emit(view_entity, channel_auto, file, volume, 0.0f, snd_play_flags, pitch, nullptr, true);
+}
+
+bool emit_play_sound_at(const char* file, const float (&origin)[3], float volume, int pitch, float attenuation) {
+    if (!sound_ready() || !valid_file(file) || !level_running()) return false;
+    for (float v : origin) if (!(v == v) || v > 1e6f || v < -1e6f) return false;
+    clamp_sound(volume, pitch, attenuation);
+    return call_emit(world_entity, channel_static, file, volume, attenuation, 0, pitch, origin, false);
+}
+
+bool emit_play_sound_on(const char* file, int entity_index, float volume, int pitch, float attenuation) {
+    if (!sound_ready() || !valid_file(file) || !level_running() || entity_index < 1 || entity_index >= 8192) return false;
+    clamp_sound(volume, pitch, attenuation);
+    return call_emit(entity_index, channel_auto, file, volume, attenuation, 0, pitch, nullptr, true);
+}
+
+bool emit_stop_sound(const char* file, int entity_index) {
+    if (!sound_ready() || !valid_file(file)) return false;
+    if (entity_index >= 1) return call_emit(entity_index, channel_auto, file, 0.0f, 0.0f, snd_stop, 100, nullptr, true);
+    const bool a = call_emit(view_entity, channel_auto, file, 0.0f, 0.0f, snd_stop, 100, nullptr, true);
+    const float zero[3] = {0, 0, 0};
+    const bool b = level_running() && call_emit(world_entity, channel_static, file, 0.0f, 0.0f, snd_stop, 100, zero, false);
+    return a || b;
+}
+}
+
+std::string encode_camera_link(const CameraLinkMessage& m) {
+    LinkWriter w;
+    write_camera_link(w, m);
+    return w.data();
+}
+
+bool decode_camera_link(const void* data, std::size_t size, CameraLinkMessage& out) {
+    LinkReader r(data, size);
+    return read_camera_link(r, out);
+}
+
+std::string encode_sound_link(const SoundLinkMessage& m) {
+    LinkWriter w;
+    write_sound_link(w, m);
+    return w.data();
+}
+
+bool decode_sound_link(const void* data, std::size_t size, SoundLinkMessage& out) {
+    LinkReader r(data, size);
+    return read_sound_link(r, out);
+}
+
+std::uint64_t sound_dedupe_key(const SoundLinkMessage& m) {
+    std::uint64_t h = fnv1a_begin();
+    h = fnv1a_u32(h, m.op);
+    h = fnv1a_str(h, m.owner);
+    h = fnv1a_str(h, m.file);
+    h = fnv1a_f32_100(h, m.volume);
+    h = fnv1a_i32(h, m.pitch);
+    h = fnv1a_f32_100(h, m.attenuation);
+    h = fnv1a_f32_100(h, m.origin[0]);
+    h = fnv1a_f32_100(h, m.origin[1]);
+    h = fnv1a_f32_100(h, m.origin[2]);
+    h = fnv1a_u32(h, m.entity_index);
+    return h;
 }
 
 bool set_camera_third_person(bool third) {
+    if (split_role() == split_world) {
+        if ((camera_thread && GetCurrentThreadId() != camera_thread) || !world_level_running()) return false;
+        CameraLinkMessage m;
+        m.op = camera_op_mode;
+        m.third = third;
+        if (!split_mirrored()) send_camera_msg(m); // the window copy made the same call
+        return true;
+    }
     // A mod choosing the mode itself: BLSE does not switch it back later.
     switched_third_person = restore_pending = false;
     return switch_mode(third);
 }
 
 int player_fov() {
-    if (!level_running()) return -1;
+    if (!world_level_running()) return -1;
     const void* player = entity_by_index(1);
     int v = 0;
     return player && read_int_at(player, player_fov_field, v) ? v : -1;
 }
 
+bool camera_thread_allows_fov(int role, unsigned long cam_thread, unsigned long snd_thread, unsigned long current_thread) {
+    const unsigned long expected = cam_thread ? cam_thread : (role == split_world ? snd_thread : 0);
+    return expected != 0 && current_thread == expected;
+}
+
 bool set_player_fov(int degrees) {
-    if (degrees < 0 || degrees > 179 || GetCurrentThreadId() != camera_thread || !level_running()) return false;
+    if (degrees < 0 || degrees > 179 || !camera_thread_allows_fov(split_role(), camera_thread, sound_thread, GetCurrentThreadId()) || !world_level_running()) return false;
     const void* player = entity_by_index(1);
     return player && write_int_at(player, player_fov_field, degrees);
 }
@@ -283,6 +449,8 @@ bool init_sound(HMODULE engine) {
     emit_fn = nullptr;
     ambient_fn = nullptr;
     sound_thread = GetCurrentThreadId();
+    if (!camera_thread && split_role() == split_world) camera_thread = sound_thread;
+    ensure_camera_sound_split();
     auto create = engine ? reinterpret_cast<CreateInterfaceFn>(GetProcAddress(engine, "CreateInterface")) : nullptr;
     if (!create) return false;
     int code = 0;
@@ -309,34 +477,117 @@ bool play_ui_sound(const char* file, float volume, int pitch) {
 
 bool ui_sound_uses_ambient() { return ambient_fn != nullptr; }
 
-bool play_sound(const char* file, float volume, int pitch) {
-    if (!sound_ready() || !valid_file(file)) return false;
-    float attenuation = 0.0f;
-    clamp_sound(volume, pitch, attenuation);
-    return call_emit(view_entity, channel_auto, file, volume, 0.0f, snd_play_flags, pitch, nullptr, true);
+bool play_sound(const char* file, float volume, int pitch, Owner owner) {
+    if (split_role() == split_world) {
+        if (!split_linked() || (sound_thread && GetCurrentThreadId() != sound_thread) || !valid_file(file)) return false;
+        if (split_mirrored()) return true;
+        float attenuation = 0.0f;
+        clamp_sound(volume, pitch, attenuation);
+        SoundLinkMessage m;
+        m.op = sound_op_play;
+        m.owner = sound_owner_name(owner);
+        m.file = file;
+        m.volume = volume;
+        m.pitch = pitch;
+        send_sound_msg(m);
+        return true;
+    }
+    if (split_role() == split_screen && split_linked()) {
+        if (!valid_file(file)) return false;
+        float attenuation = 0.0f;
+        clamp_sound(volume, pitch, attenuation);
+        SoundLinkMessage m;
+        m.op = sound_op_play;
+        m.owner = sound_owner_name(owner);
+        m.file = file;
+        m.volume = volume;
+        m.pitch = pitch;
+        if (sound_dedupe.drop(sound_dedupe_key(m), sound_now_seconds(), false)) return true;
+    }
+    return emit_play_sound(file, volume, pitch);
 }
 
-bool play_sound_at(const char* file, const float (&origin)[3], float volume, int pitch, float attenuation) {
-    if (!sound_ready() || !valid_file(file) || !level_running()) return false;
-    for (float v : origin) if (!(v == v) || v > 1e6f || v < -1e6f) return false;
-    clamp_sound(volume, pitch, attenuation);
-    return call_emit(world_entity, channel_static, file, volume, attenuation, 0, pitch, origin, false);
+bool play_sound_at(const char* file, const float (&origin)[3], float volume, int pitch, float attenuation, Owner owner) {
+    if (split_role() == split_world) {
+        if (!split_linked() || (sound_thread && GetCurrentThreadId() != sound_thread) || !valid_file(file) || !world_level_running()) return false;
+        for (float v : origin) if (!(v == v) || v > 1e6f || v < -1e6f) return false;
+        if (split_mirrored()) return true;
+        clamp_sound(volume, pitch, attenuation);
+        SoundLinkMessage m;
+        m.op = sound_op_at;
+        m.owner = sound_owner_name(owner);
+        m.file = file;
+        m.volume = volume;
+        m.pitch = pitch;
+        m.attenuation = attenuation;
+        std::memcpy(m.origin, origin, sizeof(m.origin));
+        send_sound_msg(m);
+        return true;
+    }
+    if (split_role() == split_screen && split_linked()) {
+        if (!valid_file(file) || !level_running()) return false;
+        for (float v : origin) if (!(v == v) || v > 1e6f || v < -1e6f) return false;
+        clamp_sound(volume, pitch, attenuation);
+        SoundLinkMessage m;
+        m.op = sound_op_at;
+        m.owner = sound_owner_name(owner);
+        m.file = file;
+        m.volume = volume;
+        m.pitch = pitch;
+        m.attenuation = attenuation;
+        std::memcpy(m.origin, origin, sizeof(m.origin));
+        if (sound_dedupe.drop(sound_dedupe_key(m), sound_now_seconds(), false)) return true;
+    }
+    return emit_play_sound_at(file, origin, volume, pitch, attenuation);
 }
 
-bool play_sound_on(const char* file, int entity_index, float volume, int pitch, float attenuation) {
-    if (!sound_ready() || !valid_file(file) || !level_running() || entity_index < 1 || entity_index >= 8192) return false;
-    clamp_sound(volume, pitch, attenuation);
-    return call_emit(entity_index, channel_auto, file, volume, attenuation, 0, pitch, nullptr, true);
+bool play_sound_on(const char* file, int entity_index, float volume, int pitch, float attenuation, Owner owner) {
+    if (split_role() == split_world) {
+        if (!split_linked() || (sound_thread && GetCurrentThreadId() != sound_thread) || !valid_file(file) || !world_level_running() ||
+            entity_index < 1 || entity_index >= 8192)
+            return false;
+        if (split_mirrored()) return true;
+        clamp_sound(volume, pitch, attenuation);
+        SoundLinkMessage m;
+        m.op = sound_op_on;
+        m.owner = sound_owner_name(owner);
+        m.file = file;
+        m.volume = volume;
+        m.pitch = pitch;
+        m.attenuation = attenuation;
+        m.entity_index = static_cast<std::uint16_t>(entity_index);
+        send_sound_msg(m);
+        return true;
+    }
+    if (split_role() == split_screen && split_linked()) {
+        if (!valid_file(file) || !level_running() || entity_index < 1 || entity_index >= 8192) return false;
+        clamp_sound(volume, pitch, attenuation);
+        SoundLinkMessage m;
+        m.op = sound_op_on;
+        m.owner = sound_owner_name(owner);
+        m.file = file;
+        m.volume = volume;
+        m.pitch = pitch;
+        m.attenuation = attenuation;
+        m.entity_index = static_cast<std::uint16_t>(entity_index);
+        if (sound_dedupe.drop(sound_dedupe_key(m), sound_now_seconds(), false)) return true;
+    }
+    return emit_play_sound_on(file, entity_index, volume, pitch, attenuation);
 }
 
-bool stop_sound(const char* file, int entity_index) {
-    if (!sound_ready() || !valid_file(file)) return false;
-    if (entity_index >= 1) return call_emit(entity_index, channel_auto, file, 0.0f, 0.0f, snd_stop, 100, nullptr, true);
-    // play_sound's (the view entity) and play_sound_at's (the world, static channel).
-    const bool a = call_emit(view_entity, channel_auto, file, 0.0f, 0.0f, snd_stop, 100, nullptr, true);
-    const float zero[3] = {0, 0, 0};
-    const bool b = level_running() && call_emit(world_entity, channel_static, file, 0.0f, 0.0f, snd_stop, 100, zero, false);
-    return a || b;
+bool stop_sound(const char* file, int entity_index, Owner owner) {
+    if (split_role() == split_world) {
+        if (!split_linked() || (sound_thread && GetCurrentThreadId() != sound_thread) || !valid_file(file)) return false;
+        if (split_mirrored()) return true;
+        SoundLinkMessage m;
+        m.op = sound_op_stop;
+        m.owner = sound_owner_name(owner);
+        m.file = file;
+        m.entity_index = entity_index >= 1 && entity_index < 8192 ? static_cast<std::uint16_t>(entity_index) : 0;
+        send_sound_msg(m);
+        return true;
+    }
+    return emit_stop_sound(file, entity_index);
 }
 
 double sound_length(const char* file) {
@@ -398,13 +649,15 @@ bool install_render_hook() {
 }
 bool finite_value(float v) { return v == v && v < 1e7f && v > -1e7f; }
 Owner camera_owner = 0; // who placed the camera
+bool shadow_keep_mode = false;
+bool camera_from_link = false;
+bool camera_sound_split_wired = false;
 void restore_third_person() {
     if (switched_third_person && camera_third_person() == 1) switch_mode(false);
     switched_third_person = restore_pending = false;
 }
-}
 
-bool set_camera_view(Owner owner, const float* origin, const float* angles, bool keep_mode) {
+bool set_camera_view_local(Owner owner, const float* origin, const float* angles, bool keep_mode, bool from_link) {
     if (GetCurrentThreadId() != camera_thread || (!origin && !angles)) return false;
     for (int i = 0; i < 3; ++i)
         if ((origin && !finite_value(origin[i])) || (angles && !finite_value(angles[i]))) return false;
@@ -414,6 +667,7 @@ bool set_camera_view(Owner owner, const float* origin, const float* angles, bool
     if (angles) std::memcpy(o.a, angles, sizeof(o.a));
     view_override = o;
     camera_owner = owner;
+    camera_from_link = from_link;
     // The game draws the player's own model only in third person (invisible from a placed
     // camera): while the camera has its own position, BLSE switches to third person through the
     // game's toggle and back afterwards. (Setting CInput's flag alone left the game in third person
@@ -434,19 +688,134 @@ bool set_camera_view(Owner owner, const float* origin, const float* angles, bool
     return true;
 }
 
+void on_camera_msg(LinkReader& r) {
+    if (split_role() != split_screen) return;
+    CameraLinkMessage m;
+    if (!read_camera_link(r, m)) return;
+    switch (m.op) {
+    case camera_op_view:
+        if (!level_running()) return; // snapshot after shown brings it
+        set_camera_view_local(split_resolve_owner(m.owner), m.has_origin ? m.origin : nullptr, m.has_angles ? m.angles : nullptr, m.keep_mode, true);
+        break;
+    case camera_op_clear:
+        clear_camera_view();
+        break;
+    case camera_op_owner_gone:
+        clear_camera_view_of(split_resolve_owner(m.owner));
+        break;
+    case camera_op_mode:
+        set_camera_third_person(m.third);
+        break;
+    default: break;
+    }
+}
+
+void on_sound_msg(LinkReader& r) {
+    if (split_role() != split_screen) return;
+    SoundLinkMessage m;
+    if (!read_sound_link(r, m)) return;
+    if (!level_running()) return;
+    if (m.op != sound_op_stop && sound_dedupe.drop(sound_dedupe_key(m), sound_now_seconds(), true)) return;
+    switch (m.op) {
+    case sound_op_play: emit_play_sound(m.file.c_str(), m.volume, m.pitch); break;
+    case sound_op_at: emit_play_sound_at(m.file.c_str(), m.origin, m.volume, m.pitch, m.attenuation); break;
+    case sound_op_on: emit_play_sound_on(m.file.c_str(), m.entity_index, m.volume, m.pitch, m.attenuation); break;
+    case sound_op_stop: emit_stop_sound(m.file.c_str(), m.entity_index); break;
+    default: break;
+    }
+}
+
+void on_camera_snapshot() {
+    if (split_role() != split_world || !camera_view_overridden()) return;
+    CameraLinkMessage m;
+    m.op = camera_op_view;
+    m.owner = split_owner_name(camera_owner);
+    m.has_origin = view_override.origin;
+    std::memcpy(m.origin, view_override.o, sizeof(m.origin));
+    m.has_angles = view_override.angles;
+    std::memcpy(m.angles, view_override.a, sizeof(m.angles));
+    m.keep_mode = shadow_keep_mode;
+    send_camera_msg(m);
+}
+
+void on_camera_sound_drop() {
+    if (split_role() != split_screen) return;
+    if (camera_from_link) clear_camera_view();
+    sound_dedupe.clear();
+}
+}
+
+void ensure_camera_sound_split() {
+    if (camera_sound_split_wired) return;
+    camera_sound_split_wired = true;
+    split_bridge_on("camera", on_camera_msg);
+    split_bridge_on("sound", on_sound_msg);
+    split_bridge_snapshot(on_camera_snapshot);
+    split_bridge_on_drop(on_camera_sound_drop);
+}
+
+bool set_camera_view(Owner owner, const float* origin, const float* angles, bool keep_mode) {
+    if (split_role() == split_world) {
+        if ((camera_thread && GetCurrentThreadId() != camera_thread) || (!origin && !angles)) return false;
+        for (int i = 0; i < 3; ++i)
+            if ((origin && !finite_value(origin[i])) || (angles && !finite_value(angles[i]))) return false;
+        Override o = {origin != nullptr, angles != nullptr, {0, 0, 0}, {0, 0, 0}};
+        if (origin) std::memcpy(o.o, origin, sizeof(o.o));
+        if (angles) std::memcpy(o.a, angles, sizeof(o.a));
+        view_override = o;
+        camera_owner = owner;
+        shadow_keep_mode = keep_mode;
+        CameraLinkMessage m;
+        m.op = camera_op_view;
+        m.owner = split_owner_name(owner);
+        m.has_origin = o.origin;
+        std::memcpy(m.origin, o.o, sizeof(m.origin));
+        m.has_angles = o.angles;
+        std::memcpy(m.angles, o.a, sizeof(m.angles));
+        m.keep_mode = keep_mode;
+        if (!split_mirrored()) send_camera_msg(m); // the window copy made the same call (shadow kept for snapshots)
+        return true;
+    }
+    return set_camera_view_local(owner, origin, angles, keep_mode, false);
+}
+
 void clear_camera_view() {
+    if (split_role() == split_world) {
+        view_override.origin = view_override.angles = false;
+        camera_owner = 0;
+        shadow_keep_mode = false;
+        CameraLinkMessage m;
+        m.op = camera_op_clear;
+        if (!split_mirrored()) send_camera_msg(m);
+        return;
+    }
     view_override.origin = view_override.angles = false;
     camera_owner = 0;
+    camera_from_link = false;
     restore_third_person();
 }
 
 void clear_camera_view_of(Owner owner) {
+    if (split_role() == split_world) {
+        if (camera_view_overridden() && camera_owner == owner) {
+            view_override.origin = view_override.angles = false;
+            camera_owner = 0;
+            shadow_keep_mode = false;
+            CameraLinkMessage m;
+            m.op = camera_op_owner_gone;
+            m.owner = split_owner_name(owner);
+            send_camera_msg(m);
+        }
+        return;
+    }
     if (camera_view_overridden() && camera_owner == owner) clear_camera_view();
 }
 
 void camera_level_changed() {
     view_override.origin = view_override.angles = false;
     camera_owner = 0;
+    shadow_keep_mode = false;
+    camera_from_link = false;
     // In the middle of the level change the game's toggle may not reach the player: at the first
     // game frame that has one instead (camera_tick).
     if (switched_third_person) { restore_pending = true; restore_tries = 0; }
@@ -456,7 +825,7 @@ void camera_level_changed() {
 void camera_tick() {
     if (!restore_pending || GetCurrentThreadId() != camera_thread || !level_running()) return;
     if (camera_third_person() != 1) { restore_pending = false; return; } // first person already
-    if (!entity_by_index(1)) return;
+    if (!(split_role() == split_screen && split_linked()) && !entity_by_index(1)) return;
     if (switch_mode(false) || ++restore_tries >= 100) restore_pending = false;
 }
 

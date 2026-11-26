@@ -419,7 +419,7 @@ bool update_fights(const void* player, DWORD tick) {
 std::vector<NpcCombat> combat_npcs() { return fights; }
 
 void gameplay_tick() {
-    if (!bus || GetCurrentThreadId() != main_thread || !level_running()) return;
+    if (!bus || GetCurrentThreadId() != main_thread || !world_level_running()) return;
     static DWORD last_check = 0;
     const DWORD tick = GetTickCount();
     if (tick - last_check < 100) return; // ten times a second is enough
@@ -555,7 +555,7 @@ bool call_accept(void* self, const char* input, void* activator, void* caller, c
 }
 
 bool fire_input(std::uint32_t entity, const char* input, const char* value, std::uint32_t activator) {
-    if (!accept_entry || GetCurrentThreadId() != main_thread || !level_running()) return false;
+    if (!accept_entry || GetCurrentThreadId() != main_thread || !world_level_running()) return false;
     if (!input || !*input || std::strlen(input) > 127 || (value && std::strlen(value) > 1023)) return false;
     void* target = const_cast<void*>(entity_from_ref(entity));
     if (!target || target == entity_by_index(0)) return false; // not the world itself

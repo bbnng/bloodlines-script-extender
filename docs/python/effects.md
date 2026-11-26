@@ -201,3 +201,9 @@ def frenzy(on):
         blse.screen_effect('frenzy', None)
         blse.fx_stop('frenzy_blood')
 ```
+
+## Split mode (0.7.2)
+
+- **Works from either process:** world effects, entity effects (origin, bones, attachments, hit boxes, skeletons), screen effects and screen overlays (`screen_effect`) work whether called from the world copy or the game window copy.
+- **Screen places** are made by the world process (window-local calls are forwarded there; mirrored calls do not duplicate them).
+- **World `fx_state` / `fx_list`:** in the world process, `fx_state` reports what was sent to the game window (`running` is `1` once sent while linked). Screen overlays survive level changes and are replayed to the window automatically. See [Two game processes](process-split.md).

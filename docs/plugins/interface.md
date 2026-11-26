@@ -471,7 +471,7 @@ if (host->struct_size >= offsetof(BLSE_HostAPI, hud_font) + sizeof(host->hud_fon
 
 (b0.5.49) `int screen_size(ctx, int* width, int* height)`: the screen in pixels as the HUD overlay last drew (0 before the first frame). Positions are fractions of a screen that is usually not square: multiply a round shape's x offsets by `height / width`.
 
-(b0.5.49) `int set_chargen_clan_rule(ctx, clan, replacement)` and `int add_chargen_clan_filter(ctx, filter, user)`: clans while a character is made, as `blse.set_chargen_clan_rule` in Python (`replacement` NULL blocks, "" removes). The filter gets a `BLSE_ChargenClan` (`clan` in/out as a clan number, `clan_name`, `old_clan` the clan applied last while this character is made or -1, `block` out) for every pick after the rules. When the sheet's arrows reach a clan that is blocked (or turned into the current one), BLSE tries the next clans that way, so a filter is also asked about those. A plugin's rules and filters go when it is disabled or declines to load. Main thread.
+(b0.5.49) `int set_chargen_clan_rule(ctx, clan, replacement)` and `int add_chargen_clan_filter(ctx, filter, user)`: clans while a character is made, as `blse.set_chargen_clan_rule` in Python (`replacement` NULL blocks, "" removes). The filter gets a `BLSE_ChargenClan` (`clan` in/out as a clan number, `clan_name`, `old_clan` the clan applied last while this character is made or -1, `block` out) for every pick after the rules. When the sheet's arrows reach a clan that is blocked (or turned into the current one), BLSE tries the next clans that way, so a filter is also asked about those. A pick from the sheet's clan list goes on the same way to the clans after it, past the current one (0.7.2). A plugin's rules and filters go when it is disabled or declines to load. Main thread.
 
 ### How the overlay works
 
@@ -668,7 +668,7 @@ int add_chargen_clan_filter(void *context, BLSE_ChargenClanFilterFn filter, void
 Control which clans a new character can be. (b0.5.49) Every way the clan is set goes through these: the questionnaire, the sheet's clan arrows, the console; only while a character is being made.
 
 - `set_chargen_clan_rule`: picking `clan` (a name such as `"Brujah"`; case is ignored) gives `replacement` instead; `replacement` `NULL` blocks it (the current clan stays); `""` removes the rule. The later rule for the same clan wins.
-- `add_chargen_clan_filter`: your filter sees every pick after the rules and may set `clan` (a clan number) or `block`. A blocked pick leaves the game's current clan, and the sheet shows it. The sheet's arrows skip a blocked clan (or one turned into the current one): the filter is then also asked about the next clans that way.
+- `add_chargen_clan_filter`: your filter sees every pick after the rules and may set `clan` (a clan number) or `block`. A blocked pick leaves the game's current clan, and the sheet shows it. The sheet's arrows skip a blocked clan (or one turned into the current one): the filter is then also asked about the next clans that way. A pick from the clan list goes on to the clans after it, past the current one (0.7.2), so the list never keeps showing a refused clan.
 - A plugin's rules and filters go when it is disabled or declines to load. A crash in the filter disables the plugin (the pick then goes through unchanged). Main thread. Return 1 or 0.
 - What the player chose is reported by the [character creation events](events-and-filters.md#character-creation).
 
@@ -678,3 +678,9 @@ static void BLSE_CALL no_malkavians(BLSE_ChargenClan *c, void *user) {
 }
 host->add_chargen_clan_filter(host->context, no_malkavians, NULL);
 ```
+
+## Split mode (0.7.2)
+
+- **HUD overlay, menus, windows and 3D scenes** are window-only (refused in `BLSE_SPLIT_WORLD`).
+- **Camera overrides, sounds and `hide_game_hud`** work from `BLSE_SPLIT_WORLD` too (bridged to the window; matching sounds played by both copies within 1 s play once). Camera calls made inside a mirrored trigger (key, click, menu or typed command) in `BLSE_SPLIT_WORLD` are skipped so they do not fight the window copy; for a camera move driven by world data from such a handler, send it with `split_send` or apply it from a world-only event. Camera queries (`camera_view`, `camera_get` third-person) and `hud_input_text` stay window-only.
+- **Window events and keys:** key, HUD click and menu events (except `blse.mouse_move`) are forwarded to `BLSE_SPLIT_WORLD` when a mod subscribes there, and `key_state` answers from mirrored key state while linked. See [Two game processes](process-split.md).

@@ -191,7 +191,7 @@ SaveLoadResult install_saveload(const char* profile, MessageBus& message_bus, DW
 }
 
 bool player_target(TargetKind kind, TargetInfo& out) {
-    if (!targets_available || !level_running()) return false;
+    if (!targets_available || !world_level_running()) return false;
     const void* player = entity_by_index(1);
     if (!player) return false;
     const void* e = nullptr;
@@ -228,7 +228,7 @@ std::string target_payload(const TargetInfo& t) {
 }
 
 int player_stealth() {
-    if (!targets_available || !level_running()) return -1;
+    if (!targets_available || !world_level_running()) return -1;
     const void* player = entity_by_index(1);
     if (!player) return -1;
     const int v = read_raw(player, stealth_field);
@@ -236,7 +236,7 @@ int player_stealth() {
 }
 
 void saveload_tick() {
-    if (!targets_available || GetCurrentThreadId() != main_thread || !level_running()) return;
+    if (!targets_available || GetCurrentThreadId() != main_thread || !world_level_running()) return;
     // The stealth level (not the meter, which changes constantly): published when it changes.
     const int stealth = player_stealth();
     const int level = stealth < 0 ? -1 : stealth >> 8;

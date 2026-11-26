@@ -3,6 +3,7 @@
 #include <windows.h>
 #include "patch_registry.h"
 #include "message_bus.h"
+#include "split_link.h"
 #include <climits>
 #include <cstring>
 namespace blse {
@@ -67,6 +68,7 @@ bool GameSaveStore::set_reserved(const char* key, const void* data, std::size_t 
 bool GameSaveStore::get_reserved(const char* key, std::string& out) { return valid_topic(key) && reserved_topic(key) && load(key, out); }
 
 bool GameSaveStore::store(const char* key, const void* data, std::size_t size) {
+    if (split_refuse_world_feature("saved data", "kept by the world process of the split; not saved here")) return false;
     if (size > max_save_value || (!data && size)) return false;
     if ((data || size) && !save_key_fits_line(key)) return false;
     const bool remove = !data && !size;
@@ -102,6 +104,7 @@ bool GameSaveStore::store(const char* key, const void* data, std::size_t size) {
 }
 
 bool GameSaveStore::load(const char* key, std::string& out) {
+    if (split_refuse_world_feature(nullptr, nullptr)) return false;
     py::Object* dict = nullptr;
     if (open(false, &dict) != Dict::found) return false;
     bool ok = false;

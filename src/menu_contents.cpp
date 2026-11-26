@@ -9,6 +9,8 @@
 #include "input.h"
 #include "hud_overlay.h"
 #include "patch_registry.h"
+#include "split_bridge.h"
+#include "split_link.h"
 #include <windows.h>
 #include <algorithm>
 #include <cstdint>
@@ -536,6 +538,7 @@ unsigned find(unsigned root, const char* path) {
 MenuResult locate(const char* screen, const char* path, unsigned& vpanel, void** object = nullptr) {
     vpanel = 0;
     if (object) *object = nullptr;
+    if (split_refuse_window_feature("menus", "this is the world process of the split; menus live in the game window's process")) return MenuResult::failed;
     if (!on_menu_thread() || !vgui_panels()) return MenuResult::failed;
     const unsigned root = screen_root(screen);
     if (!root) return MenuResult::not_open;
@@ -1491,6 +1494,7 @@ void forget_window(const std::string& name) {
 }
 
 MenuResult window_create(Owner owner, const char* name, const char* title_given, int x, int y, int w, int h) {
+    if (split_refuse_window_feature("menus", "this is the world process of the split; menus live in the game window's process")) return MenuResult::failed;
     const std::string shown = ui_text(title_given ? title_given : "");
     const char* title = shown.c_str();
     if (!valid_window_name(name) || w <= 0 || h <= 0) return MenuResult::failed;
@@ -1530,6 +1534,7 @@ MenuResult window_create(Owner owner, const char* name, const char* title_given,
 }
 
 MenuResult window_show(Owner owner, const char* name, bool visible) {
+    if (split_refuse_window_feature("menus", "this is the world process of the split; menus live in the game window's process")) return MenuResult::failed;
     if (!on_menu_thread() || !vgui_panels()) return MenuResult::failed;
     Window* w = window_named(name);
     if (!w) return MenuResult::not_open;
@@ -1540,6 +1545,7 @@ MenuResult window_show(Owner owner, const char* name, bool visible) {
 }
 
 MenuResult window_remove(Owner owner, const char* name) {
+    if (split_refuse_window_feature("menus", "this is the world process of the split; menus live in the game window's process")) return MenuResult::failed;
     if (!on_menu_thread() || !vgui_panels()) return MenuResult::failed;
     Window* w = window_named(name);
     if (!w) return MenuResult::not_open;
@@ -2090,7 +2096,7 @@ void places_of(void* self, ButtonPlaces& out) {
 
 bool hover_listened() {
     MessageBus* bus = menu_bus();
-    return bus && bus->subscriber_count(BLSE_MSG_MENU_HOVER) != 0;
+    return bus && (bus->subscriber_count(BLSE_MSG_MENU_HOVER) != 0 || split_wanted(BLSE_MSG_MENU_HOVER));
 }
 
 // A wrapper saw a hover, leave, press or click: the rule's sound, and blse.menu_hover queued.

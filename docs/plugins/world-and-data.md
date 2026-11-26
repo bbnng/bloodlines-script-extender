@@ -1425,3 +1425,8 @@ static void close_lock_screen(const BLSE_HostAPI *host) {
 ```
 
 Close the screen (and end the request) on every `BLSE_MSG_SKILL_ATTEMPT_END`; a level end ends the request anyway.
+
+## Split mode (0.7.2)
+
+- **Saved data (`save_set`, `db_set`, `entity_set`, `wear_outfit`)** belongs to the world process; calls from the linked window process are refused (`0`) with one log line.
+- **Bridged automatically to the game window:** bone modifiers, per-entity materials, alpha fades, scaled player movement (`view` / `collision`), `time_scale` (slowest across both engines wins), `set_item` / `reset_item`, and new item classes (`add_item_class`). See [Two game processes](process-split.md).

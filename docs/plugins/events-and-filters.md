@@ -1057,3 +1057,9 @@ static void BLSE_CALL dialog(BLSE_DialogLine *d, void *user) {
     if (!d->is_reply && strstr(d->file, "jack_tutorial.dlg") && d->line == 24) d->replace_text = "Just the basics.";
 }
 ```
+
+## Split mode (0.7.2)
+
+- **`BLSE_MSG_SPLIT_LINK` (`"blse.split_link"`)**: published in both processes with payload `"1"` (connected) or `"0"` (disconnected).
+- **Character creation**: every `BLSE_MSG_CHARGEN_*` event arrives in both processes, and clan rules/filters apply in the world process.
+- **Save/load and targets**: save/load events and player targets run in the world process (`BLSE_MSG_SAVE_DELETED` runs in the game window's process); window events (keys, HUD clicks, menus, except `mouse_move`) reach the world copy when subscribed there. See [Two game processes](process-split.md).

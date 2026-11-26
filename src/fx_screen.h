@@ -48,6 +48,7 @@ struct ScreenOverlay {
     std::uint64_t made = 0;     // creation number, for equal orders
     void* handle = nullptr;     // the IMaterial (game side)
     void* handle_module = nullptr; // the MaterialSystem.dll it came from
+    bool from_link = false;     // 0.7.2: received from the world process over the split link
 };
 
 enum class OverlayResult { ok, invalid, full, unavailable, no_material, no_overlay };
@@ -61,6 +62,7 @@ public:
     OverlayResult set(const ScreenOverlay& overlay, bool* material_changed = nullptr);
     bool remove(Owner owner, const char* id, ScreenOverlay* removed = nullptr);
     std::vector<ScreenOverlay> remove_owner(Owner owner);
+    std::vector<ScreenOverlay> remove_from_link();
     const ScreenOverlay* find(Owner owner, const char* id) const;
     ScreenOverlay* find(Owner owner, const char* id);
     std::vector<std::string> ids(Owner owner) const;
@@ -86,5 +88,24 @@ void screen_overlays_remove_owner(Owner owner);
 bool screen_overlays_available(const char** reason = nullptr);
 void screen_overlays_engine_restart(Owner python); // client.dll is new; Python's overlays end
 void screen_overlays_tick();                       // installs the redirect again in a new client.dll
+void init_screen_overlays_split();                 // 0.7.2: split-mode bridge wiring
+
+// Split bridge codec (0.7.2, pure; tested in unit_tests).
+enum OverlayLinkOp : std::uint8_t { overlay_op_set = 0, overlay_op_alpha = 1, overlay_op_remove = 2, overlay_op_owner_gone = 3 };
+struct OverlayLinkMessage {
+    std::uint8_t op = overlay_op_set;
+    std::string owner;
+    std::string id;
+    std::string material;
+    float alpha = 1;
+    float blur = 0;
+    float expand = 0;
+    std::uint32_t rgb = 0xFFFFFF;
+    int frame = frame_full;
+    int order = 0;
+    bool visible = true;
+};
+std::string encode_overlay_link(const OverlayLinkMessage& m);
+bool decode_overlay_link(const void* data, std::size_t size, OverlayLinkMessage& out);
 }
 #endif

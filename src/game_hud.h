@@ -35,6 +35,8 @@ private:
 };
 // hidehud's value while the HUD is hidden: the player's own with bit 4 (hide all) set. Exposed for tests.
 int hidehud_while_hidden(int saved);
+// 0.7.2: effective hidden state combining local requests and the world process's remote flag.
+bool game_hud_effective_hidden(const HudHides& hides, bool remote_hidden);
 
 // Once per engine start: watches level ends; requests from before are dropped.
 void init_game_hud(MessageBus& bus, DWORD main_thread, void (*log)(const char*));

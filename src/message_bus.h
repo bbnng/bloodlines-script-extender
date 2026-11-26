@@ -62,15 +62,24 @@ public:
     // Returns false for invalid arguments or when nesting exceeds max_publish_depth.
     bool publish(const char* topic, const void* payload, std::size_t size);
     std::size_t subscriber_count(const char* topic) const;
+    // Subscribers other than internal_owner (for split-link event forwarding).
+    std::size_t external_subscriber_count(const char* topic) const;
+    // Incremented whenever subscriptions change (subscribe, unsubscribe, remove_owner).
+    std::uint64_t revision() const { return revision_; }
     std::size_t size() const { return entries_.size(); } // every subscription (blse_debug)
     // Nesting of publish calls; restored after a caught plugin crash that skipped a publish.
     unsigned depth() const { return depth_; }
     void restore_depth(unsigned depth) { depth_ = depth; }
+    // Optional tap called after local subscribers (installed only in the game window of a split).
+    using PublishTap = void (*)(const char* topic, const void* payload, std::size_t size);
+    void set_publish_tap(PublishTap tap) { tap_ = tap; }
 private:
     struct Entry { Owner owner; Subscription id; std::string topic; MessageCallback callback; void* user; };
     std::vector<Entry> entries_;
     Subscription next_ = 1;
     unsigned depth_ = 0;
+    std::uint64_t revision_ = 0;
+    PublishTap tap_ = nullptr;
 };
 }
 #endif

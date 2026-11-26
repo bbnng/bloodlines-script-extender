@@ -27,9 +27,15 @@ void set_game_loaded_callback(void (*callback)(const char* map));
 // True while a level is running: after level_init, before level_shutdown, and not inside the
 // game's own LevelInit/LevelShutdown (where it creates or destroys the level's entities).
 bool level_running();
+// True while this process's own server (vampire.dll) runs a level (0.7.2: false in the linked
+// game window process of a process split, where client.dll only shows the world process's level).
+bool world_level_running();
 // Memory Expansion's process split, game process: client.dll shows a level of the world's process
 // (split_link.cpp), so the client-side features see a running level.
 void set_client_level_running(bool running);
+#ifdef BLSE_OFFLINE_TESTS
+void set_level_state_for_tests(bool server_active, bool inside_call);
+#endif
 GameEventsResult install_game_events(HMODULE vampire_dll, MessageBus& bus, DWORD main_thread, void (*log)(const char*));
 // blse.level_change (b0.5.48): engine.dll's IVEngineServer::ChangeLevel (VEngineServer014 slot 9),
 // hooked at its entry (5 bytes), not in the slot, so a mod that hooks the slot (CaineWorld) keeps
@@ -48,6 +54,11 @@ const void* follow_jumps(const void* code);
 // True if the first `length` bytes of `code` contain a pointer to the NUL-terminated `text`
 // inside `module` (how BLSE recognizes a game function by its scope-trace name).
 bool mentions_string(const void* code, std::size_t length, const char* text, HMODULE module);
+// 0.7.2: Memory Expansion's world process only. Wraps IDedicatedServerAPI::RunFrame (engine.dll,
+// VENGINE_HLDS_API_VERSION001 slot 2, which that process's loop calls every tick): after a RunFrame in
+// which no GameFrame ran (main menu, menus, Character Creation, or sv.paused), `work` runs on the main
+// thread. Null when installed, else why not.
+const char* install_world_paused_frames(HMODULE engine_dll, void (*work)());
 // The map of the running level ("" when none), for crash reports.
 const char* current_map();
 }

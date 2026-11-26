@@ -91,7 +91,7 @@ void* vfunc(const void* e, int slot) {
 }
 template <class T> T at(std::uint32_t rva) { return reinterpret_cast<T>(base + rva); }
 
-bool ready() { return available && GetCurrentThreadId() == main_thread && level_running(); }
+bool ready() { return available && GetCurrentThreadId() == main_thread && world_level_running(); }
 bool word_ok(const char* s, std::size_t max) {
     if (!s || !*s || std::strlen(s) > max) return false;
     for (const char* c = s; *c; ++c)

@@ -118,7 +118,7 @@ void copy_text(const char* p, char (&out)[128]) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { out[0] = 0; }
 }
 
-bool ready() { return available && GetCurrentThreadId() == main_thread && level_running(); }
+bool ready() { return available && GetCurrentThreadId() == main_thread && world_level_running(); }
 bool is_animating(const void* e) { return e && rtti_derives_from(e, ".?AVCBaseAnimating@@"); }
 bool is_npc(const void* e) { return e && rtti_derives_from(e, ".?AVCAI_BaseNPC@@"); }
 bool is_combat_character(const void* e) { return e && rtti_derives_from(e, ".?AVCBaseCombatCharacter@@"); }
@@ -1380,7 +1380,7 @@ void animation_engine_restart() {
 bool animation_available() { return available; }
 
 void animation_tick() {
-    if (!available || GetCurrentThreadId() != main_thread || !level_running()) return;
+    if (!available || GetCurrentThreadId() != main_thread || !world_level_running()) return;
     if (!early_rules.empty() && activities_known()) apply_kept_rules(); // rules waiting for the activity names
     if (!events_installed && !events_failed && (wanted(BLSE_MSG_ANIM_STARTED) || wanted(BLSE_MSG_ANIM_ENDED))) install_events();
     if (!resolve_installed && (wanted(BLSE_MSG_ANIM_CHOSEN) || !rules.empty() || !filters.empty())) install_resolve();

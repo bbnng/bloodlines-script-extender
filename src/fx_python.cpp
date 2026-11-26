@@ -147,7 +147,7 @@ py::Object* m_fx_start(py::Object*, py::Object* args) {
     FxOptions o;
     if (const char* why = parse_place(place, p)) return error(api->ExcValueError, why);
     if (const char* why = parse_options(options, o)) return error(api->ExcValueError, why);
-    try { return fx_result(fx_manager().start(owner, id, definition, p, o), "fx_start", id); } catch (...) { return error(api->ExcRuntimeError, "out of memory"); }
+    try { return fx_result(fx_start(owner, id, definition, p, o), "fx_start", id); } catch (...) { return error(api->ExcRuntimeError, "out of memory"); }
 }
 
 py::Object* m_fx_move(py::Object*, py::Object* args) {
@@ -156,7 +156,7 @@ py::Object* m_fx_move(py::Object*, py::Object* args) {
     if (!api->ArgParseTuple(args, "sO:fx_move", &id, &place)) return nullptr;
     FxPlace p;
     if (const char* why = parse_place(place, p)) return error(api->ExcValueError, why);
-    try { return fx_result(fx_manager().move(owner, id, p), "fx_move", id); } catch (...) { return error(api->ExcRuntimeError, "out of memory"); }
+    try { return fx_result(fx_move(owner, id, p), "fx_move", id); } catch (...) { return error(api->ExcRuntimeError, "out of memory"); }
 }
 
 py::Object* m_fx_options(py::Object*, py::Object* args) {
@@ -164,24 +164,24 @@ py::Object* m_fx_options(py::Object*, py::Object* args) {
     py::Object* options = nullptr;
     if (!api->ArgParseTuple(args, "sO:fx_options", &id, &options)) return nullptr;
     FxStateInfo info;
-    if (!fx_manager().state(owner, id, info)) return integer(0);
+    if (!fx_state(owner, id, info)) return integer(0);
     FxOptions o = info.options; // changes only the options given
     if (const char* why = parse_options(options, o)) return error(api->ExcValueError, why);
-    try { return fx_result(fx_manager().set_options(owner, id, o), "fx_options", id); } catch (...) { return error(api->ExcRuntimeError, "out of memory"); }
+    try { return fx_result(fx_set_options(owner, id, o), "fx_options", id); } catch (...) { return error(api->ExcRuntimeError, "out of memory"); }
 }
 
 py::Object* m_fx_stop(py::Object*, py::Object* args) {
     const char* id = nullptr;
     int now = 0;
     if (!api->ArgParseTuple(args, "s|i:fx_stop", &id, &now)) return nullptr;
-    return integer(fx_manager().stop(owner, id, now != 0) ? 1 : 0);
+    return integer(fx_stop(owner, id, now != 0) ? 1 : 0);
 }
 
 py::Object* m_fx_list(py::Object*, py::Object* args) {
     if (!api->ArgParseTuple(args, ":fx_list")) return nullptr;
     py::Object* out = api->ListNew(0);
     if (!out) return nullptr;
-    for (const auto& id : fx_manager().list(owner)) {
+    for (const auto& id : fx_list(owner)) {
         py::Object* s = api->StringFromString(id.c_str());
         if (!s || api->ListAppend(out, s) != 0) { py::decref(s); py::decref(out); return nullptr; }
         py::decref(s);
@@ -200,7 +200,7 @@ py::Object* m_fx_state(py::Object*, py::Object* args) {
     const char* id = nullptr;
     if (!api->ArgParseTuple(args, "s:fx_state", &id)) return nullptr;
     FxStateInfo s;
-    if (!fx_manager().state(owner, id, s)) return none();
+    if (!fx_state(owner, id, s)) return none();
     py::Object* d = api->DictNew();
     if (!d) return nullptr;
     py::Object* place = nullptr;

@@ -75,5 +75,30 @@ struct ChargenSession {
     std::string clan_name, gender, name, history;
 };
 std::string chargen_finished_payload(const ChargenSession& s);
+
+// 0.7.2: split bridge codec and test helpers.
+enum ChargenLinkOp : std::uint8_t {
+    chargen_op_started = 0,
+    chargen_op_step = 1,
+    chargen_op_answer = 2,
+    chargen_op_cancelled = 3,
+    chargen_op_gender = 4,
+    chargen_op_clan = 5,
+    chargen_op_history = 6,
+    chargen_op_points = 7,
+    chargen_op_autolevel = 8,
+    chargen_op_finished = 9,
+};
+struct ChargenLinkMessage {
+    std::uint8_t op = chargen_op_started;
+    std::string a;
+    std::string b;
+};
+std::string encode_chargen_link(const ChargenLinkMessage& m);
+bool decode_chargen_link(const void* data, std::size_t size, ChargenLinkMessage& out);
+#ifdef BLSE_OFFLINE_TESTS
+void chargen_test_bind(MessageBus& bus, DWORD main_thread);
+void chargen_test_start(int mode);
+#endif
 }
 #endif

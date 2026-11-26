@@ -60,10 +60,12 @@
 #include "outfits_python.h"
 #include "scene_python.h"
 #include "fx.h"
+#include "fx_screen.h"
 #include "fx_python.h"
 #include "scene_view.h"
 #include "draw_callbacks.h"
 #include "split_link.h"
+#include "split_bridge.h"
 #include "split_python.h"
 #include "menu_sounds.h"
 #include "skill_attempts.h"
@@ -105,6 +107,7 @@ struct State {
 // Never destroyed: plugins stay loaded until process exit and may call into the bus.
 State* state = nullptr;
 bool menus_done = false; // per engine start (checked again after a restart: the DLLs may have been reloaded)
+bool world_saveload_done = false; // 0.7.2: role 1 installs save/load and player targets once game events are in
 
 void __cdecl plugin_log(const char* message) { if (message) log::write(message); }
 
@@ -366,6 +369,7 @@ void frame_work() {
     entity_data_tick(); // b0.5.40: a new level's stored values are matched to its entities
     item_tick(state ? &state->bus : nullptr);
     if (state && state->plugins) state->plugins->run_tasks();
+    split_bridge_sync_interest(); // 0.7.2: send world event interest when bus subscriptions changed
 }
 void flush_python();
 // Memory Expansion's process split, game process: while the game shows a level of the world process,
@@ -373,6 +377,9 @@ void flush_python();
 // calls GameFrame): plugin tasks, Python messages and blse.game_frame, as single player has them.
 void split_game_frame() {
     input_tick(true);
+    camera_tick(); // 0.7.2: third-person restore in the window process
+    fx_tick(); // 0.7.2: client emitters and screen overlays in the window process
+    item_tick(nullptr); // 0.7.2: apply item changes to client records parsed later
     flush_python();
     if (state && state->plugins) state->plugins->run_tasks();
     if (state && state->bus.subscriber_count(BLSE_MSG_GAME_FRAME)) {
@@ -388,8 +395,11 @@ void paint_tick() {
     game_hud_tick(); // parts that switch themselves on are hidden again while a mod hides the HUD
     menu_tick();
     cvar_tick(state ? &state->bus : nullptr);
-    if (split_client_level()) split_game_frame();
-    else if (!level_running() && state && state->plugins) state->plugins->run_tasks(); // no game frames then
+    if (split_client_level_shown()) split_game_frame();
+    else {
+        if (split_role() == split_screen) screen_overlays_tick();
+        if (!level_running() && state && state->plugins) state->plugins->run_tasks(); // no game frames then
+    }
 }
 
 // Safe point (end of server frame, before level events): deliver queued Python messages.
@@ -400,6 +410,7 @@ void flush_python() {
 // Python scripts from <root>\scripts (the old loose folder, still read but not created; new mods
 // use mod folders), then <mod>\blse\scripts; after plugins (so they can talk to them), before post_load.
 void run_python_scripts(State& s) {
+    MirroredScope mirrored;
     reload_translations(); // edited translation files and blse.ini are read again with the scripts
     if (!s.module_installed) return;
     if (s.module) s.module->capture_error_output(); // tracebacks also go to blse.log (b0.5.40; always, b0.5.43)
@@ -540,7 +551,10 @@ void hook_game_events(State& s, bool final) {
 }
 
 // b0.5.47: a character creation still open when the level ends is cancelled (or finished after Accept).
-void on_level_shutdown(const char*, const void*, std::size_t, void*) { chargen_level_shutdown(); }
+void on_level_shutdown(const char*, const void*, std::size_t, void*) {
+    chargen_level_shutdown();
+    item_classes_level_shutdown(); // 0.7.2: drop window's remote item class map
+}
 
 void on_entity_removed(const char*, const void* payload, std::size_t size, void*) {
     const std::string data(static_cast<const char*>(payload), size);
@@ -548,9 +562,11 @@ void on_entity_removed(const char*, const void* payload, std::size_t size, void*
     const std::size_t b = a == std::string::npos ? std::string::npos : data.find('\0', a + 1);
     if (b == std::string::npos) return;
     const std::uint32_t handle = static_cast<std::uint32_t>(std::strtoul(data.c_str() + b + 1, nullptr, 10));
-    entity_data_entity_removed(handle, data.substr(0, a).c_str(), data.substr(a + 1, b - a - 1).c_str());
+    const std::string cls = data.substr(0, a);
+    entity_data_entity_removed(handle, cls.c_str(), data.substr(a + 1, b - a - 1).c_str());
     models_entity_removed(handle);     // b0.5.47: kept scales and looks end with their entity,
     appearance_entity_removed(handle); // not when a load replaces the level
+    item_classes_entity_removed(handle, cls.c_str()); // 0.7.2: notify window of removed new-class item
 }
 
 // blse.new_game: a level start that is not a load, in a game state without BLSE's session marker
@@ -574,7 +590,7 @@ void on_level_init(const char*, const void* payload, std::size_t size, void* use
     }
     saveload_level_init(fields[3] == "1");
     chargen_level_init(fields[3] == "1", !fields[1].empty() || !fields[2].empty()); // no creation in a loaded game
-    if (split_role() == split_screen) return; // process split: the world's process tells new games (its Python has the game)
+    if (split_client_level()) return; // 0.7.2: skip only when showing the world's level; fallback role 2 still detects new games
     if (!s.saves || fields[3] == "1") return; // restored from a save: game_loaded marks it
     std::string marker;
     if (s.saves->get_reserved(session_key, marker)) return;
@@ -624,6 +640,7 @@ void first_start(State& s) {
     else log::writef("crash log unavailable: %s", crash_reason);
     bind_python(s);
     s.console = new ConsoleRegistry(s.main_thread, plugin_log);
+    split_bridge_set_console(s.console); // 0.7.2: forwarded commands and [world] prints
     s.console->add(0, "blse", "Shows BLSE status, loaded plugins and mod console commands.", builtin_blse, &s);
     s.console->add(0, "blse_debug", "Logs the game's memory and what BLSE holds (to compare across loads).", builtin_debug, &s);
     s.console->add(0, "anim_models", "Lists animation files mods add to models, and the models changed so far (text: only those containing it).",
@@ -744,6 +761,7 @@ void restart(State& s) {
     s.hooks_done = false; // vampire.dll was reloaded; hook its new vtable from the later callbacks
     animation_engine_restart(); // animation rules from the scripts below are kept until init_animation sees the new vampire.dll
     entity_events_ready = false; // set again if entity events install on the new vampire.dll
+    world_saveload_done = false;
     menus_done = false;   // menu events and the HUD overlay are checked again at the final callback
     reset_menu_state();
     draw_callbacks_engine_restart(); // device loss watched again (MaterialSystem.dll may be new)
@@ -791,11 +809,27 @@ void install_menus(State& s) {
     log::writef(sl.installed ? "save/load: %s" : "save/load unavailable: %s", sl.reason);
 }
 
+void world_paused_work() {
+    split_link_poll();
+    split_bridge_sync_interest();
+}
+
 void later_callback(bool final) {
     try {
         if (state && GetCurrentThreadId() == state->main_thread) {
             hook_game_events(*state, final);
             attach_console(*state, final);
+            // 0.7.2: in the world process of a split, loaded_client never arrives, so install
+            // save/load hooks and player targets here once game events are installed.
+            if (!final && split_role() == split_world && state->hooks_done && !world_saveload_done) {
+                world_saveload_done = true;
+                const SaveLoadResult sl = install_saveload(state->info.build_profile, state->bus, state->main_thread, plugin_log);
+                log::writef(sl.installed ? "save/load: %s" : "save/load unavailable: %s", sl.reason);
+                // 0.7.2: the window's messages (main menu, Character Creation, typed commands) also while the world is paused or idle
+                const char* why = install_world_paused_frames(GetModuleHandleW(L"engine.dll"), world_paused_work);
+                if (why) log::writef("split link: messages wait while the world is paused: %s", why);
+                else log::write("split link: messages from the game process also while the world is paused");
+            }
             if (final) {
                 log_modules("ready");
                 if (!init_camera(GetModuleHandleW(L"client.dll"))) log::write("camera unavailable: client.dll is not loaded");

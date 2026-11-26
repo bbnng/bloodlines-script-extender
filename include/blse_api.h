@@ -739,7 +739,8 @@ typedef int (BLSE_CALL *BLSE_ScreenSizeFn)(void *context, int *width, int *heigh
  * when the clan is picked. add_chargen_clan_filter: `filter` sees every pick after the rules and may set
  * `clan` (a clan number) or `block`. Main thread. A blocked pick leaves the game's current clan, and the
  * sheet shows it. The sheet's arrows skip a blocked clan: the filter is then also asked about the next
- * clans that way. */
+ * clans that way. A pick from the sheet's clan list goes on to the clans after it, past the current one
+ * (0.7.2). */
 typedef struct BLSE_ChargenClan {
     int clan;              /* in/out: the clan number the game is about to apply */
     const char *clan_name; /* in: its name */
@@ -2004,6 +2005,9 @@ typedef struct BLSE_PluginInfo {
  * could no longer be tried, e.g. the lockpicks were taken away). */
 #define BLSE_MSG_SKILL_ATTEMPT "blse.skill_attempt"
 #define BLSE_MSG_SKILL_ATTEMPT_END "blse.skill_attempt_end"
+/* Process split link state change (0.7.2): published on the main thread in both processes when
+ * the split link connects ("1") or disconnects ("0"). Never published in single player (role 0). */
+#define BLSE_MSG_SPLIT_LINK "blse.split_link"
 
 #ifdef __cplusplus
 }

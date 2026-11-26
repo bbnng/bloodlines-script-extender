@@ -541,3 +541,8 @@ def on_load(topic, data):
     state['kills'] = getattr(__main__.G, 'mymod_kills', 0)
 blse.subscribe('blse.after_load', on_load)
 ```
+
+## Split mode (0.7.2)
+
+- **Saved data (`db_set`, `entity_set`, `G`) belongs to the world process.** Calling `db_set` or `entity_set` from the game window's process while linked returns `0` and logs one explanation in `blse.log`, so data is never written to a copy that is not saved.
+- **Settings and JSON files (`ini_set`, `json_write`)**: both copies run your script in split mode, so write shared files from one copy only (for game data, check `blse.split_role() != 2`). See [Two game processes](process-split.md).

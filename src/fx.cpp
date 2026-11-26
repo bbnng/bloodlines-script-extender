@@ -14,6 +14,8 @@
 #include "module_check.h"
 #include "patch_registry.h"
 #include "python_module.h"
+#include "split_bridge.h"
+#include "split_link.h"
 #include "world.h"
 #include <windows.h>
 #include <cctype>
@@ -21,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 namespace blse {
 namespace {
@@ -262,6 +265,31 @@ void* client_entity_at(int index) {
     return read_ptr(client.list + 12 * index + 4);
 }
 
+// 0.7.2: client-side bone lookup for window-copy entity effects in split mode (same studiohdr_t
+// layout as appearance.cpp read_skeleton: entity +0x6ac model ptr, hdr +0xf0 bone count, +0xf4 table,
+// 0xa0 bytes per bone, +0 name offset).
+constexpr std::size_t client_model_offset = 0x6AC, hdr_bone_count = 0xF0, hdr_bone_table = 0xF4, studio_bone_size = 0xA0;
+constexpr int max_client_bones = 128;
+int client_bone_index(void* ce, const char* name) {
+    if (!ce || !name || !*name) return -1;
+    __try {
+        const auto* hdr = *reinterpret_cast<const unsigned char* const*>(static_cast<const unsigned char*>(ce) + client_model_offset);
+        if (!hdr) return -1;
+        const int count = *reinterpret_cast<const int*>(hdr + hdr_bone_count);
+        const int table = *reinterpret_cast<const int*>(hdr + hdr_bone_table);
+        if (count <= 0 || count > max_client_bones || table <= 0) return -1;
+        for (int b = 0; b < count; ++b) {
+            const unsigned char* bone = hdr + table + static_cast<std::size_t>(b) * studio_bone_size;
+            const int name_off = *reinterpret_cast<const int*>(bone);
+            if (name_off <= 0 || name_off > 0x100000) continue;
+            const char* bname = reinterpret_cast<const char*>(bone + name_off);
+            if (_stricmp(bname, name) == 0) return b;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return -1;
+}
+
 // True if `emitter` is still the emitter BLSE made (handle `handle`) and still in the pool.
 bool emitter_alive(void* emitter, std::uint32_t handle) {
     if (!client.ok || !emitter || client.module != GetModuleHandleW(L"client.dll")) return false;
@@ -467,16 +495,53 @@ void server_options(std::uint32_t handle, const FxOptions& o) {
     if (o.size_set) write_float(p + s_size, o.size);
 }
 
+constexpr char topic_fx[] = "fx";
+constexpr char topic_fx_screen[] = "fx_screen";
+constexpr char topic_fx_pre[] = "fx_pre";
+std::set<std::string> precache_asked; // window role 2: definitions requested via blse.link.fx_pre this level
+
+void request_remote_precache(const char* definition) {
+    if (!definition || !*definition) return;
+    std::string key = definition;
+    for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (precache_asked.count(key)) return;
+    precache_asked.insert(key);
+    LinkWriter w;
+    w.str(definition);
+    split_bridge_send(topic_fx_pre, w);
+}
+
 // ---------------------------------------------------------------- the backend
 class GameBackend : public FxBackend {
 public:
     const char* unavailable(FxPlaceKind kind) override {
+        if (split_role() == split_world) {
+            if (!check_engine()) return engine.reason;
+            if (kind == FxPlaceKind::screen) return check_server() ? nullptr : server.reason;
+            return nullptr;
+        }
+        if (split_role() == split_screen && split_linked()) {
+            if (kind == FxPlaceKind::screen) return nullptr; // forwarded to world
+            return check_client() ? nullptr : client.reason;
+        }
         if (!check_engine()) return engine.reason;
         if (kind == FxPlaceKind::screen) return check_server() ? nullptr : server.reason;
         return check_client() ? nullptr : client.reason;
     }
-    bool level_ready() override { return level_running() && entity_by_index(1) != nullptr; }
-    FxResult check_definition(const char* definition) override { return fx_precache(definition); }
+    bool level_ready() override {
+        if (split_role() == split_screen && split_linked())
+            return split_client_level() && check_client() && client_entity_at(1) != nullptr;
+        return world_level_running() && entity_by_index(1) != nullptr;
+    }
+    FxResult check_definition(const char* definition) override {
+        if (split_role() == split_screen && split_linked()) {
+            if (!valid_fx_definition(definition)) return FxResult::invalid;
+            if (!definition_exists(definition)) return FxResult::no_definition;
+            if (check_client() && client_particle_index(definition) <= 0) request_remote_precache(definition);
+            return FxResult::ok;
+        }
+        return fx_precache(definition);
+    }
 
     FxMake make(FxRecord& r) override {
         if (r.place.kind == FxPlaceKind::screen) return make_screen(r);
@@ -484,6 +549,7 @@ public:
     }
     // Dead as BLSE's kill check sees it (damage.h): health 0 or less, or the life state not alive.
     bool entity_dead(const FxRecord& r) override {
+        if (split_role() == split_screen && split_linked()) return false; // world process checks entity_dead
         // The entity it was made on (its handle): once that is gone, an index would find another one.
         const void* e = r.server_handle ? entity_from_handle(r.server_handle) : entity_from_ref(r.place.entity);
         std::uint32_t health = 0, life = 0;
@@ -498,11 +564,15 @@ public:
             return e && entity_named_ours(e, r.serial);
         }
         if (!emitter_alive(r.emitter, r.client_handle)) return false;
-        if (r.place.kind == FxPlaceKind::entity && r.place.attach == FxAttach::origin && !entity_from_handle(r.server_handle)) {
-            // Not parented in the game (BLSE moves it): stopped here when its entity is gone.
-            FxRecord copy = r;
-            stop(copy, false);
-            return false;
+        if (r.place.kind == FxPlaceKind::entity && r.place.attach == FxAttach::origin) {
+            const bool split_client = r.resolved || (split_role() == split_screen && split_linked());
+            const bool entity_ok = split_client ? (client_entity_at(r.client_index) != nullptr) : (entity_from_handle(r.server_handle) != nullptr);
+            if (!entity_ok) {
+                // Not parented in the game (BLSE moves it): stopped here when its entity is gone.
+                FxRecord copy = r;
+                stop(copy, false);
+                return false;
+            }
         }
         return true;
     }
@@ -519,7 +589,8 @@ public:
             void* manager = read_ptr(client.particle_manager);
             void* const* vt = manager ? static_cast<void* const*>(read_ptr(manager)) : nullptr;
             void* destroy = vt ? original_ptr(vt + slot_destroy) : nullptr;
-            if (read_u32(e + f_emitter, handle) && handle && destroy && module_contains(engine.module, destroy) &&
+            HMODULE eng = engine.module ? engine.module : GetModuleHandleW(L"engine.dll");
+            if (read_u32(e + f_emitter, handle) && handle && destroy && eng && module_contains(eng, destroy) &&
                 code_is(static_cast<unsigned char*>(destroy), code_destroy, nullptr, sizeof(code_destroy)) &&
                 call_virtual_int(manager, slot_destroy, static_cast<int>(handle))) {
                 write_u32(e + f_emitter, 0); // the frame sweep frees the entity
@@ -534,7 +605,8 @@ public:
         return call_virtual_ptr(r.emitter, slot_move, r.place.position) && call_virtual_ptr(r.emitter, slot_move + 1, r.place.angles);
     }
     void follow(FxRecord& r) override {
-        void* parent = client_entity_for(r.server_handle); // the entity it was made on (a handle: not another one at that index)
+        const bool split_client = r.resolved || (split_role() == split_screen && split_linked());
+        void* parent = split_client ? client_entity_at(r.client_index) : client_entity_for(r.server_handle);
         float at[3];
         if (!parent || !render_origin(parent, at)) return;
         if (emitter_alive(r.emitter, r.client_handle)) call_virtual_ptr(r.emitter, slot_move, at);
@@ -554,6 +626,7 @@ public:
         if (e && entity_name(e).compare(0, 8, "blse_fx_") == 0) fire_input(handle, "Kill", nullptr, 0xFFFFFFFFu);
     }
     int clear_leftovers() override {
+        if (split_role() == split_screen && split_linked()) return 0; // screen entities live in the world process
         int n = 0;
         for (int i = 2; i < max_entities; ++i) {
             const void* e = entity_by_index(i);
@@ -583,9 +656,16 @@ private:
     }
 
     FxMake make_client(FxRecord& r) {
-        if (!check_client() || !check_engine()) return fail(r, FxResult::unavailable, client.ok ? engine.reason : client.reason);
+        const bool split_client = split_role() == split_screen && split_linked();
+        if (!check_client() || (!split_client && !check_engine()))
+            return fail(r, FxResult::unavailable, client.ok ? engine.reason : client.reason);
         if (!level_ready()) return FxMake::retry;
         if (client_particle_index(r.definition.c_str()) <= 0) {
+            if (split_client) {
+                request_remote_precache(r.definition.c_str());
+                r.last_error = "waiting for the precached definition to reach the client";
+                return FxMake::retry;
+            }
             // Not in the client's copy of the table yet: precached now (once), there next frame.
             const FxResult p = fx_precache(r.definition.c_str());
             if (p != FxResult::ok) return fail(r, p);
@@ -599,11 +679,21 @@ private:
         const float zero[3] = {0, 0, 0};
         if (r.place.kind == FxPlaceKind::entity) {
             angles = zero;
-            const void* server_entity = entity_from_ref(r.place.entity);
-            if (!server_entity) return fail(r, FxResult::no_entity);
-            r.server_handle = entity_handle(server_entity); // for entity places: the entity's handle
-            void* ce = client_entity_for(r.place.entity);
-            if (!ce) { r.last_error = "the entity has no client-side copy yet"; return FxMake::retry; } // spawned this frame
+            void* ce = nullptr;
+            if (r.resolved) {
+                ce = client_entity_at(r.client_index);
+                if (!ce) { r.last_error = "the entity has no client-side copy yet"; return FxMake::retry; }
+            } else if (split_client) {
+                r.client_index = static_cast<int>(r.place.entity & 0x1FFFu);
+                ce = client_entity_at(r.client_index);
+                if (!ce) { r.last_error = "the entity has no client-side copy yet"; return FxMake::retry; }
+            } else {
+                const void* server_entity = entity_from_ref(r.place.entity);
+                if (!server_entity) return fail(r, FxResult::no_entity);
+                r.server_handle = entity_handle(server_entity); // for entity places: the entity's handle
+                ce = client_entity_for(r.place.entity);
+                if (!ce) { r.last_error = "the entity has no client-side copy yet"; return FxMake::retry; } // spawned this frame
+            }
             if (r.place.attach == FxAttach::origin) {
                 if (!render_origin(ce, origin)) return fail(r, FxResult::no_entity);
             } else {
@@ -611,11 +701,11 @@ private:
                 type = fx_game_attach_type(r.place.attach);
                 switch (r.place.attach) {
                 case FxAttach::bone:
-                    point = bone_index(r.place.entity, r.place.name.c_str());
+                    point = r.resolved ? r.point : (split_client ? client_bone_index(ce, r.place.name.c_str()) : bone_index(r.place.entity, r.place.name.c_str()));
                     if (point < 0) return fail(r, FxResult::no_bone);
                     break;
                 case FxAttach::hitbox:
-                    point = r.place.name.empty() ? 0 : bone_index(r.place.entity, r.place.name.c_str());
+                    point = r.resolved ? r.point : (r.place.name.empty() ? 0 : (split_client ? client_bone_index(ce, r.place.name.c_str()) : bone_index(r.place.entity, r.place.name.c_str())));
                     if (point < 0) return fail(r, FxResult::no_bone);
                     break;
                 case FxAttach::attachment:
@@ -648,7 +738,7 @@ private:
 
     FxMake make_screen(FxRecord& r) {
         if (!check_server() || !check_engine()) return fail(r, FxResult::unavailable, server.ok ? engine.reason : server.reason);
-        if (!level_ready()) return FxMake::retry;
+        if (!world_level_running() || !entity_by_index(1)) return FxMake::retry;
         const FxResult p = fx_precache(r.definition.c_str()); // PlayHUDParticle would precache without checking the table
         if (p != FxResult::ok) return fail(r, p);
         auto* player = static_cast<unsigned char*>(const_cast<void*>(entity_by_index(1)));
@@ -676,10 +766,418 @@ private:
 GameBackend backend;
 FxManager* manager = nullptr;
 LARGE_INTEGER last_tick = {};
+RemoteFxTable remote_fx;
+RemoteFxTable window_screen_fx; // role 2: screen effects forwarded to world
+bool fx_split_wired = false;
 
-void on_level_ended(const char*, const void*, std::size_t, void*) { fx_manager().level_ended(); }
+void write_fx_link(LinkWriter& w, const FxLinkMessage& m) {
+    w.u8(m.op);
+    w.str(m.owner);
+    w.str(m.id);
+    auto write_place = [&]() {
+        w.u8(static_cast<std::uint8_t>(m.place.kind));
+        w.vec3(m.place.position);
+        w.vec3(m.place.angles);
+        w.u16(m.entity_index);
+        w.u8(static_cast<std::uint8_t>(m.place.attach));
+        w.i16(m.point);
+        w.str(m.place.name);
+        w.u8(static_cast<std::uint8_t>(m.place.screen));
+    };
+    auto write_options = [&]() {
+        w.f32(m.options.rate);
+        w.f32(m.options.size);
+        w.f32(m.options.alpha);
+        w.u32(m.options.rgb);
+        std::uint8_t flags = 0;
+        if (m.options.rate_set) flags |= 1u << 0;
+        if (m.options.size_set) flags |= 1u << 1;
+        if (m.options.alpha_set) flags |= 1u << 2;
+        if (m.options.color_set) flags |= 1u << 3;
+        if (m.options.third_person) flags |= 1u << 4;
+        if (m.options.until_death) flags |= 1u << 5;
+        w.u8(flags);
+        w.f32(m.options.life);
+    };
+    if (m.op == fx_op_start) {
+        w.str(m.definition);
+        write_place();
+        write_options();
+    } else if (m.op == fx_op_move) {
+        write_place();
+    } else if (m.op == fx_op_options) {
+        write_options();
+    } else if (m.op == fx_op_stop) {
+        w.u8(m.now ? 1u : 0u);
+    }
+}
+
+bool read_fx_link(LinkReader& r, FxLinkMessage& out) {
+    out = FxLinkMessage();
+    out.op = r.u8();
+    out.owner = r.str();
+    out.id = r.str();
+    auto read_place = [&]() -> bool {
+        const std::uint8_t kind = r.u8();
+        r.vec3(out.place.position);
+        r.vec3(out.place.angles);
+        out.entity_index = r.u16();
+        const std::uint8_t attach = r.u8();
+        out.point = r.i16();
+        out.place.name = r.str();
+        const std::uint8_t screen = r.u8();
+        if (!r.ok() || kind > 2 || attach > 5 || screen > 3) return false;
+        out.place.kind = static_cast<FxPlaceKind>(kind);
+        out.place.entity = out.entity_index;
+        out.place.attach = static_cast<FxAttach>(attach);
+        out.place.screen = static_cast<FxScreen>(screen);
+        return true;
+    };
+    auto read_options = [&]() -> bool {
+        out.options.rate = r.f32();
+        out.options.size = r.f32();
+        out.options.alpha = r.f32();
+        out.options.rgb = r.u32();
+        const std::uint8_t flags = r.u8();
+        out.options.life = r.f32();
+        if (!r.ok()) return false;
+        out.options.rate_set = (flags & (1u << 0)) != 0;
+        out.options.size_set = (flags & (1u << 1)) != 0;
+        out.options.alpha_set = (flags & (1u << 2)) != 0;
+        out.options.color_set = (flags & (1u << 3)) != 0;
+        out.options.third_person = (flags & (1u << 4)) != 0;
+        out.options.until_death = (flags & (1u << 5)) != 0;
+        return true;
+    };
+    if (out.op == fx_op_start) {
+        out.definition = r.str();
+        if (!read_place() || !read_options()) return false;
+    } else if (out.op == fx_op_move) {
+        if (!read_place()) return false;
+    } else if (out.op == fx_op_options) {
+        if (!read_options()) return false;
+    } else if (out.op == fx_op_stop) {
+        out.now = r.u8() != 0;
+    } else if (out.op != fx_op_owner_gone) {
+        return false;
+    }
+    return r.at_end();
+}
+
+void send_fx_msg(const char* topic, const FxLinkMessage& m) {
+    LinkWriter w;
+    write_fx_link(w, m);
+    split_bridge_send(topic, w);
+}
+
+void send_fx_start(const char* topic, const std::string& owner_name, const char* id, const char* definition, const FxPlace& place,
+                   std::uint16_t entity_index, std::int16_t point, const FxOptions& options) {
+    FxLinkMessage m;
+    m.op = fx_op_start;
+    m.owner = owner_name;
+    m.id = id ? id : "";
+    m.definition = definition ? definition : "";
+    m.place = place;
+    m.entity_index = entity_index;
+    m.point = point;
+    m.options = options;
+    send_fx_msg(topic, m);
+}
+
+void send_fx_move(const char* topic, const std::string& owner_name, const char* id, const FxPlace& place,
+                  std::uint16_t entity_index, std::int16_t point) {
+    FxLinkMessage m;
+    m.op = fx_op_move;
+    m.owner = owner_name;
+    m.id = id ? id : "";
+    m.place = place;
+    m.entity_index = entity_index;
+    m.point = point;
+    send_fx_msg(topic, m);
+}
+
+void send_fx_options(const char* topic, const std::string& owner_name, const char* id, const FxOptions& options) {
+    FxLinkMessage m;
+    m.op = fx_op_options;
+    m.owner = owner_name;
+    m.id = id ? id : "";
+    m.options = options;
+    send_fx_msg(topic, m);
+}
+
+void send_fx_stop(const char* topic, const std::string& owner_name, const char* id, bool now) {
+    FxLinkMessage m;
+    m.op = fx_op_stop;
+    m.owner = owner_name;
+    m.id = id ? id : "";
+    m.now = now;
+    send_fx_msg(topic, m);
+}
+
+void send_fx_owner_gone(const char* topic, const std::string& owner_name) {
+    FxLinkMessage m;
+    m.op = fx_op_owner_gone;
+    m.owner = owner_name;
+    send_fx_msg(topic, m);
+}
+
+FxResult resolve_server_place(const FxPlace& place, std::uint16_t& entity_index, std::int16_t& point, std::uint32_t& server_handle) {
+    entity_index = 0;
+    point = -1;
+    server_handle = 0;
+    if (place.kind != FxPlaceKind::entity) return FxResult::ok;
+    const void* e = entity_from_ref(place.entity);
+    if (!e) return FxResult::no_entity;
+    server_handle = entity_handle(e);
+    if (server_handle == 0xFFFFFFFFu) return FxResult::no_entity;
+    entity_index = static_cast<std::uint16_t>(server_handle & 0x1FFFu);
+    if (place.attach == FxAttach::bone) {
+        const int b = bone_index(place.entity, place.name.c_str());
+        if (b < 0) return FxResult::no_bone;
+        point = static_cast<std::int16_t>(b);
+    } else if (place.attach == FxAttach::hitbox) {
+        const int b = place.name.empty() ? 0 : bone_index(place.entity, place.name.c_str());
+        if (b < 0) return FxResult::no_bone;
+        point = static_cast<std::int16_t>(b);
+    }
+    return FxResult::ok;
+}
+
+bool server_entity_dead(std::uint32_t handle) {
+    const void* e = entity_from_handle(handle);
+    std::uint32_t health = 0, life = 0;
+    if (!e || !read_u32(static_cast<const unsigned char*>(e) + entity_health, health) ||
+        !read_u32(static_cast<const unsigned char*>(e) + entity_life_state, life))
+        return false;
+    return static_cast<std::int32_t>(health) <= 0 || life != 0;
+}
+
+void tick_remote_fx(float dt) {
+    if (!(dt >= 0) || dt > 1.0f) dt = 0;
+    auto& list = remote_fx.entries();
+    for (std::size_t i = 0; i < list.size();) {
+        RemoteFxEntry& e = list[i];
+        e.age += dt;
+        if (e.options.life > 0 && e.age >= e.options.life) {
+            send_fx_stop(topic_fx, e.owner_name, e.id.c_str(), false);
+            list.erase(list.begin() + static_cast<std::ptrdiff_t>(i));
+            continue;
+        }
+        if (e.place.kind == FxPlaceKind::entity && e.server_handle) {
+            if (!entity_from_handle(e.server_handle)) {
+                send_fx_stop(topic_fx, e.owner_name, e.id.c_str(), false);
+                list.erase(list.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            if (e.options.until_death) {
+                if (!server_entity_dead(e.server_handle)) {
+                    e.seen_alive = true;
+                } else if (e.seen_alive) {
+                    send_fx_stop(topic_fx, e.owner_name, e.id.c_str(), false);
+                    list.erase(list.begin() + static_cast<std::ptrdiff_t>(i));
+                    continue;
+                }
+            }
+        }
+        ++i;
+    }
+}
+
+void on_fx_link_message(LinkReader& r) {
+    if (split_role() != split_screen) return;
+    FxLinkMessage m;
+    if (!read_fx_link(r, m)) return;
+    const Owner owner = split_resolve_owner(m.owner);
+    switch (m.op) {
+    case fx_op_start:
+        fx_manager().start_from_link(owner, m.id.c_str(), m.definition.c_str(), m.place, m.options,
+                                     m.place.kind == FxPlaceKind::entity, m.entity_index, m.point);
+        break;
+    case fx_op_move:
+        fx_manager().move_from_link(owner, m.id.c_str(), m.place,
+                                    m.place.kind == FxPlaceKind::entity, m.entity_index, m.point);
+        break;
+    case fx_op_options:
+        fx_manager().set_options(owner, m.id.c_str(), m.options);
+        break;
+    case fx_op_stop:
+        fx_manager().stop(owner, m.id.c_str(), m.now);
+        break;
+    case fx_op_owner_gone:
+        fx_manager().remove_owner(owner);
+        break;
+    default: break;
+    }
+}
+
+void on_fx_screen_message(LinkReader& r) {
+    if (split_role() != split_world) return;
+    FxLinkMessage m;
+    if (!read_fx_link(r, m)) return;
+    const Owner owner = split_resolve_owner(m.owner);
+    switch (m.op) {
+    case fx_op_start:
+        fx_manager().start(owner, m.id.c_str(), m.definition.c_str(), m.place, m.options);
+        break;
+    case fx_op_move:
+        fx_manager().move(owner, m.id.c_str(), m.place);
+        break;
+    case fx_op_options:
+        fx_manager().set_options(owner, m.id.c_str(), m.options);
+        break;
+    case fx_op_stop:
+        fx_manager().stop(owner, m.id.c_str(), m.now);
+        break;
+    case fx_op_owner_gone:
+        fx_manager().remove_owner(owner);
+        break;
+    default: break;
+    }
+}
+
+void on_fx_pre_message(LinkReader& r) {
+    if (split_role() != split_world) return;
+    const std::string def = r.str();
+    if (!r.at_end()) return;
+    fx_precache(def.c_str());
+}
+
+void on_fx_snapshot() {
+    if (split_role() != split_world) return;
+    for (auto& e : remote_fx.entries()) {
+        send_fx_start(topic_fx, e.owner_name, e.id.c_str(), e.definition.c_str(), e.place, e.entity_index, e.point, e.options);
+        e.sent = true;
+    }
+}
+
+void on_fx_drop() {
+    if (split_role() != split_screen) return;
+    fx_manager().remove_from_link();
+    precache_asked.clear();
+}
+
+void on_fx_link_down() {
+    if (split_role() != split_screen) return;
+    window_screen_fx.clear();
+}
+
+void on_level_ended(const char*, const void*, std::size_t, void*) {
+    fx_manager().level_ended();
+    precache_asked.clear();
+    if (split_role() == split_world) {
+        for (const auto& e : remote_fx.clear()) send_fx_stop(topic_fx, e.owner_name, e.id.c_str(), true);
+    }
+}
 void on_before_save(const char*, const void*, std::size_t, void*) { fx_manager().before_save(); }
 void on_saved(const char*, const void*, std::size_t, void*) { fx_manager().after_save(); }
+}
+
+std::string encode_fx_link(const FxLinkMessage& m) {
+    LinkWriter w;
+    write_fx_link(w, m);
+    return w.data();
+}
+
+bool decode_fx_link(const void* data, std::size_t size, FxLinkMessage& out) {
+    LinkReader r(data, size);
+    return read_fx_link(r, out);
+}
+
+RemoteFxEntry* RemoteFxTable::find(Owner owner, const char* id) {
+    if (!id) return nullptr;
+    for (auto& e : entries_)
+        if (e.owner == owner && e.id == id) return &e;
+    return nullptr;
+}
+const RemoteFxEntry* RemoteFxTable::find(Owner owner, const char* id) const { return const_cast<RemoteFxTable*>(this)->find(owner, id); }
+
+FxResult RemoteFxTable::start(Owner owner, const std::string& owner_name, const char* id, const char* definition, const FxPlace& place,
+                              std::uint16_t entity_index, std::int16_t point, std::uint32_t server_handle, const FxOptions& options, bool sent) {
+    if (!valid_fx_id(id) || !valid_fx_definition(definition) || !valid_fx_place(place) || !valid_fx_options(options))
+        return FxResult::invalid;
+    RemoteFxEntry* existing = find(owner, id);
+    if (!existing && entries_.size() >= static_cast<std::size_t>(max_fx_client)) return FxResult::full;
+    RemoteFxEntry entry;
+    entry.owner = owner;
+    entry.owner_name = owner_name;
+    entry.id = id;
+    entry.definition = definition;
+    entry.place = place;
+    entry.entity_index = entity_index;
+    entry.point = point;
+    entry.server_handle = server_handle;
+    entry.options = options;
+    entry.sent = sent;
+    if (existing) *existing = entry;
+    else entries_.push_back(entry);
+    return FxResult::ok;
+}
+
+FxResult RemoteFxTable::move(Owner owner, const char* id, const FxPlace& place, std::uint16_t entity_index, std::int16_t point,
+                             std::uint32_t server_handle) {
+    RemoteFxEntry* e = find(owner, id);
+    if (!e) return FxResult::no_effect;
+    if (!valid_fx_place(place)) return FxResult::invalid;
+    e->place = place;
+    e->entity_index = entity_index;
+    e->point = point;
+    e->server_handle = server_handle;
+    e->seen_alive = false;
+    return FxResult::ok;
+}
+
+FxResult RemoteFxTable::set_options(Owner owner, const char* id, const FxOptions& options) {
+    RemoteFxEntry* e = find(owner, id);
+    if (!e) return FxResult::no_effect;
+    if (!valid_fx_options(options)) return FxResult::invalid;
+    e->options = options;
+    return FxResult::ok;
+}
+
+bool RemoteFxTable::stop(Owner owner, const char* id, RemoteFxEntry* removed) {
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        if (entries_[i].owner != owner || !id || entries_[i].id != id) continue;
+        if (removed) *removed = entries_[i];
+        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+        return true;
+    }
+    return false;
+}
+
+std::vector<RemoteFxEntry> RemoteFxTable::remove_owner(Owner owner) {
+    std::vector<RemoteFxEntry> gone;
+    for (std::size_t i = entries_.size(); i-- > 0;) {
+        if (entries_[i].owner != owner) continue;
+        gone.push_back(entries_[i]);
+        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    return gone;
+}
+
+std::vector<RemoteFxEntry> RemoteFxTable::clear() {
+    std::vector<RemoteFxEntry> gone = std::move(entries_);
+    entries_.clear();
+    return gone;
+}
+
+std::vector<std::string> RemoteFxTable::list(Owner owner) const {
+    std::vector<std::string> out;
+    for (const auto& e : entries_)
+        if (e.owner == owner) out.push_back(e.id);
+    return out;
+}
+
+bool RemoteFxTable::state(Owner owner, const char* id, FxStateInfo& out) const {
+    const RemoteFxEntry* e = find(owner, id);
+    if (!e) return false;
+    out.definition = e->definition;
+    out.place = e->place;
+    out.options = e->options;
+    out.made = e->sent;
+    out.pending = !e->sent;
+    out.age = e->age;
+    out.last_error.clear();
+    return true;
 }
 
 FxManager& fx_manager() {
@@ -690,6 +1188,163 @@ FxManager& fx_manager() {
     return *manager;
 }
 
+FxResult fx_start(Owner owner, const char* id, const char* definition, const FxPlace& place, const FxOptions& options) {
+    if (split_role() == split_none) return fx_manager().start(owner, id, definition, place, options);
+    if (split_role() == split_world) {
+        if (place.kind == FxPlaceKind::screen) {
+            RemoteFxEntry old;
+            const FxResult r = fx_manager().start(owner, id, definition, place, options);
+            if (r == FxResult::ok && remote_fx.stop(owner, id, &old)) send_fx_stop(topic_fx, old.owner_name, id, true);
+            return r;
+        }
+        if (!valid_fx_id(id) || !valid_fx_definition(definition) || !valid_fx_place(place) || !valid_fx_options(options))
+            return FxResult::invalid;
+        if (const char* why = backend.unavailable(place.kind)) { (void)why; return FxResult::unavailable; }
+        if (!backend.level_ready()) return FxResult::no_level;
+        const FxResult pre = fx_precache(definition);
+        if (pre != FxResult::ok) return pre;
+        std::uint16_t entity_index = 0;
+        std::int16_t point = -1;
+        std::uint32_t server_handle = 0;
+        const FxResult res = resolve_server_place(place, entity_index, point, server_handle);
+        if (res != FxResult::ok) return res;
+        const std::string oname = split_owner_name(owner);
+        const bool linked = split_linked();
+        const FxResult stored = remote_fx.start(owner, oname, id, definition, place, entity_index, point, server_handle, options, linked);
+        if (stored != FxResult::ok) return stored;
+        fx_manager().stop(owner, id, true); // if an old screen effect shared the id
+        send_fx_start(topic_fx, oname, id, definition, place, entity_index, point, options);
+        return FxResult::ok;
+    }
+    // Window (role 2): screen places go to world when local, no-op when mirrored.
+    if (split_role() == split_screen && split_linked()) {
+        if (place.kind == FxPlaceKind::screen) {
+            if (!valid_fx_id(id) || !valid_fx_definition(definition) || !valid_fx_place(place) || !valid_fx_options(options))
+                return FxResult::invalid;
+            if (split_mirrored()) return FxResult::ok;
+            if (!window_screen_fx.find(owner, id) && window_screen_fx.size() >= static_cast<std::size_t>(max_fx_screen))
+                return FxResult::full;
+            const std::string oname = split_owner_name(owner);
+            const FxResult stored = window_screen_fx.start(owner, oname, id, definition, place, 0, -1, 0, options, true);
+            if (stored != FxResult::ok) return stored;
+            fx_manager().stop(owner, id, true);
+            send_fx_start(topic_fx_screen, oname, id, definition, place, 0, -1, options);
+            return FxResult::ok;
+        }
+        const FxResult r = fx_manager().start(owner, id, definition, place, options);
+        if (r == FxResult::ok) {
+            RemoteFxEntry old;
+            if (window_screen_fx.stop(owner, id, &old) && !split_mirrored())
+                send_fx_stop(topic_fx_screen, old.owner_name, id, true);
+        }
+        return r;
+    }
+    return fx_manager().start(owner, id, definition, place, options);
+}
+
+FxResult fx_move(Owner owner, const char* id, const FxPlace& place) {
+    if (split_role() == split_none) return fx_manager().move(owner, id, place);
+    if (split_role() == split_world) {
+        if (RemoteFxEntry* e = remote_fx.find(owner, id)) {
+            if (!valid_fx_place(place)) return FxResult::invalid;
+            if (place.kind == FxPlaceKind::screen) {
+                const std::string def = e->definition;
+                const FxOptions opts = e->options;
+                return fx_start(owner, id, def.c_str(), place, opts);
+            }
+            std::uint16_t entity_index = 0;
+            std::int16_t point = -1;
+            std::uint32_t server_handle = 0;
+            const FxResult res = resolve_server_place(place, entity_index, point, server_handle);
+            if (res != FxResult::ok) return res;
+            const FxResult r = remote_fx.move(owner, id, place, entity_index, point, server_handle);
+            if (r == FxResult::ok) send_fx_move(topic_fx, e->owner_name, id, place, entity_index, point);
+            return r;
+        }
+        FxStateInfo info;
+        if (fx_manager().state(owner, id, info) && place.kind != FxPlaceKind::screen) {
+            if (!valid_fx_place(place)) return FxResult::invalid;
+            return fx_start(owner, id, info.definition.c_str(), place, info.options);
+        }
+        return fx_manager().move(owner, id, place);
+    }
+    if (split_role() == split_screen && split_linked()) {
+        if (RemoteFxEntry* e = window_screen_fx.find(owner, id)) {
+            if (!valid_fx_place(place)) return FxResult::invalid;
+            if (place.kind == FxPlaceKind::screen) {
+                const FxResult r = window_screen_fx.move(owner, id, place, 0, -1, 0);
+                if (r == FxResult::ok && !split_mirrored()) send_fx_move(topic_fx_screen, e->owner_name, id, place, 0, -1);
+                return r;
+            }
+            const std::string def = e->definition;
+            const FxOptions opts = e->options;
+            return fx_start(owner, id, def.c_str(), place, opts);
+        }
+        FxStateInfo info;
+        if (fx_manager().state(owner, id, info) && place.kind == FxPlaceKind::screen) {
+            if (!valid_fx_place(place)) return FxResult::invalid;
+            return fx_start(owner, id, info.definition.c_str(), place, info.options);
+        }
+    }
+    return fx_manager().move(owner, id, place);
+}
+
+FxResult fx_set_options(Owner owner, const char* id, const FxOptions& options) {
+    if (split_role() == split_none) return fx_manager().set_options(owner, id, options);
+    if (split_role() == split_world) {
+        if (RemoteFxEntry* e = remote_fx.find(owner, id)) {
+            const FxResult r = remote_fx.set_options(owner, id, options);
+            if (r == FxResult::ok) send_fx_options(topic_fx, e->owner_name, id, options);
+            return r;
+        }
+        return fx_manager().set_options(owner, id, options);
+    }
+    if (split_role() == split_screen && split_linked()) {
+        if (RemoteFxEntry* e = window_screen_fx.find(owner, id)) {
+            const FxResult r = window_screen_fx.set_options(owner, id, options);
+            if (r == FxResult::ok && !split_mirrored()) send_fx_options(topic_fx_screen, e->owner_name, id, options);
+            return r;
+        }
+    }
+    return fx_manager().set_options(owner, id, options);
+}
+
+bool fx_stop(Owner owner, const char* id, bool now) {
+    if (split_role() == split_none) return fx_manager().stop(owner, id, now);
+    if (split_role() == split_world) {
+        RemoteFxEntry gone;
+        if (remote_fx.stop(owner, id, &gone)) {
+            send_fx_stop(topic_fx, gone.owner_name, id, now);
+            return true;
+        }
+        return fx_manager().stop(owner, id, now);
+    }
+    if (split_role() == split_screen) {
+        RemoteFxEntry gone;
+        if (window_screen_fx.stop(owner, id, &gone)) {
+            if (split_linked() && !split_mirrored()) send_fx_stop(topic_fx_screen, gone.owner_name, id, now);
+            return true;
+        }
+    }
+    return fx_manager().stop(owner, id, now);
+}
+
+std::vector<std::string> fx_list(Owner owner) {
+    std::vector<std::string> out = fx_manager().list(owner);
+    if (split_role() == split_world) {
+        for (const auto& id : remote_fx.list(owner)) out.push_back(id);
+    } else if (split_role() == split_screen) {
+        for (const auto& id : window_screen_fx.list(owner)) out.push_back(id);
+    }
+    return out;
+}
+
+bool fx_state(Owner owner, const char* id, FxStateInfo& out) {
+    if (split_role() == split_world && remote_fx.state(owner, id, out)) return true;
+    if (split_role() == split_screen && window_screen_fx.state(owner, id, out)) return true;
+    return fx_manager().state(owner, id, out);
+}
+
 bool fx_available(FxPlaceKind kind, const char** reason) {
     const char* why = backend.unavailable(kind);
     if (reason) *reason = why ? why : "";
@@ -698,10 +1353,17 @@ bool fx_available(FxPlaceKind kind, const char** reason) {
 
 FxResult fx_precache(const char* definition) {
     if (!valid_fx_definition(definition)) return FxResult::invalid;
+    if (split_role() == split_screen && split_linked()) {
+        if (!definition_exists(definition)) return FxResult::no_definition;
+        if (!split_client_level()) return FxResult::no_level;
+        if (check_client() && client_particle_index(definition) > 0) return FxResult::ok;
+        request_remote_precache(definition);
+        return FxResult::ok;
+    }
     if (!check_engine()) return FxResult::unavailable;
-    if (!level_running()) return FxResult::no_level;
+    if (!world_level_running()) return FxResult::no_level;
     if (!definition_exists(definition)) return FxResult::no_definition;
-    if (check_client() && client_particle_index(definition) > 0) return FxResult::ok; // already there
+    if (split_role() != split_world && check_client() && client_particle_index(definition) > 0) return FxResult::ok; // already there
     int count = 0, size = 0;
     if (!table_room(count, size)) return FxResult::unavailable;
     if (count >= size - precache_headroom) {
@@ -712,7 +1374,7 @@ FxResult fx_precache(const char* definition) {
 }
 
 std::uint32_t fx_view_model(int index) {
-    if (index < 0 || index > 1 || !level_running()) return 0;
+    if (index < 0 || index > 1 || !world_level_running()) return 0;
     const auto* player = static_cast<const unsigned char*>(entity_by_index(1));
     std::uint32_t h = 0;
     if (!player || !read_u32(player + player_view_models + 4 * index, h)) return 0;
@@ -731,6 +1393,16 @@ void init_fx(MessageBus& bus, unsigned long thread, void (*log)(const char*)) {
     bus.subscribe(internal_owner, BLSE_MSG_GAME_SAVED, on_saved, nullptr);
     QueryPerformanceCounter(&last_tick);
     fx_manager(); // made now, so the first frame of every level looks for BLSE entities a save brought back
+    if (!fx_split_wired) {
+        fx_split_wired = true;
+        split_bridge_on(topic_fx, on_fx_link_message);
+        split_bridge_on(topic_fx_screen, on_fx_screen_message);
+        split_bridge_on(topic_fx_pre, on_fx_pre_message);
+        split_bridge_snapshot(on_fx_snapshot);
+        split_bridge_on_drop(on_fx_drop);
+        split_bridge_on_link(nullptr, on_fx_link_down);
+    }
+    init_screen_overlays_split();
 }
 
 void fx_tick() {
@@ -742,6 +1414,7 @@ void fx_tick() {
     last_tick = now;
     // Also with no effects: the first frame of a level removes BLSE entities a save brought back.
     if (manager && (manager->size() + manager->dying() || manager->level_start_pending())) manager->tick(dt);
+    if (split_role() == split_world && remote_fx.size()) tick_remote_fx(dt);
     screen_overlays_tick();
 }
 
@@ -752,11 +1425,26 @@ void fx_engine_restart() {
     engine = Engine();
     server = Server();
     definition_files.clear();
+    precache_asked.clear();
+    if (split_role() == split_world) {
+        if (!remote_fx.remove_owner(python_owner).empty()) send_fx_owner_gone(topic_fx, split_owner_name(python_owner));
+    }
+    if (split_role() == split_screen) {
+        if (!window_screen_fx.remove_owner(python_owner).empty() && split_linked())
+            send_fx_owner_gone(topic_fx_screen, split_owner_name(python_owner));
+    }
     if (manager) manager->engine_restart(python_owner);
     screen_overlays_engine_restart(python_owner);
 }
 
 void fx_remove_owner(Owner owner) {
+    if (split_role() == split_world) {
+        if (!remote_fx.remove_owner(owner).empty()) send_fx_owner_gone(topic_fx, split_owner_name(owner));
+    }
+    if (split_role() == split_screen) {
+        if (!window_screen_fx.remove_owner(owner).empty() && split_linked())
+            send_fx_owner_gone(topic_fx_screen, split_owner_name(owner));
+    }
     if (manager) manager->remove_owner(owner);
     screen_overlays_remove_owner(owner);
 }

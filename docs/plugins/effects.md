@@ -65,3 +65,4 @@ static void burn(uint32_t npc) {
   A hook made without BLSE turns effects off (`fx_available` says why); the check runs again at the next use.
 - A plugin's effects and overlays end when it is unloaded or crashes. They stay across `_restart` (Python's do not: its scripts run again).
 - Screen overlays are drawn by BLSE through the game's `ScreenFeedbackOverlay`, before its red-vision overlay (after the world and the view model). A plugin that draws with Direct3D itself uses [the draw callbacks](drawing.md); they run later in the frame, just before and after BLSE's HUD overlay.
+- **Split mode (0.7.2):** particle effects and screen overlays work from either process (`BLSE_SPLIT_WORLD` or `BLSE_SPLIT_SCREEN`). World/entity effects and overlays started in the world are bridged to the game window; screen-place effects are created by the world. See [Two game processes](process-split.md).

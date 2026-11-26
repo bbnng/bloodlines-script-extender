@@ -40,7 +40,7 @@ bool carries(const void* character, const void* item) { return item && inventory
 // Not while a level loads or shuts down: the game then restores or hands out items (the player's
 // after a load or a level transition, NPCs' gear), which are not changes a mod should see.
 bool wanted(int m) {
-    return bus && GetCurrentThreadId() == main_thread && level_running() && bus->subscriber_count(methods[m].topic);
+    return bus && GetCurrentThreadId() == main_thread && world_level_running() && bus->subscriber_count(methods[m].topic);
 }
 
 // Payload: owner classname, owner targetname, item classname, item targetname.
@@ -113,7 +113,7 @@ bool repeat_of_last(const void* owner, int method, const void* item) {
 
 template <int M> std::uint32_t __fastcall hook_equip(void* self, void* edx, void* item) {
     const std::uint32_t r = reinterpret_cast<MethodFn>(hooks[M].original())(self, edx, item);
-    if (!level_running()) { std::memset(last_equip, 0, sizeof(last_equip)); return r; } // entity addresses get reused
+    if (!world_level_running()) { std::memset(last_equip, 0, sizeof(last_equip)); return r; } // entity addresses get reused
     if (!item || !wanted(M) || repeat_of_last(self, M, item)) return r;
     std::string owner_class, owner_name;
     try { owner_class = entity_classname(self); owner_name = entity_name(self); } catch (...) {}
@@ -125,7 +125,7 @@ void* const detours[method_count] = {reinterpret_cast<void*>(hook_carry<added>),
 }
 bool inventory_of(const char* name, std::vector<std::string>& classnames) {
     classnames.clear();
-    if (!available || GetCurrentThreadId() != main_thread || !level_running()) return false;
+    if (!available || GetCurrentThreadId() != main_thread || !world_level_running()) return false;
     const void* character = (name && *name) ? find_entity_by_name(name, true) : entity_by_index(1);
     std::vector<InventoryItem> items;
     if (!character || !read_inventory(character, items)) return false;

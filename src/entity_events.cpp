@@ -30,7 +30,7 @@ typedef void (__fastcall* ConstructFn)(void*, void*, const char*);
 typedef void (__fastcall* RemoveFn)(void*, void*);
 
 bool wanted(const char* topic) {
-    return bus && GetCurrentThreadId() == main_thread && level_running() && bus->subscriber_count(topic);
+    return bus && GetCurrentThreadId() == main_thread && world_level_running() && bus->subscriber_count(topic);
 }
 
 // Payload: classname, targetname, handle (decimal; the same value in entity_spawned and
@@ -74,7 +74,7 @@ bool forget_pending(std::uint32_t handle) {
 }
 
 void __fastcall hook_update_on_remove(void* self, void* edx) {
-    if (bus && GetCurrentThreadId() == main_thread && level_running()) {
+    if (bus && GetCurrentThreadId() == main_thread && world_level_running()) {
         const std::uint32_t handle = entity_handle(self);
         if (!forget_pending(handle) && bus->subscriber_count(BLSE_MSG_ENTITY_REMOVED)) publish(BLSE_MSG_ENTITY_REMOVED, self, handle, true);
     }
@@ -91,7 +91,7 @@ void flush_spawned_entities() {
     pending_count = 0;
     for (int i = 0; i < count; ++i) {
         const void* entity = entity_from_handle(batch[i]); // gone already (removed in the same frame): skipped
-        if (entity && level_running()) publish(BLSE_MSG_ENTITY_SPAWNED, entity, batch[i], false);
+        if (entity && world_level_running()) publish(BLSE_MSG_ENTITY_SPAWNED, entity, batch[i], false);
     }
     if (dropped && log_fn) {
         char line[120];

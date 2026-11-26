@@ -5,9 +5,12 @@
 #include "inline_hook.h"
 #include "patch_registry.h"
 #include "log.h"
+#include "split_bridge.h"
+#include "split_link.h"
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <vector>
@@ -31,6 +34,30 @@ void publish(const char* topic, const std::string& payload) {
     // console commands, not inside entity updates; and the game is paused while a character is
     // made, so a deferred message would wait for Accept.
     try { bus->publish(topic, payload.data(), payload.size()); } catch (...) {}
+}
+void publish_mirrored(const char* topic, const std::string& payload) {
+    if (!bus || !on_main()) return;
+    MirroredScope mirrored;
+    publish(topic, payload);
+}
+bool chargen_split_wired = false;
+void write_chargen_link(LinkWriter& w, const ChargenLinkMessage& m) {
+    w.u8(m.op);
+    w.str(m.a);
+    w.str(m.b);
+}
+bool read_chargen_link(LinkReader& r, ChargenLinkMessage& out) {
+    out = ChargenLinkMessage();
+    out.op = r.u8();
+    out.a = r.str();
+    out.b = r.str();
+    return out.op <= chargen_op_finished && r.at_end();
+}
+void send_chargen(std::uint8_t op, const std::string& a, const std::string& b = std::string()) {
+    if (split_role() == split_none || !split_linked()) return;
+    LinkWriter w;
+    write_chargen_link(w, {op, a, b});
+    split_bridge_send("chargen", w);
 }
 std::string join(std::initializer_list<std::string> fields) {
     std::string s;
@@ -81,7 +108,9 @@ void start(int mode) {
     session.mode = mode;
     last_popup.clear();
     finish_frames = -1;
-    publish(BLSE_MSG_CHARGEN_STARTED, std::to_string(mode));
+    const std::string text = std::to_string(mode);
+    publish(BLSE_MSG_CHARGEN_STARTED, text);
+    if (split_role() == split_screen) send_chargen(chargen_op_started, text);
 }
 
 typedef void(__fastcall* PanelOpenFn)(void*, void*);
@@ -100,7 +129,10 @@ void __fastcall hook_panel_close(void* panel, void* edx, int disconnect) {
     if (on_main() && (disconnect & 0xff) && read_int(panel, panel_mode) != 0 && session.active) {
         session.active = false;
         finish_frames = -1;
-        try { publish(BLSE_MSG_CHARGEN_CANCELLED, "cancel"); } catch (...) {}
+        try {
+            publish(BLSE_MSG_CHARGEN_CANCELLED, "cancel");
+            if (split_role() == split_screen) send_chargen(chargen_op_cancelled, "cancel");
+        } catch (...) {}
     }
     reinterpret_cast<PanelCloseFn>(close_hook.original())(panel, edx, disconnect);
 }
@@ -113,6 +145,7 @@ void __fastcall hook_show_popup(void* wizard, void* edx, void* popup) {
                 if (last_popup == "Trait_Male_vs_Female") session.path = "questionnaire";
                 else if (last_popup == "Hunter_Selection") session.path = "hunter";
                 publish(BLSE_MSG_CHARGEN_STEP, last_popup);
+                if (split_role() == split_screen) send_chargen(chargen_op_step, last_popup);
             }
         } catch (...) {}
     }
@@ -121,7 +154,11 @@ void __fastcall hook_show_popup(void* wizard, void* edx, void* popup) {
 typedef void(__fastcall* ProcessPopupFn)(void*, void*, unsigned);
 void __fastcall hook_process_popup(void* wizard, void* edx, unsigned button) {
     if (on_main() && session.active && button < 4) // before the game shows the next screen
-        try { publish(BLSE_MSG_CHARGEN_ANSWER, join({last_popup, std::to_string(button + 1)})); } catch (...) {}
+        try {
+            const std::string b = std::to_string(button + 1);
+            publish(BLSE_MSG_CHARGEN_ANSWER, join({last_popup, b}));
+            if (split_role() == split_screen) send_chargen(chargen_op_answer, last_popup, b);
+        } catch (...) {}
     reinterpret_cast<ProcessPopupFn>(process_hook.original())(wizard, edx, button);
 }
 
@@ -182,6 +219,7 @@ void __cdecl on_gender() {
         for (char& c : g) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         session.gender = g; // "Male"/"Female" from the sheet, "male"/"female" from the questionnaire
         publish(BLSE_MSG_CHARGEN_GENDER, g);
+        if (split_role() == split_world) send_chargen(chargen_op_gender, g);
     });
 }
 void __cdecl on_history() {
@@ -189,12 +227,15 @@ void __cdecl on_history() {
         if (a.size() < 2) return;
         session.history = a[1];
         publish(BLSE_MSG_CHARGEN_HISTORY, a[1]);
+        if (split_role() == split_world) send_chargen(chargen_op_history, a[1]);
     });
 }
 void __cdecl on_stats() {
     run(c_stats, [](const std::vector<std::string>& a) {
         if (a.size() < 3 || (_stricmp(a[1].c_str(), "buy") != 0 && _stricmp(a[1].c_str(), "sell") != 0)) return;
-        publish(BLSE_MSG_CHARGEN_POINTS, join({a[1], a[2], a.size() > 3 ? a[3] : "1"}));
+        const std::string payload = join({a[1], a[2], a.size() > 3 ? a[3] : "1"});
+        publish(BLSE_MSG_CHARGEN_POINTS, payload);
+        if (split_role() == split_world) send_chargen(chargen_op_points, payload);
     });
 }
 void __cdecl on_autolevel() {
@@ -202,6 +243,7 @@ void __cdecl on_autolevel() {
         std::string t;
         for (std::size_t i = 1; i < a.size(); ++i) { if (i > 1) t += ' '; t += a[i]; }
         publish(BLSE_MSG_CHARGEN_AUTOLEVEL, t);
+        if (split_role() == split_world) send_chargen(chargen_op_autolevel, t);
     });
 }
 void __cdecl on_player_name() {
@@ -304,9 +346,16 @@ void __fastcall hook_change_clan(void* manager, void* edx, int clan, void* playe
                 const int at = static_cast<int>(std::find(ring.begin(), ring.end(), clan) - ring.begin());
                 const int was = static_cast<int>(std::find(ring.begin(), ring.end(), session.clan) - ring.begin());
                 const int step = at < n && was < n ? clan_step(at, was, n) : 0;
-                for (int k = 1; step && k < n; ++k) {
-                    const int c = ring[static_cast<std::size_t>(((at + step * k) % n + n) % n)];
-                    if (c == session.clan) break; // everything that way is refused: the current clan stays
+                // 0.7.2: a pick from the sheet's list (a jump, no step) goes on to the clans after the picked
+                // one, past the current clan: keeping the current clan changes nothing, so nothing refreshes
+                // the list, which goes on showing the refused name (always so in the window of a split).
+                const int dir = step ? step : 1;
+                for (int k = 1; at < n && k < n; ++k) {
+                    const int c = ring[static_cast<std::size_t>(((at + dir * k) % n + n) % n)];
+                    if (c == session.clan) {
+                        if (step) break; // arrows: everything that way is refused, the current clan stays
+                        continue;
+                    }
                     if (filtered_clan(c) == c) { applied = c; break; }
                 }
             }
@@ -327,7 +376,9 @@ void __fastcall hook_change_clan(void* manager, void* edx, int clan, void* playe
         if (name.empty()) return; // out of range: the game changed nothing
         session.clan = clan;
         session.clan_name = name;
-        publish(BLSE_MSG_CHARGEN_CLAN, join({std::to_string(clan), name}));
+        const std::string cnum = std::to_string(clan);
+        publish(BLSE_MSG_CHARGEN_CLAN, join({cnum, name}));
+        if (split_role() == split_world) send_chargen(chargen_op_clan, cnum, name);
     } catch (...) {}
 }
 
@@ -364,6 +415,98 @@ void unswap(unsigned char* base, std::size_t count) {
         if (write_protected(slot, &thunk, sizeof(thunk))) patch_registry().release(reinterpret_cast<std::uintptr_t>(slot), internal_owner);
     }
 }
+void on_chargen_msg(LinkReader& r) {
+    ChargenLinkMessage m;
+    if (!read_chargen_link(r, m)) return;
+    if (split_role() == split_world) {
+        switch (m.op) {
+        case chargen_op_started: {
+            const int mode = std::atoi(m.a.c_str());
+            if (!chargen_may_start(mode, session.active, from_save)) return;
+            session = ChargenSession();
+            session.active = true;
+            session.mode = mode;
+            last_popup.clear();
+            finish_frames = -1;
+            publish_mirrored(BLSE_MSG_CHARGEN_STARTED, std::to_string(mode));
+            break;
+        }
+        case chargen_op_step:
+            if (!session.active) return;
+            last_popup = m.a;
+            if (last_popup == "Trait_Male_vs_Female") session.path = "questionnaire";
+            else if (last_popup == "Hunter_Selection") session.path = "hunter";
+            publish_mirrored(BLSE_MSG_CHARGEN_STEP, m.a);
+            break;
+        case chargen_op_answer:
+            if (!session.active) return;
+            publish_mirrored(BLSE_MSG_CHARGEN_ANSWER, join({m.a, m.b}));
+            break;
+        case chargen_op_cancelled:
+            if (!session.active) return;
+            session.active = false;
+            finish_frames = -1;
+            publish_mirrored(BLSE_MSG_CHARGEN_CANCELLED, m.a);
+            break;
+        default: break;
+        }
+        return;
+    }
+    if (split_role() == split_screen) {
+        switch (m.op) {
+        case chargen_op_gender:
+            session.gender = m.a;
+            publish_mirrored(BLSE_MSG_CHARGEN_GENDER, m.a);
+            break;
+        case chargen_op_clan:
+            session.clan = std::atoi(m.a.c_str());
+            session.clan_name = m.b;
+            publish_mirrored(BLSE_MSG_CHARGEN_CLAN, join({m.a, m.b}));
+            break;
+        case chargen_op_history:
+            session.history = m.a;
+            publish_mirrored(BLSE_MSG_CHARGEN_HISTORY, m.a);
+            break;
+        case chargen_op_points:
+            publish_mirrored(BLSE_MSG_CHARGEN_POINTS, m.a);
+            break;
+        case chargen_op_autolevel:
+            publish_mirrored(BLSE_MSG_CHARGEN_AUTOLEVEL, m.a);
+            break;
+        case chargen_op_finished:
+            session.active = false;
+            finish_frames = -1;
+            publish_mirrored(BLSE_MSG_CHARGEN_FINISHED, m.a);
+            break;
+        default: break;
+        }
+    }
+}
+
+void on_chargen_drop() {
+    if (split_role() == split_screen) {
+        session.active = false;
+        finish_frames = -1;
+    }
+}
+
+void ensure_chargen_split() {
+    if (chargen_split_wired) return;
+    chargen_split_wired = true;
+    split_bridge_on("chargen", on_chargen_msg);
+    split_bridge_on_drop(on_chargen_drop);
+}
+}
+
+std::string encode_chargen_link(const ChargenLinkMessage& m) {
+    LinkWriter w;
+    write_chargen_link(w, m);
+    return w.data();
+}
+
+bool decode_chargen_link(const void* data, std::size_t size, ChargenLinkMessage& out) {
+    LinkReader r(data, size);
+    return read_chargen_link(r, out);
 }
 
 bool clan_name_matches(const std::string& rule, const std::string& game_name) {
@@ -448,6 +591,7 @@ ChargenResult install_chargen_server(HMODULE vampire, const char* profile, Messa
     session = ChargenSession();
     finish_frames = -1;
     server_base = nullptr;
+    ensure_chargen_split();
     if (!vampire || !profile || std::strcmp(profile, analyzed_profile) != 0) return {false, "not the analyzed build"};
     auto* base = reinterpret_cast<unsigned char*>(vampire);
     for (const CommandHook& h : commands)
@@ -472,6 +616,7 @@ ChargenResult install_chargen_server(HMODULE vampire, const char* profile, Messa
 
 ChargenResult install_chargen_client(HMODULE client, const char* profile) {
     client_base = nullptr;
+    ensure_chargen_split();
     if (!client || !profile || std::strcmp(profile, analyzed_profile) != 0) return {false, "not the analyzed build"};
     auto* base = reinterpret_cast<unsigned char*>(client);
     unsigned char open_code[9] = {0x56, 0x8B, 0xF1, 0x8B, 0x0D, 0, 0, 0, 0}; // push esi; mov esi,ecx; mov ecx,[rva 0x288318]
@@ -507,7 +652,9 @@ void chargen_tick() {
     finish_frames = -1;
     if (!session.active) return;
     session.active = false;
-    publish(BLSE_MSG_CHARGEN_FINISHED, chargen_finished_payload(session));
+    const std::string payload = chargen_finished_payload(session);
+    publish(BLSE_MSG_CHARGEN_FINISHED, payload);
+    if (split_role() == split_world) send_chargen(chargen_op_finished, payload);
 }
 
 void chargen_level_shutdown() {
@@ -515,9 +662,23 @@ void chargen_level_shutdown() {
     session.active = false;
     if (finish_frames >= 0) { // Accept came: the level change to the game's start
         finish_frames = -1;
-        publish(BLSE_MSG_CHARGEN_FINISHED, chargen_finished_payload(session));
+        const std::string payload = chargen_finished_payload(session);
+        publish(BLSE_MSG_CHARGEN_FINISHED, payload);
+        if (split_role() == split_world) send_chargen(chargen_op_finished, payload);
     } else {
         publish(BLSE_MSG_CHARGEN_CANCELLED, "level_shutdown");
+        if (split_role() == split_screen) send_chargen(chargen_op_cancelled, "level_shutdown");
     }
 }
+#ifdef BLSE_OFFLINE_TESTS
+void chargen_test_bind(MessageBus& b, DWORD thread) {
+    bus = &b;
+    main_thread = thread;
+    session = ChargenSession();
+    finish_frames = -1;
+    from_save = false;
+    ensure_chargen_split();
+}
+void chargen_test_start(int mode) { start(mode); }
+#endif
 }

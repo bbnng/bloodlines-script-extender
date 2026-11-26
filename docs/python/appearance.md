@@ -599,3 +599,8 @@ blse.subscribe('blse.outfit_changed', on_outfit)
 - The first-person hands are the game's (the clan's own, as in "Read this first"): an outfit changes the body, which is seen in third person and wherever the game shows the player's model.
 - On a game version BLSE does not know, outfits are unavailable: `wear_outfit` returns 0 and `blse.log` says so at startup.
 - The console command `outfits` lists every outfit, who registered it, the worn one and the player's model.
+
+## Split mode (0.7.2)
+
+- **Bones, materials, fades and player scale:** changes made in the world process (`set_bone_scale`, `set_bone_transform`, `set_entity_material`, `set_render_color` alpha fades, and `set_model_scale` with `view` / `collision` on the player) are drawn and predicted in the game window automatically, including `keep` across saves and level changes.
+- **Outfits (`wear_outfit`, `set_player_model`):** kept by the world process; calling them from the linked window process returns `0`. See [Two game processes](process-split.md).

@@ -92,5 +92,9 @@ bool read_bone_names(const void* studio_header, std::vector<std::string>& out);
 const void* model_entity(std::uint32_t ref);
 const void* model_header(const void* entity);
 void refresh_model_bones(const void* entity);
+#ifdef BLSE_OFFLINE_TESTS
+void models_test_reset_move_state();
+void models_test_send_move(float hull, float eyes);
+#endif
 }
 #endif

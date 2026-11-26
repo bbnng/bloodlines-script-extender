@@ -1,5 +1,6 @@
 #include "game_entities.h"
 #include "entity_outputs.h"
+#include "split_link.h"
 #include <windows.h>
 #include <cstring>
 namespace blse {
@@ -7,7 +8,7 @@ namespace {
 const std::uintptr_t* list_global = nullptr;
 
 const unsigned char* list_base() {
-    if (!list_global) return nullptr;
+    if (!list_global || (split_role() == split_screen && split_linked())) return nullptr;
     __try { return reinterpret_cast<const unsigned char*>(*list_global); }
     __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }

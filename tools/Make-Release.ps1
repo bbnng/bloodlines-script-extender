@@ -68,6 +68,7 @@ Put 'docs\installing.md' 'docs\installing.md'
 Put 'docs\start-here.md' 'docs\start-here.md'       # linked from README.md and the Python pages
 Put 'docs\features.md' 'docs\features.md'           # linked from README.md and docs\README.md
 Put 'docs\mod-structure.md' 'docs\mod-structure.md' # linked from installing.md and the Python pages
+Put 'docs\memory-limit-expansion.md' 'docs\memory-limit-expansion.md' # linked from docs\README.md
 foreach ($folder in 'python', 'plugins') {
     foreach ($doc in Get-ChildItem "docs\$folder" -Filter *.md) { Put "docs\$folder\$($doc.Name)" "docs\$folder\$($doc.Name)" }
 }

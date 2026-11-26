@@ -190,3 +190,9 @@ def on_move(topic, data):
         blse.hud_set('mymod_pos', '%s, %s' % (x, y), 0.02, 0.02)
 blse.subscribe('blse.mouse_move', on_move)
 ```
+
+## Split mode (0.7.2)
+
+- **Key, control, HUD click and menu events reach the world copy too** whenever a mod subscribes to them there (one frame after the window). `blse.mouse_move` stays window-only because it fires every frame.
+- **`blse.is_key_down`** works in both processes while linked (the world copy mirrors key state from the window). Other input queries and actions (`key_binding`, `keys_for`, `block_key`, `press_key`, `cursor_position`, `hud_cursor`) stay window-only.
+- If a split-aware mod subscribed to key or menu events in its world copy before 0.7.2, check `blse.split_role()` if the world copy should ignore them. See [Two game processes](process-split.md).

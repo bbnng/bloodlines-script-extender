@@ -7,6 +7,8 @@
 #include "menus.h"
 #include "plugin_manager.h"
 #include "python_module.h"
+#include "split_bridge.h"
+#include "split_link.h"
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -781,7 +783,32 @@ InputResult install_input(const char* profile, MessageBus& message_bus, DWORD th
 bool input_available() { return key_hook != nullptr && keydown != nullptr; }
 bool cursor_available() { return client_object != nullptr && original_deactivate != nullptr; }
 
+namespace {
+bool mirrored_keys[key_count] = {};
+}
+
+void input_set_mirrored_key(int key, bool down) {
+    if (key >= 0 && key < key_count) mirrored_keys[key] = down;
+}
+
+void input_clear_mirrored_keys() {
+    std::memset(mirrored_keys, 0, sizeof(mirrored_keys));
+}
+
+std::vector<int> input_held_keys() {
+    std::vector<int> out;
+    if (!input_available()) return out;
+    for (int k = 0; k < key_count; ++k)
+        if (held[k] || keydown[k]) out.push_back(k);
+    return out;
+}
+
 int key_state(int key) {
+    if (split_role() == split_world) {
+        if (key < 0 || key >= key_count || !split_linked()) return -1;
+        split_bridge_request_key_mirror();
+        return mirrored_keys[key] ? 1 : 0;
+    }
     if (!input_available() || key < 0 || key >= key_count) return -1;
     return held[key] || keydown[key] ? 1 : 0;
 }
@@ -809,7 +836,7 @@ std::vector<int> keys_bound_to(const char* command) {
 
 namespace {
 void publish_simulated(int key, bool down, Owner owner) {
-    if (!bus || !bus->subscriber_count(BLSE_MSG_KEY_SIMULATED)) return;
+    if (!bus || (!bus->subscriber_count(BLSE_MSG_KEY_SIMULATED) && !split_wanted(BLSE_MSG_KEY_SIMULATED))) return;
     try {
         std::string s = key_payload(key, down ? "down" : "up");
         s.push_back('\0');

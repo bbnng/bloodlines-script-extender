@@ -28,6 +28,8 @@
 #include "host_info.h"
 #include "damage.h"
 #include "dialog_content.h"
+#include "split_link.h"
+#include "split_bridge.h"
 #include <cerrno>
 #include <climits>
 #include <cmath>
@@ -751,6 +753,15 @@ py::Object* PythonModule::m_inventory(py::Object*, py::Object* args) {
     return list;
 }
 
+namespace {
+bool refuse_world_hud_py() {
+    return split_refuse_window_feature("HUD overlay", "this is the world process of the split; the HUD is drawn by the game window's process");
+}
+bool refuse_world_input_py() {
+    return split_refuse_window_feature("input", "this is the world process of the split; input is handled by the game window's process");
+}
+}
+
 py::Object* PythonModule::m_hud_set(py::Object*, py::Object* args) {
     auto* self = enter();
     const char* id = nullptr;
@@ -761,6 +772,7 @@ py::Object* PythonModule::m_hud_set(py::Object*, py::Object* args) {
     const char* align_text = nullptr; // omitted: keep the element's alignment (left/top for a new one)
     const char* valign_text = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "ssff|sizz:hud_set", &id, &text, &x, &y, &color_text, &size, &align_text, &valign_text)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     if (!self->hud_) return self->fail(self->api_.ExcRuntimeError, "the HUD overlay is not available");
     std::uint32_t color = 0;
     if (!parse_color(color_text, color)) return self->fail(self->api_.ExcValueError, "color must be '#RRGGBB' or '#RRGGBBAA'");
@@ -829,6 +841,7 @@ py::Object* PythonModule::m_hud_input(py::Object*, py::Object* args) {
     float x = 0, y = 0, w = 0, h = 0;
     int size = 20, max_chars = 64;
     if (!self || !self->api_.ArgParseTuple(args, "sffff|zii:hud_input", &id, &x, &y, &w, &h, &text, &size, &max_chars)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     if (!self->hud_) return self->fail(self->api_.ExcRuntimeError, "the HUD overlay is not available");
     HudSet r;
     try { r = self->hud_->set_input(python_owner, id, x, y, w, h, text, size, max_chars, 0x000000B0u, 0xA0A0A0FFu, 0xFFFFFFFFu); }
@@ -841,7 +854,7 @@ py::Object* PythonModule::m_hud_focus(py::Object*, py::Object* args) {
     auto* self = enter();
     const char* id = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "|z:hud_focus", &id)) return nullptr;
-    if (!self->hud_) return self->integer(0);
+    if (refuse_world_hud_py() || !self->hud_) return self->integer(0);
     if (!id || !*id) {
         const HudElement* f = self->hud_->focused();
         if (f && f->owner == python_owner) self->hud_->clear_focus(); // only its own
@@ -867,6 +880,7 @@ py::Object* PythonModule::m_hud_align(py::Object*, py::Object* args) {
     const char* align_text = nullptr;
     const char* valign_text = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "ss|s:hud_align", &id, &align_text, &valign_text)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     HudAlign align = HudAlign::left;
     if (align_text && !parse_align(align_text, align)) return self->fail(self->api_.ExcValueError, "align must be 'left', 'center' or 'right'");
     HudVAlign valign = HudVAlign::top;
@@ -945,12 +959,14 @@ py::Object* PythonModule::m_hud_remove(py::Object*, py::Object* args) {
     auto* self = enter();
     const char* id = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "s:hud_remove", &id)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     return self->integer(self->hud_ && self->hud_->remove(python_owner, id) ? 1 : 0);
 }
 
 py::Object* PythonModule::m_hud_clear(py::Object*, py::Object* args) {
     auto* self = enter();
     if (!self || !self->api_.ArgParseTuple(args, ":hud_clear")) return nullptr;
+    if (refuse_world_hud_py()) return self->none();
     if (self->hud_) self->hud_->remove_owner(python_owner);
     return self->none();
 }
@@ -968,6 +984,7 @@ py::Object* PythonModule::m_hud_box(py::Object*, py::Object* args) {
     const char* color_text = "#00000080";
     const char* border_text = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "sffff|sz:hud_box", &id, &x, &y, &w, &h, &color_text, &border_text)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     if (!self->hud_) return self->fail(self->api_.ExcRuntimeError, "the HUD overlay is not available");
     std::uint32_t color = 0, border = 0;
     if (!parse_color(color_text, color) || (border_text && *border_text && !parse_color(border_text, border)))
@@ -984,6 +1001,7 @@ py::Object* PythonModule::m_hud_image(py::Object*, py::Object* args) {
     float x = 0, y = 0, w = 0, h = 0;
     const char* color_text = "#FFFFFF";
     if (!self || !self->api_.ArgParseTuple(args, "ssffff|s:hud_image", &id, &material, &x, &y, &w, &h, &color_text)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     if (!self->hud_) return self->fail(self->api_.ExcRuntimeError, "the HUD overlay is not available");
     std::uint32_t color = 0;
     if (!parse_color(color_text, color)) return self->fail(self->api_.ExcValueError, "color must be '#RRGGBB' or '#RRGGBBAA'");
@@ -997,6 +1015,7 @@ py::Object* PythonModule::m_hud_clickable(py::Object*, py::Object* args) {
     const char* id = nullptr;
     int on = 1;
     if (!self || !self->api_.ArgParseTuple(args, "s|i:hud_clickable", &id, &on)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     return self->integer(self->hud_ && self->hud_->set_clickable(python_owner, id, on != 0) ? 1 : 0);
 }
 
@@ -1004,6 +1023,7 @@ py::Object* PythonModule::m_hud_cursor(py::Object*, py::Object* args) {
     auto* self = enter();
     int on = 1, pointer = 1;
     if (!self || !self->api_.ArgParseTuple(args, "|ii:hud_cursor", &on, &pointer)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     if (!cursor_available()) return self->fail(self->api_.ExcRuntimeError, "cursor mode is not available for this game build");
     if (!set_cursor_mode(python_owner, on != 0)) return self->fail(self->api_.ExcRuntimeError, "no level is running");
     set_cursor_pointer(python_owner, on == 0 || pointer != 0); // 0.7: pointer 0 hides BLSE's pointer
@@ -1022,6 +1042,12 @@ py::Object* PythonModule::m_is_key_down(py::Object*, py::Object* args) {
     auto* self = enter();
     const char* name = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "s:is_key_down", &name)) return nullptr;
+    // 0.7.2: the world process has no input of its own; key_state answers there from the keys the window forwards
+    if (split_role() == split_world) {
+        const int key = key_from_name(name);
+        if (key < 0) return self->fail(self->api_.ExcValueError, "unknown key name (use the names of the bind command: 'a', '5', 'F5', 'SPACE', 'MOUSE1', ...)");
+        return self->integer(key_state(key) == 1 ? 1 : 0);
+    }
     const int key = self->key_argument(name);
     if (key < 0) return nullptr;
     return self->integer(key_state(key) == 1 ? 1 : 0);
@@ -1063,6 +1089,7 @@ py::Object* PythonModule::m_block_key(py::Object*, py::Object* args) {
     const char* name = nullptr;
     int blocked = 1;
     if (!self || !self->api_.ArgParseTuple(args, "s|i:block_key", &name, &blocked)) return nullptr;
+    refuse_world_input_py();
     const int key = self->key_argument(name);
     if (key < 0) return nullptr;
     try { key_blocks().set(python_owner, key, blocked != 0); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
@@ -1081,6 +1108,7 @@ py::Object* PythonModule::m_press_key(py::Object*, py::Object* args) {
     const char* name = nullptr;
     const char* mode_name = "tap";
     if (!self || !self->api_.ArgParseTuple(args, "s|s:press_key", &name, &mode_name)) return nullptr;
+    refuse_world_input_py();
     const int mode = std::strcmp(mode_name, "up") == 0 ? 0 : std::strcmp(mode_name, "down") == 0 ? 1 : std::strcmp(mode_name, "tap") == 0 ? 2 : -1;
     if (mode < 0) return self->fail(self->api_.ExcValueError, "mode must be 'tap', 'down' or 'up'");
     const int key = self->key_argument(name);
@@ -1153,6 +1181,7 @@ py::Object* PythonModule::m_show_text(py::Object*, py::Object* args) {
     TextKind kind;
     if (!text_kind_from_name(kind_name, kind)) return self->fail(self->api_.ExcValueError, "kind must be 'center', 'top' or 'console'");
     if (!self->text_) return self->fail(self->api_.ExcRuntimeError, "on-screen text is not available for this game build");
+    if (split_role() == split_screen && split_linked()) { self->text_(kind, text); return self->integer(0); } // 0.7.2: refused (logged once), not raised: the world copy shows it
     if (!self->text_(kind, text)) return self->fail(self->api_.ExcRuntimeError, "no level is running");
     return self->integer(1);
 }
@@ -1194,7 +1223,7 @@ void PythonModule::deliver(const char* topic, const void* payload, std::size_t s
         try {
             std::string data;
             if (payload && size) data.assign(static_cast<const char*>(payload), size);
-            self->deferred_.push_back(Deferred{sub->id, sub->callable, topic, std::move(data)});
+            self->deferred_.push_back(Deferred{sub->id, sub->callable, topic, std::move(data), split_mirrored()});
             py::incref(sub->callable);
         } catch (...) { ++self->dropped_; }
         return;
@@ -1223,7 +1252,10 @@ void PythonModule::flush_deferred() {
     for (auto& d : batch) {
         bool subscribed = false;
         for (auto& s : subs_) if (s->id == d.id) { subscribed = true; break; }
-        if (subscribed) call(d.callable, d.topic.c_str(), d.data.data(), d.data.size());
+        if (subscribed) {
+            if (d.mirrored) { MirroredScope ms; call(d.callable, d.topic.c_str(), d.data.data(), d.data.size()); }
+            else call(d.callable, d.topic.c_str(), d.data.data(), d.data.size());
+        }
         py::decref(d.callable);
     }
     if (dropped_) {
@@ -1326,7 +1358,11 @@ void PythonModule::call(py::Object* callable, const char* topic, const char* pay
     if (api.ErrOccurred()) { self->log_("Python: pending error; message not delivered to Python subscriber"); return; }
     py::incref(callable); // a subscriber may unsubscribe itself during the call
     py::Object* call_args = api.BuildValue("(ss#)", topic, payload, static_cast<int>(size));
-    py::Object* result = call_args ? api.CallObjectWithKeywords(callable, call_args, nullptr) : nullptr;
+    py::Object* result = nullptr;
+    if (call_args) {
+        if (split_mirrored_topic(topic)) { MirroredScope ms; result = api.CallObjectWithKeywords(callable, call_args, nullptr); }
+        else result = api.CallObjectWithKeywords(callable, call_args, nullptr);
+    }
     py::decref(call_args);
     if (result) {
         py::decref(result);
@@ -1703,7 +1739,7 @@ py::Object* PythonModule::m_play_sound(py::Object*, py::Object* args) {
     float volume = 1.0f;
     int pitch = 100;
     if (!self || !self->api_.ArgParseTuple(args, "s|fi:play_sound", &file, &volume, &pitch)) return nullptr;
-    return self->integer(play_sound(file, volume, pitch) ? 1 : 0);
+    return self->integer(play_sound(file, volume, pitch, python_owner) ? 1 : 0);
 }
 
 py::Object* PythonModule::m_stop_sound(py::Object*, py::Object* args) {
@@ -1711,8 +1747,9 @@ py::Object* PythonModule::m_stop_sound(py::Object*, py::Object* args) {
     const char* file = nullptr;
     int entity = 0;
     if (!self || !self->api_.ArgParseTuple(args, "s|i:stop_sound", &file, &entity)) return nullptr;
-    if (entity != 0 && !entity_from_ref(static_cast<std::uint32_t>(entity))) return self->integer(0); // a handle of a removed entity
-    return self->integer(stop_sound(file, entity & 0x1fff) ? 1 : 0);
+    if (entity != 0 && !(split_role() == split_screen && split_linked()) && !entity_from_ref(static_cast<std::uint32_t>(entity)))
+        return self->integer(0); // a handle of a removed entity
+    return self->integer(stop_sound(file, entity & 0x1fff, python_owner) ? 1 : 0);
 }
 
 // ---------------------------------------------------------------- b0.5.31: more menus, camera view, positional sounds
@@ -1775,7 +1812,7 @@ py::Object* PythonModule::m_play_sound_at(py::Object*, py::Object* args) {
     int pitch = 100;
     if (!self || !self->api_.ArgParseTuple(args, "sfff|fif:play_sound_at", &file, &origin[0], &origin[1], &origin[2], &volume, &pitch, &attenuation))
         return nullptr;
-    return self->integer(play_sound_at(file, origin, volume, pitch, attenuation) ? 1 : 0);
+    return self->integer(play_sound_at(file, origin, volume, pitch, attenuation, python_owner) ? 1 : 0);
 }
 
 py::Object* PythonModule::m_play_sound_on(py::Object*, py::Object* args) {
@@ -1784,8 +1821,9 @@ py::Object* PythonModule::m_play_sound_on(py::Object*, py::Object* args) {
     int entity = 0, pitch = 100;
     float volume = 1.0f, attenuation = 0.8f;
     if (!self || !self->api_.ArgParseTuple(args, "si|fif:play_sound_on", &file, &entity, &volume, &pitch, &attenuation)) return nullptr;
-    if (!entity_from_ref(static_cast<std::uint32_t>(entity))) return self->integer(0); // a handle of a removed entity
-    return self->integer(play_sound_on(file, entity & 0x1fff, volume, pitch, attenuation) ? 1 : 0); // a handle or an index
+    if (!(split_role() == split_screen && split_linked()) && !entity_from_ref(static_cast<std::uint32_t>(entity)))
+        return self->integer(0); // a handle of a removed entity
+    return self->integer(play_sound_on(file, entity & 0x1fff, volume, pitch, attenuation, python_owner) ? 1 : 0); // a handle or an index
 }
 
 py::Object* PythonModule::m_sound_length(py::Object*, py::Object* args) {
@@ -2007,6 +2045,7 @@ py::Object* PythonModule::m_hud_hint(py::Object*, py::Object* args) {
     auto* self = enter();
     const char *id = nullptr, *hint = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "sz:hud_hint", &id, &hint)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     bool ok = false;
     try { ok = self->hud_ && self->hud_->set_hint(python_owner, id, hint); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
     return self->integer(ok ? 1 : 0);
@@ -2017,6 +2056,7 @@ py::Object* PythonModule::m_hud_multiline(py::Object*, py::Object* args) {
     const char* id = nullptr;
     int on = 1;
     if (!self || !self->api_.ArgParseTuple(args, "s|i:hud_multiline", &id, &on)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     return self->integer(self->hud_ && self->hud_->set_multiline(python_owner, id, on != 0) ? 1 : 0);
 }
 
@@ -3070,6 +3110,7 @@ py::Object* PythonModule::m_hud_in_menus(py::Object*, py::Object* args) {
     const char* id = nullptr;
     int on = 1;
     if (!self || !self->api_.ArgParseTuple(args, "s|i:hud_in_menus", &id, &on)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     return self->integer(self->hud_ && self->hud_->set_in_menus(python_owner, id, on != 0) ? 1 : 0);
 }
 
@@ -3487,6 +3528,7 @@ py::Object* PythonModule::m_hud_line(py::Object*, py::Object* args) {
     const char* color_text = "#FFFFFF";
     int width = 1;
     if (!self || !self->api_.ArgParseTuple(args, "sffff|si:hud_line", &id, &x0, &y0, &x1, &y1, &color_text, &width)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     if (!self->hud_) return self->fail(self->api_.ExcRuntimeError, "the HUD overlay is not available");
     std::uint32_t color = 0;
     if (!parse_color(color_text, color)) return self->fail(self->api_.ExcValueError, "color must be '#RRGGBB' or '#RRGGBBAA'");
@@ -3502,6 +3544,7 @@ py::Object* PythonModule::hud_shape(py::Object* args, bool strip) {
     const char* color_text = "#FFFFFF";
     const char* border_text = nullptr;
     if (!api_.ArgParseTuple(args, strip ? "sO|sz:hud_strip" : "sO|sz:hud_polygon", &id, &points, &color_text, &border_text)) return nullptr;
+    if (refuse_world_hud_py()) return integer(0);
     if (!hud_) return fail(api_.ExcRuntimeError, "the HUD overlay is not available");
     std::uint32_t color = 0, border = 0;
     if (!parse_color(color_text, color) || (border_text && *border_text && !parse_color(border_text, border)))
@@ -3533,6 +3576,7 @@ py::Object* PythonModule::m_hud_rotate(py::Object*, py::Object* args) {
     const char* id = nullptr;
     float degrees = 0;
     if (!self || !self->api_.ArgParseTuple(args, "sf:hud_rotate", &id, &degrees)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     return self->integer(self->hud_ && self->hud_->set_rotation(python_owner, id, degrees) ? 1 : 0);
 }
 
@@ -3543,6 +3587,7 @@ py::Object* PythonModule::m_hud_font(py::Object*, py::Object* args) {
     int weight = 400;
     const char* options = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "sz|iz:hud_font", &id, &face, &weight, &options)) return nullptr;
+    if (refuse_world_hud_py()) return self->integer(0);
     int flags = 0;
     if (!parse_font_options(options, flags)) return self->fail(self->api_.ExcValueError, "options: 'italic', 'underline', 'strikeout'");
     if ((face && *face && !valid_font_face(face)) || weight < 100 || weight > 900)

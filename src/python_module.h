@@ -103,7 +103,7 @@ private:
     static py::Object* m_native(py::Object* self, py::Object* args);
     struct Sub { PythonModule* owner; Subscription id; py::Object* callable; };
     struct Command { PythonModule* owner; std::string name; py::Object* callable; };
-    struct Deferred { Subscription id; py::Object* callable; std::string topic, data; };
+    struct Deferred { Subscription id; py::Object* callable; std::string topic, data; bool mirrored; };
     void call(py::Object* callable, const char* topic, const char* payload, std::size_t size);
     bool run_exec(const std::string& source);
     void report(const char* what);

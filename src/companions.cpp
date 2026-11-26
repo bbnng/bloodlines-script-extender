@@ -113,7 +113,7 @@ bool code_is(const void* code, const unsigned char* expected, std::size_t n) {
 bool is_npc(const void* e) { return e && rtti_derives_from(e, ".?AVCAI_BaseNPC@@"); }
 bool alive(const void* npc) { return read_int(npc, npc_state_offset) != state_dead; }
 bool on_main() { return GetCurrentThreadId() == main_thread; }
-bool ready() { return available && store && on_main() && level_running(); }
+bool ready() { return available && store && on_main() && world_level_running(); }
 
 std::vector<CompanionEntry> read_entries() {
     std::string text;
