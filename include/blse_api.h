@@ -92,6 +92,11 @@ typedef struct BLSE_Damage {
     const char *victim_class, *victim_name;
     const char *attacker_class, *attacker_name;
     const char *inflictor_class, *inflictor_name; /* e.g. the weapon or projectile */
+    /* --- hit position, force and handles (BLSE 0.7.1; check struct_size before reading) --- */
+    float damage_position[3];    /* world position of the hit (0 0 0 when not set) */
+    float damage_force[3];       /* force vector of the hit (0 0 0 when none) */
+    uint32_t victim_handle;      /* BLSE_NO_ENTITY if unavailable */
+    uint32_t attacker_handle;    /* BLSE_NO_ENTITY if none */
 } BLSE_Damage;
 typedef void (BLSE_CALL *BLSE_DamageFilterFn)(BLSE_Damage *damage, void *user);
 /* Returns 1 if the filter was added, 0 if damage hooks are unavailable (unknown build). */
@@ -1255,6 +1260,52 @@ typedef int (BLSE_CALL *BLSE_CameraOverrideExFn)(void *context, const float *ori
 typedef int (BLSE_CALL *BLSE_HideGameHudFn)(void *context, int hide);
 typedef int (BLSE_CALL *BLSE_GameHudHiddenFn)(void *context);
 
+/* Memory Expansion's process split ([Split] enabled = 1 in memory_expansion.ini): the game's world
+ * (vampire.dll: entities, AI, Python, skill attempts, saves) runs in a second Vampire.exe with no window,
+ * the game window (client.dll: drawing, the HUD overlay, 3D scenes, keys, mouse, sounds, the camera) in
+ * the first. Each loads BLSE and its plugins. A plugin that needs both sides runs its world part where
+ * the world is and its screen part where the window is, and the two talk with split_send.
+ * split_role: BLSE_SPLIT_NONE (one process: single player, everything here), BLSE_SPLIT_WORLD (this
+ *   process has the world and no window), BLSE_SPLIT_SCREEN (this process has the window; the world is
+ *   in the other process while split_linked says so: without it, e.g. when the world process could not
+ *   start, this process runs its own world as in single player).
+ * split_linked: 1 while the other process is connected.
+ * split_send: publishes `topic` with the payload (copied) to the subscribers in the OTHER process, on its
+ *   main thread at its next frame, in the order sent. Topics starting with "blse." are reserved. 1 sent,
+ *   0 not linked (or a bad topic / more than 1 MB). In the screen process, while it shows a level of the
+ *   world process, blse.level_init / blse.level_shutdown follow client.dll's level and blse.game_frame
+ *   comes every painted frame; world events (game_loaded, new_game, before_save, skill attempts, entity
+ *   events) stay in the world process. */
+enum { BLSE_SPLIT_NONE = 0, BLSE_SPLIT_WORLD = 1, BLSE_SPLIT_SCREEN = 2 };
+typedef int (BLSE_CALL *BLSE_SplitRoleFn)(void *context);
+typedef int (BLSE_CALL *BLSE_SplitLinkedFn)(void *context);
+typedef int (BLSE_CALL *BLSE_SplitSendFn)(void *context, const char *topic, const void *payload, size_t size);
+
+/* Client-side bone callbacks (BLSE 0.7.1). Called on the main thread inside client.dll's
+ * C_BaseAnimating::SetupBones right after the game built the entity's bone-to-world matrices (and
+ * after BLSE's model scale and bone modifiers). Plugins may read `bones` (12 floats per bone,
+ * row-major matrix3x4_t) to sample animated poses or overwrite them in world space (e.g. ragdolls,
+ * IK). Works in single player and in the game window's process under Memory Expansion's process
+ * split (BLSE_SPLIT_SCREEN); never fires in the headless world process (BLSE_SPLIT_WORLD).
+ * Callbacks run in the order added. The same (callback, user) pair may be added once; returns 1,
+ * or 0 if callback is NULL, already added, or off the main thread. remove_client_bone_callback
+ * returns 1 if removed, 0 otherwise. Callbacks are removed when the plugin declines, is disabled
+ * after a crash, or unloads. Keep callbacks very fast: they run for every drawn animated entity
+ * every frame. */
+typedef struct BLSE_ClientBones {
+    uint32_t struct_size;          /* sizeof(BLSE_ClientBones) when called */
+    int32_t entity_index;          /* client entity index (0..8191; 1 = player), or -1 if unknown */
+    uint32_t entity_handle;        /* client CBaseHandle (index | (serial << 13)), or BLSE_NO_ENTITY */
+    void *client_entity;           /* C_BaseAnimating* in client.dll */
+    const void *studio_hdr;        /* studiohdr_t* for the model, or NULL */
+    float *bones;                  /* writable matrix3x4_t[bone_count] (12 floats per bone, world space) */
+    int32_t bone_count;            /* number of matrices in `bones` */
+    const uint32_t *computed_bits; /* CBoneBitList bit array (bit b set if bone b was built in this pass), or NULL */
+} BLSE_ClientBones;
+typedef void (BLSE_CALL *BLSE_ClientBonesFn)(const BLSE_ClientBones *bones, void *user);
+typedef int (BLSE_CALL *BLSE_AddClientBoneCallbackFn)(void *context, BLSE_ClientBonesFn callback, void *user);
+typedef int (BLSE_CALL *BLSE_RemoveClientBoneCallbackFn)(void *context, BLSE_ClientBonesFn callback, void *user);
+
 typedef struct BLSE_HostAPI {
     uint32_t struct_size;
     uint32_t api_version;
@@ -1572,6 +1623,13 @@ typedef struct BLSE_HostAPI {
     BLSE_CameraOverrideExFn camera_override_ex;
     BLSE_HideGameHudFn hide_game_hud;
     BLSE_GameHudHiddenFn game_hud_hidden;
+    /* --- Memory Expansion's process split (0.7.1) --- */
+    BLSE_SplitRoleFn split_role;
+    BLSE_SplitLinkedFn split_linked;
+    BLSE_SplitSendFn split_send;
+    /* --- client-side bone callbacks (0.7.1) --- */
+    BLSE_AddClientBoneCallbackFn add_client_bone_callback;
+    BLSE_RemoveClientBoneCallbackFn remove_client_bone_callback;
 } BLSE_HostAPI;
 
 typedef int (BLSE_CALL *BLSE_PluginLoadFn)(const BLSE_HostAPI *host);

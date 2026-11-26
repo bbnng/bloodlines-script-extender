@@ -501,6 +501,8 @@ Every field, grouped by subject, with the page where it is described in full. "S
 | [`time_scale`, `time_scale_current`](world-and-data.md#game-speed) | 0.7 | Slow motion and a near stop, shared by mods |
 | [`camera_override_ex`](world-and-data.md#camera_view-camera_override) | 0.7 | The camera hold, also in first person |
 | [`hide_game_hud`, `game_hud_hidden`](interface.md#hide_game_hud-game_hud_hidden) | 0.7 | Hiding the game's HUD, shared by mods |
+| [`split_role`, `split_linked`, `split_send`](process-split.md) | 0.7.1 | Memory Expansion's process split: which process this is, messages to the other one |
+| [`add_client_bone_callback`, `remove_client_bone_callback`](world-and-data.md#add_client_bone_callback-remove_client_bone_callback) | 0.7.1 | Reading or overwriting world-space bone matrices in `client.dll` (ragdolls, IK) |
 
 ### Conversations ([conversations.md](conversations.md))
 

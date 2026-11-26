@@ -27,6 +27,9 @@ void set_game_loaded_callback(void (*callback)(const char* map));
 // True while a level is running: after level_init, before level_shutdown, and not inside the
 // game's own LevelInit/LevelShutdown (where it creates or destroys the level's entities).
 bool level_running();
+// Memory Expansion's process split, game process: client.dll shows a level of the world's process
+// (split_link.cpp), so the client-side features see a running level.
+void set_client_level_running(bool running);
 GameEventsResult install_game_events(HMODULE vampire_dll, MessageBus& bus, DWORD main_thread, void (*log)(const char*));
 // blse.level_change (b0.5.48): engine.dll's IVEngineServer::ChangeLevel (VEngineServer014 slot 9),
 // hooked at its entry (5 bytes), not in the slot, so a mod that hooks the slot (CaineWorld) keeps

@@ -60,7 +60,10 @@ bool deal_damage(void* victim, void* attacker, float amount, int type_bits);
 constexpr std::size_t entity_health = 0x210, entity_life_state = 0x200;
 
 // Exposed for tests: the CTakeDamageInfo fields BLSE uses (offsets in this engine version).
-constexpr std::size_t damage_info_size = 0x4c, damage_inflictor = 0x28, damage_attacker = 0x2c,
+// As vampire.dll's CTakeDamageInfo::Init (0x101c2910) and SetDamagePosition (0x101c29e0) write them:
+// +0x10 m_vecDamageForce (float[3]), +0x1c m_vecDamagePosition (float[3]).
+constexpr std::size_t damage_info_size = 0x4c, damage_force = 0x10, damage_position = 0x1c,
+                      damage_inflictor = 0x28, damage_attacker = 0x2c,
                       damage_amount = 0x30, damage_max = 0x34, damage_type_bits = 0x38;
 // Applies rules and filters to a copy of `info` (damage_info_size bytes) for `victim`, fills `report`
 // (the blse.damage payload) and returns false if nothing needed to change.

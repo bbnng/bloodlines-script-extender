@@ -979,6 +979,31 @@ BLSE_BoneTransform t = { {1.5f, 1.5f, 1.5f}, {0, 0, 0}, {0, 0, 0}, BLSE_BONE_HIT
 host->set_bone_transform(host->context, npc, "Bip01 Head", &t);
 ```
 
+### add_client_bone_callback, remove_client_bone_callback
+
+```c
+typedef struct BLSE_ClientBones {
+    uint32_t struct_size;
+    int32_t entity_index;          /* client entity index (0..8191; 1 = player), or -1 */
+    uint32_t entity_handle;        /* client CBaseHandle, or BLSE_NO_ENTITY */
+    void *client_entity;           /* C_BaseAnimating* in client.dll */
+    const void *studio_hdr;        /* studiohdr_t*, or NULL */
+    float *bones;                  /* writable matrix3x4_t[bone_count] (12 floats per bone) */
+    int32_t bone_count;
+    const uint32_t *computed_bits; /* CBoneBitList bit array, or NULL */
+} BLSE_ClientBones;
+typedef void (BLSE_CALL *BLSE_ClientBonesFn)(const BLSE_ClientBones *bones, void *user);
+int add_client_bone_callback(void *context, BLSE_ClientBonesFn callback, void *user);
+int remove_client_bone_callback(void *context, BLSE_ClientBonesFn callback, void *user);
+```
+
+Runs `callback` on the main thread inside `client.dll`'s `C_BaseAnimating::SetupBones`, right after the game built the entity's bone-to-world matrices and after BLSE's model scale and bone modifiers. (0.7.1)
+
+- Use it to sample animated bone poses or overwrite `bones` in world space (ragdolls, IK) without hooking `client.dll`.
+- Works in single player and in the game window's process under Memory Expansion's process split (`BLSE_SPLIT_SCREEN`); never fires in the headless world process (`BLSE_SPLIT_WORLD`).
+- Callbacks run in the order added; the same `(callback, user)` pair may be added once. Returns 1, or 0 on failure.
+- Removed automatically when the plugin declines to load, is disabled after a crash, or unloads. Keep callbacks fast: they run for every drawn animated entity every frame.
+
 ### flex_names, flex_value, set_flex, release_flex
 
 ```c

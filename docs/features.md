@@ -56,6 +56,7 @@ Everything BLSE gives mods, by area. How to use each part: [Python mods](python/
 - **Looks** – change skins, body groups, tint and transparency, and give one character other materials. Optionally kept in the save.
 - **Player outfits** – clothes for the player from a mod's `outfits.txt` or a script, worn whatever armor is on (the armor keeps its protection). They stay through weapon changes, first and third person and saves, and a save still loads if the outfit's mod is removed.
 - **Animation** – list a model's animations, play any of them on any NPC (once, looping or held), read what a character is playing, and set rules that change which animation the game picks: for activities, gestures, melee attacks, knockbacks, the player's own animations and the first-person weapon and hand animations. Animation events (footsteps, sounds) can be blocked or changed.
+- **Bones in the drawn picture** – plugins can read or overwrite a drawn character's bone positions every frame (ragdolls, IK).
 
 ## Interface
 
@@ -83,6 +84,7 @@ Everything BLSE gives mods, by area. How to use each part: [Python mods](python/
 
 - **Crash reports** – the game's own crash log gets a BLSE section saying which mod was running, and crashes the game does not report get a BLSE log with a minidump. Both say what the registers and the stack point to.
 - **Plugin isolation** – a plugin that crashes inside BLSE's code is disabled instead of taking the game down.
+- **Memory Limit Expansion's split mode** – BLSE runs in both of its processes and links them, so mods work there too; mods with a world part and a screen part send messages between the two ([Two game processes](python/process-split.md)).
 - **Build identification** – BLSE checks the game's files before touching its code, and each feature that needs the game's code checks it again before it hooks.
 - **Light when unused** – the bigger features install their hooks only when a mod first uses them, and the rest do no more than a quick check, so BLSE with no mods costs the game almost nothing.
 - **Leak check** – the console command `blse_debug` shows the game's memory and what BLSE holds, to compare across loads.

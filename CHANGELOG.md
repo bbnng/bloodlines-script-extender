@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1 (2026-11-26)
+
+### New for mod authors
+
+- **Memory Limit Expansion's split mode:** BLSE works in both of its processes (the world's, with its own log `blse_server.log`, and the game window's) and connects them. Plugins (`split_role`, `split_linked`, `split_send`) and Python scripts (`blse.split_role()`, `blse.split_linked()`, `blse.split_send()`) can tell which process they run in and send messages to the other one. In the window's process, `blse.level_init`, `blse.level_shutdown` and `blse.game_frame` follow the level it shows. See "Two game processes" in the docs for which mods need changes.
+- **Client-side bone callbacks:** native plugins can register `add_client_bone_callback` / `remove_client_bone_callback` (`BLSE_ClientBones`) to read animated bone matrices or overwrite them in world space inside `client.dll`'s `SetupBones` (for ragdolls, IK, and procedural animation), compatible with single-player and Memory Expansion's process split (`BLSE_SPLIT_SCREEN`).
+- **Damage hit position, force and handles:** `BLSE_Damage` (passed to `add_damage_filter`) now appends `damage_position[3]`, `damage_force[3]`, `victim_handle`, and `attacker_handle` (check `struct_size` before reading).
+
 ## 0.7 (2026-11-20)
 
 ### New for mod authors

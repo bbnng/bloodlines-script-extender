@@ -24,6 +24,7 @@
 #include <vector>
 namespace blse {
 struct DrawFrame; // draw_callbacks.h
+struct ClientBones; // appearance.h
 enum class LoadResult { loaded, invalid_path, already_loaded, open_failed, entry_missing, rejected, crashed, refused };
 const char* describe(LoadResult result);
 
@@ -434,6 +435,15 @@ private:
     static int BLSE_CALL camera_override_ex(void*, const float*, const float*, int);
     static int BLSE_CALL hide_game_hud(void*, int);
     static int BLSE_CALL game_hud_hidden(void*);
+    static int BLSE_CALL split_role(void*);
+    static int BLSE_CALL split_linked(void*);
+    static int BLSE_CALL split_send(void*, const char*, const void*, size_t);
+    // Client-side bone callbacks (0.7.1; appearance.h)
+    static int BLSE_CALL add_client_bone_callback(void*, BLSE_ClientBonesFn, void*);
+    static int BLSE_CALL remove_client_bone_callback(void*, BLSE_ClientBonesFn, void*);
+    struct NativeClientBone { BLSE_ClientBonesFn callback; void* user; Session* session; };
+    static void run_client_bone(void* user, const ClientBones& bones);
+    std::vector<std::unique_ptr<NativeClientBone>> client_bones_;
     // Drawing with Direct3D 9 (b0.5.49; draw_callbacks.h)
     static int BLSE_CALL add_draw_callback(void*, int, BLSE_DrawFn, void*);
     static int BLSE_CALL remove_draw_callback(void*, int, BLSE_DrawFn, void*);

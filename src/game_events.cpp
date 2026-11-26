@@ -263,7 +263,9 @@ bool swap_slot(void** slot, void* replacement, void** original) {
 void set_safe_point_callback(void (*callback)()) { safe_point = callback; }
 void set_frame_work_callback(void (*callback)()) { frame_work = callback; }
 void set_game_loaded_callback(void (*callback)(const char* map)) { game_loaded_fn = callback; }
-bool level_running() { return level_active && !inside_level_call; }
+bool client_level_active = false; // the game process of a process split shows the world's level (split_link.cpp)
+void set_client_level_running(bool running) { client_level_active = running; }
+bool level_running() { return (level_active || client_level_active) && !inside_level_call; }
 
 const void* follow_jumps(const void* code) {
     const auto* p = static_cast<const unsigned char*>(code);

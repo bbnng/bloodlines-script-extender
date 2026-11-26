@@ -225,7 +225,7 @@ bool process_damage(void* victim, unsigned char* info, const EntityLayout& layou
     std::memcpy(&type, info + damage_type_bits, sizeof(type));
 
     std::uint32_t vh = 0xFFFFFFFFu, ah = 0xFFFFFFFFu;
-    if (rules.uses_handles()) { // only then: two virtual calls per hit
+    if (rules.uses_handles() || filters.size()) { // only then: two virtual calls per hit
         const void* attacker = read_pointer(info + damage_attacker);
         vh = entity_handle(victim);
         if (attacker) ah = entity_handle(attacker);
@@ -233,7 +233,15 @@ bool process_damage(void* victim, unsigned char* info, const EntityLayout& layou
     float damage = original * rules.factor(vc, vn, ac, an, vh, ah);
     if (!(damage >= 0.0f) || !std::isfinite(damage)) damage = 0.0f;
     if (filters.size()) {
-        BLSE_Damage d = {sizeof(BLSE_Damage), damage, original, type, vc, vn, ac, an, ic, in};
+        float pos[3] = {0.0f, 0.0f, 0.0f}, force[3] = {0.0f, 0.0f, 0.0f};
+        std::memcpy(pos, info + damage_position, sizeof(pos));
+        std::memcpy(force, info + damage_force, sizeof(force));
+        for (int i = 0; i < 3; ++i) {
+            if (!std::isfinite(pos[i])) pos[i] = 0.0f;
+            if (!std::isfinite(force[i])) force[i] = 0.0f;
+        }
+        BLSE_Damage d = {sizeof(BLSE_Damage), damage, original, type, vc, vn, ac, an, ic, in,
+                         {pos[0], pos[1], pos[2]}, {force[0], force[1], force[2]}, vh, ah};
         filters.run(d);
         damage = d.damage;
     }

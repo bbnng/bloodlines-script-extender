@@ -42,6 +42,7 @@ Python mods are `.py` files (the game's Python 2.1) in a mod folder's `blse/scri
 | [Screens and windows](python/screens.md) | The game's own screens: reading, restyling and adding to them; mods' windows, button sounds, blocked screens |
 | [Keys and the mouse](python/input.md) | Key and control state, blocking and pressing keys, the mouse cursor in play |
 | [Mod folders](python/mod-folders.md) | Mods as folders of game files, the load order (`mods/loadorder.txt`), merging data files, changing a map's entities, new items and animations without code |
+| [Two game processes](python/process-split.md) | Memory Limit Expansion's split mode: which mods need changes, and how a script's world and screen halves talk |
 
 ## Native plugins
 
@@ -59,6 +60,7 @@ Plugins are 32-bit DLLs that use the C API in `include/blse_api.h`. Use one when
 | [Hooks and crash reports](plugins/hooks-and-crashes.md) | Hooking game code through BLSE, plugin crashes, reading a crash log |
 | [Working with the game's Python](plugins/python-bridge.md) | Calling the game's scripting from a plugin, adding Python functions, console commands |
 | [Conversations](plugins/conversations.md) | Conversations and replies from plugins |
+| [Two game processes](plugins/process-split.md) | Memory Limit Expansion's split mode: which plugins need changes, `split_role`, `split_linked`, `split_send` |
 
 The header `include/blse_api.h` is the contract: its comments describe every function, field and message payload. The release zip ships it in the `SDK` folder with example plugins.
 

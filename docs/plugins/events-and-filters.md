@@ -612,6 +612,9 @@ The structure BLSE passes:
 | `victim_class`, `victim_name` | Who is hit (`""` if no name) |
 | `attacker_class`, `attacker_name` | Who caused it (`""` if none) |
 | `inflictor_class`, `inflictor_name` | What delivered it: the weapon or projectile (`""` if none) |
+| `damage_position[3]` | *(0.7.1; check `struct_size`)* World position of the hit (`0 0 0` when the game did not set one) |
+| `damage_force[3]` | *(0.7.1; check `struct_size`)* Force vector of the hit (`0 0 0` when none) |
+| `victim_handle`, `attacker_handle` | *(0.7.1; check `struct_size`)* Entity handles, or `BLSE_NO_ENTITY` if none/unavailable. The position, force and handles are for reading: changing them does not change the hit |
 
 Strings are cut at 127 bytes. Filters see the damage after earlier filters changed it.
 

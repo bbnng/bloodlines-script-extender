@@ -1103,6 +1103,33 @@ static void test_damage() {
     std::memcpy(info + damage_attacker, &bad, 4);
     std::memcpy(info + damage_amount, &amount, 4);
     CHECK(process_damage(victim, info, *layout, rules, filters, report) && report.compare(0, 10, std::string("player\0\0\0\0", 10)) == 0);
+    // 0.7.1: damage_position, damage_force and handles are passed to damage filters.
+    filters.remove_owner(4);
+    float in_pos[3] = {12.5f, -34.0f, 56.25f}, in_force[3] = {100.0f, 200.0f, -50.0f};
+    std::memcpy(info + damage_attacker, &a, 4);
+    std::memcpy(info + damage_position, in_pos, sizeof(in_pos));
+    std::memcpy(info + damage_force, in_force, sizeof(in_force));
+    struct SeenDamage { uint32_t size = 0; float pos[3] = {}, force[3] = {}; uint32_t vh = 0, ah = 0; } seen_vec;
+    filters.add(5, [](BLSE_Damage* d, void* u) {
+        auto* s = static_cast<SeenDamage*>(u);
+        s->size = d->struct_size;
+        std::memcpy(s->pos, d->damage_position, sizeof(s->pos));
+        std::memcpy(s->force, d->damage_force, sizeof(s->force));
+        s->vh = d->victim_handle;
+        s->ah = d->attacker_handle;
+    }, &seen_vec);
+    CHECK(!process_damage(victim, info, *layout, rules, filters, report));
+    CHECK(seen_vec.size == sizeof(BLSE_Damage) &&
+          seen_vec.pos[0] == 12.5f && seen_vec.pos[1] == -34.0f && seen_vec.pos[2] == 56.25f &&
+          seen_vec.force[0] == 100.0f && seen_vec.force[1] == 200.0f && seen_vec.force[2] == -50.0f &&
+          seen_vec.vh == BLSE_NO_ENTITY && seen_vec.ah == BLSE_NO_ENTITY);
+    // Non-finite position/force components are sanitized to 0.
+    const float nan_val = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(info + damage_position, &nan_val, sizeof(nan_val));
+    std::memcpy(info + damage_force + 4, &nan_val, sizeof(nan_val));
+    CHECK(!process_damage(victim, info, *layout, rules, filters, report));
+    CHECK(seen_vec.pos[0] == 0.0f && seen_vec.pos[1] == -34.0f && seen_vec.force[0] == 100.0f && seen_vec.force[1] == 0.0f);
+    filters.remove_owner(5);
 }
 
 // ---------------------------------------------------------------- stats
@@ -6320,7 +6347,47 @@ void test_scenes() {
     CHECK(offsetof(BLSE_HostAPI, camera_override_ex) == offsetof(BLSE_HostAPI, time_scale_current) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, hide_game_hud) == offsetof(BLSE_HostAPI, camera_override_ex) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, game_hud_hidden) == offsetof(BLSE_HostAPI, hide_game_hud) + sizeof(void*) &&
-          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, game_hud_hidden) + sizeof(void*));
+          offsetof(BLSE_HostAPI, split_role) == offsetof(BLSE_HostAPI, game_hud_hidden) + sizeof(void*));
+    // 0.7.1: Memory Expansion's process split, then the client-side bone callbacks (last).
+    CHECK(offsetof(BLSE_HostAPI, split_linked) == offsetof(BLSE_HostAPI, split_role) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, split_send) == offsetof(BLSE_HostAPI, split_linked) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, add_client_bone_callback) == offsetof(BLSE_HostAPI, split_send) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, remove_client_bone_callback) == offsetof(BLSE_HostAPI, add_client_bone_callback) + sizeof(void*) &&
+          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, remove_client_bone_callback) + sizeof(void*));
+    CHECK(sizeof(BLSE_ClientBones) == 32 && offsetof(BLSE_ClientBones, bones) == 20 &&
+          offsetof(BLSE_ClientBones, computed_bits) == 28);
+    {
+        // 0.7.1: client bone callback registry (order, in-place write, self-removal, owner removal).
+        CHECK(client_bone_callback_count() == 0);
+        CHECK(!add_client_bone_callback(91, nullptr, nullptr));
+        struct BoneState { int calls = 0; float written = 0.0f; bool self_remove = false; } s1, s2;
+        auto cb1 = [](void* u, const ClientBones& b) {
+            auto* s = static_cast<BoneState*>(u);
+            ++s->calls;
+            if (b.bones && b.bone_count > 0) b.bones[3] = 42.0f;
+            if (s->self_remove) remove_client_bone_callback(91, nullptr, nullptr); // no-op
+        };
+        auto cb2 = [](void* u, const ClientBones& b) {
+            auto* s = static_cast<BoneState*>(u);
+            ++s->calls;
+            if (b.bones && b.bone_count > 0) s->written = b.bones[3];
+        };
+        CHECK(add_client_bone_callback(91, cb1, &s1) && add_client_bone_callback(92, cb2, &s2));
+        CHECK(client_bone_callback_count() == 2);
+        float mat[12] = {};
+        ClientBones frame;
+        frame.entity_index = 7;
+        frame.entity_handle = 7u | (3u << 13);
+        frame.bones = mat;
+        frame.bone_count = 1;
+        run_client_bone_callbacks(frame);
+        CHECK(s1.calls == 1 && s2.calls == 1 && mat[3] == 42.0f && s2.written == 42.0f);
+        CHECK(remove_client_bone_callback(91, cb1, &s1) && !remove_client_bone_callback(91, cb1, &s1));
+        CHECK(client_bone_callback_count() == 1);
+        client_bone_remove_owner(92);
+        CHECK(client_bone_callback_count() == 0);
+    }
+    CHECK(BLSE_SPLIT_NONE == 0 && BLSE_SPLIT_WORLD == 1 && BLSE_SPLIT_SCREEN == 2);
     CHECK(BLSE_CAMERA_KEEP_MODE == 1);
     CHECK(sizeof(BLSE_SkillInfo) == 40 + 64 + 128 + 128 + 128 + 64 && offsetof(BLSE_SkillInfo, classname) == 40 &&
           offsetof(BLSE_SkillInfo, taken_by) == 40 + 64 + 128 + 128 + 128);

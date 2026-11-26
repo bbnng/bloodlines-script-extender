@@ -63,6 +63,8 @@
 #include "fx_python.h"
 #include "scene_view.h"
 #include "draw_callbacks.h"
+#include "split_link.h"
+#include "split_python.h"
 #include "menu_sounds.h"
 #include "skill_attempts.h"
 #include "skill_python.h"
@@ -347,6 +349,7 @@ void builtin_outfits(void*, const CommandArgs&) {
 // Native work at every safe point, before queued Python messages are delivered.
 bool entity_events_ready = false;
 void frame_work() {
+    split_link_poll(); // Memory Expansion's process split: messages from the game process
     if (entity_events_ready) flush_spawned_entities();
     input_tick(true);
     saveload_tick();
@@ -364,13 +367,29 @@ void frame_work() {
     item_tick(state ? &state->bus : nullptr);
     if (state && state->plugins) state->plugins->run_tasks();
 }
+void flush_python();
+// Memory Expansion's process split, game process: while the game shows a level of the world process,
+// its painted frames are this process's game frames (its own vampire.dll runs no world, so it never
+// calls GameFrame): plugin tasks, Python messages and blse.game_frame, as single player has them.
+void split_game_frame() {
+    input_tick(true);
+    flush_python();
+    if (state && state->plugins) state->plugins->run_tasks();
+    if (state && state->bus.subscriber_count(BLSE_MSG_GAME_FRAME)) {
+        const char flag = '1';
+        try { state->bus.publish(BLSE_MSG_GAME_FRAME, &flag, 1); } catch (...) {}
+    }
+}
 void paint_tick() {
+    split_link_poll(); // Memory Expansion's process split: messages from the world process
+    split_client_level_tick();
     input_tick(false);
     scenes_tick(); // removed scenes' engine objects are freed on this (the main) thread
     game_hud_tick(); // parts that switch themselves on are hidden again while a mod hides the HUD
     menu_tick();
     cvar_tick(state ? &state->bus : nullptr);
-    if (!level_running() && state && state->plugins) state->plugins->run_tasks(); // no game frames then
+    if (split_client_level()) split_game_frame();
+    else if (!level_running() && state && state->plugins) state->plugins->run_tasks(); // no game frames then
 }
 
 // Safe point (end of server frame, before level events): deliver queued Python messages.
@@ -394,6 +413,7 @@ void run_python_scripts(State& s) {
     install_skill_python(s.python, plugin_log);   // 0.7: blse.take_skill_attempts, skill_info, skill_result (lockpicking)
     install_time_scale_python(s.python, plugin_log); // 0.7: blse.time_scale (game speed shared by mods)
     install_game_hud_python(s.python, plugin_log);   // 0.7: blse.hide_game_hud (shared by mods)
+    install_split_python(s.python, plugin_log);      // 0.7.1: blse.split_role, split_linked, split_send (Memory Expansion's process split)
     const ScriptRun r = run_scripts(s.python, dir, plugin_log);
     if (r.run || r.failed || r.skipped)
         log::writef("%u script(s) run, %u failed, %u skipped", r.run, r.failed, r.skipped);
@@ -554,6 +574,7 @@ void on_level_init(const char*, const void* payload, std::size_t size, void* use
     }
     saveload_level_init(fields[3] == "1");
     chargen_level_init(fields[3] == "1", !fields[1].empty() || !fields[2].empty()); // no creation in a loaded game
+    if (split_role() == split_screen) return; // process split: the world's process tells new games (its Python has the game)
     if (!s.saves || fields[3] == "1") return; // restored from a save: game_loaded marks it
     std::string marker;
     if (s.saves->get_reserved(session_key, marker)) return;
@@ -580,8 +601,10 @@ void first_start(State& s) {
     set_entity_data_thread(s.main_thread);
     init_scenes(plugin_log, s.main_thread); // 3D scenes (checked when first used)
     CreateDirectoryW(s.root.c_str(), nullptr);
-    log::open(s.root + L"blse.log");
+    // Memory Expansion's process split: the world's process (no window) has its own log
+    log::open(s.root + (split_role() == split_world ? L"blse_server.log" : L"blse.log"));
     log::writef("BLSE %s starting (process %lu)", runtime_version, GetCurrentProcessId());
+    split_link_start(s.bus, s.main_thread, plugin_log);
     identify(s);
     s.engine_dll = GetModuleHandleW(L"engine.dll");
     s.filesystem_dll = GetModuleHandleW(L"filesystem_stdio.dll");
@@ -785,6 +808,7 @@ void later_callback(bool final) {
                 const ChargenResult cg = install_chargen_client(GetModuleHandleW(L"client.dll"), state->info.build_profile);
                 log::writef(cg.installed ? "character creation (screens): %s" : "character creation screens unavailable: %s", cg.reason);
                 init_item_classes_client(GetModuleHandleW(L"client.dll")); // new item classes: the client reads their files
+                split_client_level_wanted(); // process split, game process: client.dll's level (tried until its interfaces exist)
                 install_menus(*state);
             }
         }

@@ -18,6 +18,7 @@
 // entry, +12 min, +16 max).
 //
 // Main thread, while a level runs; entities by index (below 8192; 1 = the player) or handle.
+#include "message_bus.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -127,6 +128,25 @@ void appearance_before_save();   // kept entries note where their entities are
 void appearance_client_bones(void* client_entity, const void* computed);
 void appearance_server_bones(void* entity, float* bone_to_world, int mask);
 bool appearance_has_server_bones(); // any modifier with `hitboxes` (a quick test for the hook)
+
+// ---- client-side bone callbacks (0.7.1): plugins read or overwrite world-space bone matrices right
+// after client.dll's BuildTransformations (and BLSE's model scale / bone modifiers).
+struct ClientBones {
+    std::int32_t entity_index = -1;
+    std::uint32_t entity_handle = 0xFFFFFFFFu;
+    void* client_entity = nullptr;
+    const void* studio_hdr = nullptr;
+    float* bones = nullptr;
+    std::int32_t bone_count = 0;
+    const std::uint32_t* computed_bits = nullptr;
+};
+typedef void (*ClientBoneCallback)(void* user, const ClientBones& bones);
+bool add_client_bone_callback(Owner owner, ClientBoneCallback fn, void* user);
+bool remove_client_bone_callback(Owner owner, ClientBoneCallback fn, void* user);
+void client_bone_remove_owner(Owner owner);
+std::size_t client_bone_callback_count();
+// Exposed for tests: dispatches registered client bone callbacks with a synthetic ClientBones.
+void run_client_bone_callbacks(const ClientBones& bones);
 
 // ---- pure parts, exposed for tests
 // matrix3x4: 12 floats, rows [r0c0 r0c1 r0c2 tx | r1.. ty | r2.. tz].

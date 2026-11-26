@@ -43,6 +43,7 @@
 #include "skill_attempts.h"
 #include "time_scale.h"
 #include "game_hud.h"
+#include "split_link.h"
 #include "log.h"
 #include <algorithm>
 #include <cstdio>
@@ -150,6 +151,8 @@ const std::vector<PluginManager::Release>& PluginManager::releases() {
          [](PluginManager&, Session& s) { blse::clear_button_sounds(s.owner); }},
         {{"draw and device callbacks", all_endings, nullptr, nullptr},
          [](PluginManager&, Session& s) { draw_remove_owner(s.owner); }},
+        {{"client bone callbacks", all_endings, nullptr, nullptr},
+         [](PluginManager&, Session& s) { client_bone_remove_owner(s.owner); }},
         {{"model animations", all_endings, nullptr, nullptr}, // loaded models keep them until reloaded
          [](PluginManager&, Session& s) { model_anims_remove_owner(s.owner); }},
         {{"item classes", unload_or_shutdown, keep_saved, nullptr},
@@ -189,7 +192,7 @@ const std::vector<PluginManager::Release>& PluginManager::releases() {
              auto drop = [&mine](auto& v) { v.erase(std::remove_if(v.begin(), v.end(), mine), v.end()); };
              drop(m.commands_); drop(m.filters_); drop(m.discipline_filters_); drop(m.dialog_filters_);
              drop(m.text_filters_); drop(m.functions_); drop(m.input_filters_); drop(m.animation_filters_); drop(m.animation_filters_ex_); drop(m.anim_event_filters_);
-             drop(m.clan_filters_); drop(m.draws_); drop(m.device_listeners_);
+             drop(m.clan_filters_); drop(m.draws_); drop(m.device_listeners_); drop(m.client_bones_);
          }},
         {{"game patches", PluginManager::ending_declined, still_running, own_records},
          [](PluginManager& m, Session& s) {
@@ -870,7 +873,8 @@ LoadResult PluginManager::load(const std::wstring& path, DWORD* system_error) {
               fx_start, fx_move, fx_options, fx_stop, fx_list, precache_particle, view_model, screen_effect, screen_effect_alpha,
               fx_available,
               take_skill_attempts, skill_info, skill_result, hud_cursor_pointer, time_scale, time_scale_current,
-              camera_override_ex, hide_game_hud, game_hud_hidden};
+              camera_override_ex, hide_game_hud, game_hud_hidden, split_role, split_linked, split_send,
+              add_client_bone_callback, remove_client_bone_callback};
     const BLSE_HostAPI* api = &s->api;
     int accepted = 0;
     bool ok = true;
@@ -3536,5 +3540,76 @@ int BLSE_CALL PluginManager::game_hud_hidden(void* ctx) {
     HostCallScope host_call_("game_hud_hidden");
     if (!session(ctx)) return 0;
     return blse::game_hud_hidden() ? 1 : 0;
+}
+
+// ---------------------------------------------------------------- Memory Expansion's process split (split_link.cpp)
+int BLSE_CALL PluginManager::split_role(void* ctx) {
+    HostCallScope host_call_("split_role");
+    if (!session(ctx)) return 0;
+    return blse::split_role();
+}
+
+int BLSE_CALL PluginManager::split_linked(void* ctx) {
+    HostCallScope host_call_("split_linked");
+    if (!session(ctx)) return 0;
+    return blse::split_linked() ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::split_send(void* ctx, const char* topic, const void* payload, size_t size) {
+    HostCallScope host_call_("split_send");
+    if (!session(ctx) || !topic || reserved_topic(topic) || (size && !payload)) return 0;
+    return blse::split_send(topic, payload, size) ? 1 : 0;
+}
+
+// ---------------------------------------------------------------- client-side bone callbacks (0.7.1; appearance.cpp)
+int BLSE_CALL PluginManager::add_client_bone_callback(void* ctx, BLSE_ClientBonesFn callback, void* user) {
+    HostCallScope host_call_("add_client_bone_callback");
+    auto* s = session(ctx);
+    if (!s || !callback) return 0;
+    try {
+        PluginManager& m = *s->manager;
+        for (const auto& b : m.client_bones_)
+            if (b->session == s && b->callback == callback && b->user == user) return 0; // already added
+        m.client_bones_.reserve(m.client_bones_.size() + 1);
+        auto n = std::make_unique<NativeClientBone>(NativeClientBone{callback, user, s});
+        if (!blse::add_client_bone_callback(s->owner, run_client_bone, n.get())) return 0;
+        m.client_bones_.push_back(std::move(n));
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::remove_client_bone_callback(void* ctx, BLSE_ClientBonesFn callback, void* user) {
+    HostCallScope host_call_("remove_client_bone_callback");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    auto& v = s->manager->client_bones_;
+    for (auto it = v.begin(); it != v.end(); ++it) {
+        const NativeClientBone& b = **it;
+        if (b.session != s || b.callback != callback || b.user != user) continue;
+        blse::remove_client_bone_callback(s->owner, run_client_bone, it->get());
+        v.erase(it);
+        return 1;
+    }
+    return 0;
+}
+void PluginManager::run_client_bone(void* user, const ClientBones& bones) {
+    const auto* n = static_cast<const NativeClientBone*>(user);
+    Session* s = n->session;
+    const BLSE_ClientBonesFn callback = n->callback;
+    void* const data = n->user;
+    if (s->crashed) return;
+    BLSE_ClientBones b = {};
+    b.struct_size = sizeof(BLSE_ClientBones);
+    b.entity_index = bones.entity_index;
+    b.entity_handle = bones.entity_handle;
+    b.client_entity = bones.client_entity;
+    b.studio_hdr = bones.studio_hdr;
+    b.bones = bones.bones;
+    b.bone_count = bones.bone_count;
+    b.computed_bits = bones.computed_bits;
+    OwnerScope scope(s->owner);
+    auto call = [&] { callback(&b, data); };
+    const Checkpoint before = s->manager->checkpoint();
+    Fault fault;
+    if (!guarded(call, fault)) s->manager->disable(*s, "its client bone callback", fault, before);
 }
 }

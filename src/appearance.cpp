@@ -34,9 +34,10 @@ constexpr std::size_t hdr_flex_count = 0x160, hdr_flex_table = 0x164, flex_size 
 constexpr std::size_t flex_weights = 0x858;
 constexpr char flex_type[] = ".?AVCBaseFlex@@";
 // client.dll: the entity list, the model (C_BaseAnimating::GetModelPtr reads +0x6ac at rva 0x8f917),
-// the bone-to-world array (BuildTransformations reads +0x6e8 at rva 0x8ff04) and its size (+0x734).
+// the bone-to-world array (BuildTransformations reads +0x6e8 at rva 0x8ff04), its size (+0x734),
+// and C_BaseEntity::m_RefEHandle (+0xe4, returned by GetRefEHandle at rva 0x9f060).
 constexpr std::uint32_t rva_client_list_pointer = 0x2b8e98, rva_client_list = 0x4a6da8, rva_client_model_read = 0x8f917, rva_client_bones_read = 0x8ff04;
-constexpr std::size_t client_entry = 12, client_model = 0x6ac, client_bones = 0x6e8, client_bone_count = 0x734;
+constexpr std::size_t client_entry = 12, client_ref_handle = 0xe4, client_model = 0x6ac, client_bones = 0x6e8, client_bone_count = 0x734;
 const unsigned char client_model_code[6] = {0x8B, 0x86, 0xAC, 0x06, 0x00, 0x00}; // mov eax,[esi+6ACh]
 const unsigned char client_bones_code[6] = {0x8B, 0x85, 0xE8, 0x06, 0x00, 0x00}; // mov eax,[ebp+6E8h]
 constexpr char kept_key[] = "blse.appearance";
@@ -1105,6 +1106,7 @@ bool init_appearance(void* vampire, const char* profile, unsigned long main_thre
 bool install_appearance_drawing(void* client_dll, const char** reason) {
     if (reason) *reason = "";
     client_list = nullptr;
+    if (!main_thread_id) main_thread_id = GetCurrentThreadId();
     if (!client_dll) { if (reason) *reason = "client.dll is not loaded"; return false; }
     auto* base = static_cast<unsigned char*>(client_dll);
     const void* list = read_pointer(base, rva_client_list_pointer);
@@ -1444,23 +1446,99 @@ void appearance_before_save() {
     if (changed) write_kept(entries);
 }
 
-void appearance_client_bones(void* self, const void* computed) {
-    if (looks.empty() || !client_list || !self || !computed || !on_main()) return;
-    Look* l = nullptr;
-    for (Look& x : looks) {
-        if (x.bones.empty()) continue;
-        if (read_pointer(client_list + static_cast<std::size_t>(index_of(x)) * client_entry, 4) == self) { l = &x; break; }
-    }
-    if (!l) return;
+namespace {
+struct ClientBoneEntry { Owner owner; ClientBoneCallback fn; void* user; bool dead; };
+std::vector<ClientBoneEntry> bone_callbacks;
+int bone_callbacks_running = 0;
+
+void sweep_bone_callbacks() {
+    if (bone_callbacks_running) return;
+    bone_callbacks.erase(std::remove_if(bone_callbacks.begin(), bone_callbacks.end(),
+                                        [](const ClientBoneEntry& e) { return e.dead; }),
+                         bone_callbacks.end());
+}
+std::uint32_t read_uint32(const void* base, std::size_t offset) {
+    __try { return *reinterpret_cast<const std::uint32_t*>(static_cast<const unsigned char*>(base) + offset); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 0xFFFFFFFFu; }
+}
+void dispatch_client_bones(void* self, const void* computed) {
     float* bones = static_cast<float*>(const_cast<void*>(read_pointer(self, client_bones)));
-    if (!bones || !resolve(*l, l->client, read_pointer(self, client_model))) return;
-    const int n = l->client.count;
-    if (n > read_int(self, client_bone_count)) return;
-    bool rebuilt[max_studio_bones];
-    if (!read_bits(computed, n, rebuilt)) return;
-    const BoneMod* mods[max_studio_bones];
-    for (int b = 0; b < n; ++b) mods[b] = l->client.mod_of[b] >= 0 ? &l->bones[static_cast<std::size_t>(l->client.mod_of[b])].mod : nullptr;
-    apply_guarded(n, l->client.parent, rebuilt, mods, bones);
+    const std::int32_t count = read_int(self, client_bone_count);
+    if (!bones || count <= 0 || count > max_studio_bones) return;
+    ClientBones cb;
+    cb.client_entity = self;
+    cb.studio_hdr = read_pointer(self, client_model);
+    cb.bones = bones;
+    cb.bone_count = count;
+    cb.computed_bits = computed ? static_cast<const std::uint32_t*>(computed) + 1 : nullptr;
+    const std::uint32_t handle = read_uint32(self, client_ref_handle);
+    if (handle != 0xFFFFFFFFu && client_list) {
+        const std::uint32_t idx = handle & 0x1fffu;
+        if (idx < static_cast<std::uint32_t>(max_entities) &&
+            read_pointer(client_list + static_cast<std::size_t>(idx) * client_entry, 4) == self) {
+            cb.entity_index = static_cast<std::int32_t>(idx);
+            cb.entity_handle = handle;
+        }
+    }
+    run_client_bone_callbacks(cb);
+}
+}
+
+bool add_client_bone_callback(Owner owner, ClientBoneCallback fn, void* user) {
+    if (!fn) return false;
+    bone_callbacks.push_back({owner, fn, user, false});
+    return true;
+}
+bool remove_client_bone_callback(Owner owner, ClientBoneCallback fn, void* user) {
+    for (auto& e : bone_callbacks)
+        if (!e.dead && e.owner == owner && e.fn == fn && e.user == user) { e.dead = true; sweep_bone_callbacks(); return true; }
+    return false;
+}
+void client_bone_remove_owner(Owner owner) {
+    for (auto& e : bone_callbacks) if (e.owner == owner) e.dead = true;
+    sweep_bone_callbacks();
+}
+std::size_t client_bone_callback_count() {
+    return static_cast<std::size_t>(std::count_if(bone_callbacks.begin(), bone_callbacks.end(),
+                                                  [](const ClientBoneEntry& e) { return !e.dead; }));
+}
+void run_client_bone_callbacks(const ClientBones& bones) {
+    if (bone_callbacks.empty()) return;
+    ++bone_callbacks_running;
+    const std::size_t count = bone_callbacks.size(); // additions wait for the next call
+    for (std::size_t i = 0; i < count; ++i) {
+        const ClientBoneEntry e = bone_callbacks[i]; // copy: a callback may add callbacks
+        if (e.dead) continue;
+        try { e.fn(e.user, bones); } catch (...) {}
+    }
+    --bone_callbacks_running;
+    sweep_bone_callbacks();
+}
+
+void appearance_client_bones(void* self, const void* computed) {
+    if (!self || !on_main()) return;
+    if (!looks.empty() && client_list && computed) {
+        Look* l = nullptr;
+        for (Look& x : looks) {
+            if (x.bones.empty()) continue;
+            if (read_pointer(client_list + static_cast<std::size_t>(index_of(x)) * client_entry, 4) == self) { l = &x; break; }
+        }
+        if (l) {
+            float* bones = static_cast<float*>(const_cast<void*>(read_pointer(self, client_bones)));
+            if (bones && resolve(*l, l->client, read_pointer(self, client_model))) {
+                const int n = l->client.count;
+                if (n <= read_int(self, client_bone_count)) {
+                    bool rebuilt[max_studio_bones];
+                    if (read_bits(computed, n, rebuilt)) {
+                        const BoneMod* mods[max_studio_bones];
+                        for (int b = 0; b < n; ++b) mods[b] = l->client.mod_of[b] >= 0 ? &l->bones[static_cast<std::size_t>(l->client.mod_of[b])].mod : nullptr;
+                        apply_guarded(n, l->client.parent, rebuilt, mods, bones);
+                    }
+                }
+            }
+        }
+    }
+    if (!bone_callbacks.empty()) dispatch_client_bones(self, computed);
 }
 
 bool appearance_has_server_bones() { return hitbox_looks > 0; }
