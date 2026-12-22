@@ -16,6 +16,7 @@ int failures = 0;
 struct Fake : FxBackend {
     bool ready = true;
     bool screen_off = false;           // unavailable(screen)
+    int client_cap = max_fx_client;    // 512 expanded, 64 fallback
     FxMake next = FxMake::made;        // what make() answers
     int retries_before_made = 0;
     std::set<std::string> definitions = {"fire", "d_bloodbuff_view_emitter", "burst"};
@@ -49,6 +50,7 @@ struct Fake : FxBackend {
     void remove_entity(std::uint32_t h) override { calls.push_back("remove " + std::to_string(h)); }
     int clear_leftovers() override { calls.push_back("leftovers"); const int n = leftovers; leftovers = 0; return n; }
     void switch_screen(FxRecord& r, bool on) override { calls.push_back(std::string(on ? "on " : "off ") + r.id); }
+    int max_client_effects() const override { return client_cap; }
     bool called(const std::string& c) const { for (const auto& x : calls) if (x == c) return true; return false; }
     int count(const std::string& c) const { int n = 0; for (const auto& x : calls) if (x == c) ++n; return n; }
 };
@@ -149,6 +151,8 @@ void start_stop() {
 void limits() {
     Fake b;
     FxManager m(b);
+    CHECK(max_fx_client == 512);
+    CHECK(expanded_fx_pool_size == vanilla_fx_pool_size + extra_fx_pool_size);
     char id[16];
     for (int i = 0; i < max_fx_client; ++i) {
         std::snprintf(id, sizeof(id), "w%d", i);
@@ -156,6 +160,9 @@ void limits() {
     }
     CHECK(m.start(2, "more", "fire", world(), FxOptions()) == FxResult::full);
     CHECK(m.start(1, "w0", "fire", world(1, 1, 1), FxOptions()) == FxResult::ok); // replacing is not "more"
+    // Tick with all 512 active effects (verifies >128 effects survive tick cleanly).
+    m.tick(0.016f);
+    CHECK(m.count(FxPlaceKind::world) == static_cast<std::size_t>(max_fx_client));
     for (int i = 0; i < max_fx_screen; ++i) {
         std::snprintf(id, sizeof(id), "s%d", i);
         CHECK(m.start(1, id, "fire", screen(), FxOptions()) == FxResult::ok);
@@ -163,6 +170,101 @@ void limits() {
     CHECK(m.start(3, "s", "fire", screen(), FxOptions()) == FxResult::full);
     CHECK(m.count(FxPlaceKind::world) == static_cast<std::size_t>(max_fx_client));
     CHECK(m.count(FxPlaceKind::screen) == static_cast<std::size_t>(max_fx_screen));
+    // Fallback mode (pool expansion unavailable): caps cleanly at vanilla_max_fx_client (64).
+    Fake fb;
+    fb.client_cap = vanilla_max_fx_client;
+    FxManager fm(fb);
+    for (int i = 0; i < vanilla_max_fx_client; ++i) {
+        std::snprintf(id, sizeof(id), "f%d", i);
+        CHECK(fm.start(1, id, "fire", world(), FxOptions()) == FxResult::ok);
+    }
+    CHECK(fm.start(2, "over", "fire", world(), FxOptions()) == FxResult::full);
+}
+
+void expanded_client_pool() {
+    struct FakeEmitter { std::uint32_t engine_handle = 1; bool freed = false; };
+    void* vanilla[vanilla_fx_pool_size] = {};
+    std::vector<FakeEmitter> emitters(static_cast<std::size_t>(expanded_fx_pool_size + 4));
+
+    ClientParticlePool pool;
+    CHECK(!pool.attached() && !pool.expanded() && pool.capacity() == vanilla_fx_pool_size);
+
+    // Fallback attach (expanded = false): 128 capacity, 8 headroom, 64 BLSE cap.
+    pool.attach(vanilla, false);
+    CHECK(pool.attached() && !pool.expanded() && pool.capacity() == 128 && pool.headroom() == 8 && pool.max_blse_effects() == 64);
+    for (int i = 0; i < vanilla_fx_pool_size; ++i) {
+        const int slot = pool.find_free_slot();
+        CHECK(slot == i);
+        CHECK(pool.store_slot(slot, &emitters[static_cast<std::size_t>(i)]));
+    }
+    CHECK(pool.find_free_slot() == -1);
+    CHECK(pool.used_count() == vanilla_fx_pool_size);
+
+    // Expanded attach while vanilla already has 128 live emitters: extra 512 slots seamlessly absorb 128..639.
+    pool.attach(vanilla, true);
+    CHECK(pool.attached() && pool.expanded() && pool.capacity() == expanded_fx_pool_size);
+    CHECK(pool.headroom() == 16 && pool.max_blse_effects() == max_fx_client);
+    CHECK(pool.used_count() == vanilla_fx_pool_size);
+    for (int i = vanilla_fx_pool_size; i < expanded_fx_pool_size; ++i) {
+        const int slot = pool.find_free_slot();
+        CHECK(slot == i);
+        CHECK(pool.store_slot(slot, &emitters[static_cast<std::size_t>(i)]));
+        CHECK(pool.last_allocated_slot() == slot);
+        CHECK(pool.slot_of(&emitters[static_cast<std::size_t>(i)]) == slot);
+        CHECK(pool.contains(&emitters[static_cast<std::size_t>(i)], slot));
+    }
+    CHECK(pool.find_free_slot() == -1);
+    CHECK(pool.used_count() == expanded_fx_pool_size);
+    CHECK(pool.extra_used() == extra_fx_pool_size);
+
+    // Mark half of extra emitters as finished (engine_handle == 0) and sweep them.
+    int marked = 0;
+    for (int i = vanilla_fx_pool_size; i < expanded_fx_pool_size; i += 2) {
+        emitters[static_cast<std::size_t>(i)].engine_handle = 0;
+        ++marked;
+    }
+    const int swept = pool.sweep_extra(
+        [](void* obj) { return static_cast<FakeEmitter*>(obj)->engine_handle == 0; },
+        [](void*& slot_ref) {
+            auto* e = static_cast<FakeEmitter*>(slot_ref);
+            e->freed = true;
+            slot_ref = nullptr;
+        });
+    CHECK(swept == marked);
+    CHECK(pool.extra_used() == extra_fx_pool_size - marked);
+    CHECK(pool.used_count() == expanded_fx_pool_size - marked);
+    CHECK(!pool.contains(&emitters[vanilla_fx_pool_size], vanilla_fx_pool_size));
+    CHECK(emitters[vanilla_fx_pool_size].freed);
+    CHECK(pool.contains(&emitters[vanilla_fx_pool_size + 1], vanilla_fx_pool_size + 1));
+    CHECK(!emitters[vanilla_fx_pool_size + 1].freed);
+
+    // Reallocate into swept slots (verifies circular hint reuse and full reuse).
+    for (int k = 0; k < marked; ++k) {
+        const int slot = pool.find_free_slot();
+        CHECK(slot >= vanilla_fx_pool_size && slot < expanded_fx_pool_size);
+        CHECK(pool.store_slot(slot, &emitters[static_cast<std::size_t>(expanded_fx_pool_size)]));
+    }
+    CHECK(pool.find_free_slot() == -1 && pool.extra_used() == extra_fx_pool_size);
+
+    // Level shutdown: vanilla clears its 128 slots and BLSE resets extra slots cleanly.
+    std::memset(vanilla, 0, sizeof(vanilla));
+    pool.reset_extra();
+    CHECK(pool.used_count() == 0 && pool.extra_used() == 0);
+    CHECK(pool.find_free_slot() == 0);
+
+    // Engine restart: detach clears all pool state cleanly, then re-attach works for a fresh client.dll.
+    void* vanilla2[vanilla_fx_pool_size] = {};
+    pool.detach();
+    CHECK(!pool.attached() && !pool.expanded() && pool.find_free_slot() == -1);
+    pool.attach(vanilla2, true);
+    CHECK(pool.attached() && pool.expanded() && pool.used_count() == 0);
+    for (int i = 0; i < 200; ++i) {
+        const int slot = pool.find_free_slot();
+        CHECK(slot == i);
+        CHECK(pool.store_slot(slot, &emitters[static_cast<std::size_t>(i)]));
+    }
+    CHECK(pool.used_count() == 200 && pool.extra_used() == 200 - vanilla_fx_pool_size);
+    CHECK(pool.contains(&emitters[199], 199));
 }
 
 void pending_and_life() {
@@ -456,6 +558,7 @@ int main() {
     names();
     start_stop();
     limits();
+    expanded_client_pool();
     pending_and_life();
     screen_effects_across_levels();
     restart_and_options();

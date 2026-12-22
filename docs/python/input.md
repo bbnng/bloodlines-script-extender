@@ -45,7 +45,8 @@ Since b0.5.24 (recognized builds): every key and mouse button that reaches the g
 | `blse.key_binding(key)` | The command bound to it (`''` if none), e.g. `key_binding('F5')` → `'slot4'` |
 | `blse.keys_for(command)` | The keys bound to `command`, e.g. `keys_for('+jump')` → `['SPACE']`. Use it instead of hard-coding keys the player may have changed |
 | `blse.block_key(key[, blocked])` | While blocked (by any mod), pressing the key during play does not reach the game; `blse.key_down` is still sent, so the mod can give the key its own meaning. `blocked=0` unblocks. Not applied in the console or menus |
-| `blse.clear_blocked_keys()` | Unblocks every key blocked from Python |
+| `blse.terminal_block_key(key[, blocked])` | (0.8) Same as `block_key`, but applies only while an in-game computer terminal is open (`blse.key_down` fires with `where == 'menu'`). Does not affect gameplay, the console, Esc menu, or focused HUD inputs |
+| `blse.clear_blocked_keys()` | Unblocks every key blocked from Python (both gameplay and terminal blocks) |
 | `blse.press_key(key[, mode])` | Simulates the key: `'tap'` (default: pressed now, released after the next game frame), `'down'` (pressed until `'up'`; released for you if the mod is disabled or the scripts run again after an engine restart), `'up'`. Its binding runs as for a real press. Simulated keys are not reported as `key_down`/`key_up` and are never blocked. While the console or a menu pauses the game there are no game frames: a tap is released when play goes on |
 | `blse.key_simulated` (event) | (b0.5.34) `key, what, mod = data.split('\0')`: a mod's `press_key`; `what` is `'down'` or `'up'`, `mod` is `'python'` or the plugin's name |
 | `blse.mouse_move` (event) | (b0.5.34) `dx, dy, x, y, where = data.split('\0')`: the mouse moved, at most once per rendered frame, while the game window is in front. `dx`, `dy`: pixels since the last event (right and down are positive; while the game looks around with the mouse it puts the cursor back in the middle every frame, which is not counted). `x`, `y`: the cursor in the window (0..1; in play it sits in the middle). `where`: `'game'`, `'menu'`, `'console'` or `'cursor'`. Many events: keep the handler short |
@@ -137,7 +138,7 @@ blse.block_key(key[, blocked])   # -> 1
 blse.clear_blocked_keys()        # -> None
 ```
 
-`block_key` keeps a key from reaching the game during play (`blocked` 1, the default) or lets it through again (`0`); `blse.key_down` is still sent, so your mod can give the key its own meaning. Not applied in the console or menus. A key stays blocked while any mod blocks it. `clear_blocked_keys` unblocks every key Python blocked. `block_key` raises `ValueError` for an unknown key name.
+`block_key` keeps a key from reaching the game during play (`blocked` 1, the default) or lets it through again (`0`); `blse.key_down` is still sent, so your mod can give the key its own meaning. Not applied in the console or menus. To block a key (such as `'TAB'`) only while an in-game computer terminal is open, use `blse.terminal_block_key(key[, blocked])` (0.8; see [Computer terminals](screens.md#computer-terminals-08)). A key stays blocked while any mod blocks it. `clear_blocked_keys` unblocks every key Python blocked (both gameplay and terminal blocks). `block_key` and `terminal_block_key` raise `ValueError` for an unknown key name.
 
 ```python
 blse.block_key('ESCAPE')        # while your panel is open
@@ -191,8 +192,8 @@ def on_move(topic, data):
 blse.subscribe('blse.mouse_move', on_move)
 ```
 
-## Split mode (0.7.2)
+## Split mode (0.8)
 
-- **Key, control, HUD click and menu events reach the world copy too** whenever a mod subscribes to them there (one frame after the window). `blse.mouse_move` stays window-only because it fires every frame.
-- **`blse.is_key_down`** works in both processes while linked (the world copy mirrors key state from the window). Other input queries and actions (`key_binding`, `keys_for`, `block_key`, `press_key`, `cursor_position`, `hud_cursor`) stay window-only.
-- If a split-aware mod subscribed to key or menu events in its world copy before 0.7.2, check `blse.split_role()` if the world copy should ignore them. See [Two game processes](process-split.md).
+- **Key, control, HUD click and menu events** reach your script in the world process, one frame after the window. `blse.mouse_move` stays window-only because it fires every frame: use `blse.hud_cursor_pos()` instead.
+- **`is_key_down`, `is_control_down`, `key_binding`, `keys_for`, `block_key`, `press_key` and `hud_cursor`** work from the world process while the two are connected.
+- A split-aware mod (its scripts run in both processes) gets key and menu events in both copies: check `blse.split_role()` if the world copy should ignore them. See [Two game processes](process-split.md).

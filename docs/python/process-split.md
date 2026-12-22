@@ -11,50 +11,95 @@ The two programs (processes) are:
 - **The game window's process**: what the player sees and touches. Drawing, the HUD overlay, 3D scenes,
   keys, the mouse, sounds and the camera live here. Its log is the usual `blse.log`.
 
-Each process starts BLSE and runs **every Python script**. In single player (split mode off) there is only one
-process with everything, and nothing on this page applies.
+Each process starts BLSE. In single player (split mode off) there is only one process with everything,
+and nothing on this page applies.
 
-## Does my mod need changes? (0.7.2)
+## Does my mod need changes? (0.8)
 
-Starting in **0.7.2**, BLSE bridges most cross-process features automatically, so **most single-player mods now
-work in split mode without any changes**:
+Starting in **0.8**, **most Python mods work in split mode out of the box without any changes**:
 
-- **World mods that also show effects or change looks:** bone changes, per-entity materials, alpha fades, player
-  scale (`view` and `collision`), particle effects, screen overlays, camera views, sounds, hiding the game's HUD,
-  game speed (`time_scale`), item changes (`set_item`) and new item classes (`add_item_class` / `blse/items.txt`)
-  all reach the game window automatically when called from the world process.
-- **Hotkeys and console commands that change the world:** keys (`blse.key_down`, `blse.key_up`, `blse.is_key_down`),
-  HUD clicks, menu events and typed console commands all reach the world copy too. (If you wrote a split-aware
-  mod before 0.7.2 and subscribed to key, click or menu events in your world copy, check `blse.split_role()` if
-  the world copy should ignore them.)
-- **Character creation:** all `blse.chargen_*` events arrive in both processes, and clan rules work.
-- **Saves and targets:** save/load events (`game_saved`, `before_load`, `after_load`), `look_target`,
-  `stealth_state` and saved data all work in the world process.
+- **Single-instance execution by default:** unless a Python mod explicitly opts into running in both
+  processes (below), BLSE runs its scripts **only in the world process** and skips them in the game
+  window's process. That eliminates duplicate global state, duplicate timers, and two copies writing the
+  same `.json` or `.ini` files.
+- **Full automatic UI and world bridging:** BLSE automatically bridges Python calls made from the world
+  process to the game window and mirrors window state and events back:
+  - **HUD overlay and UI framework:** `hud_set`, `hud_box`, `hud_image`, `hud_sprite`, `hud_sprite_uv`,
+    `hud_line`, `hud_polygon`, `hud_strip`, `hud_circle`, `hud_ring`, `hud_input`, `hud_focus`,
+    `hud_input_text`, `hud_hint`, `hud_multiline`, `hud_clickable`, `hud_in_menus`, `hud_align`,
+    `hud_rotate`, `hud_font`, `hud_z`, `hud_clip`, `hud_corner_radius`, `hud_gradient`, `hud_wrap`,
+    `hud_remove`, `hud_clear`, `hud_size`, `hud_measure_text`, `hud_image_size`, `screen_size`,
+    `hud_cursor`, and `hud_cursor_pos`.
+  - **3D scenes:** `scene_set`, `scene_model`, `scene_camera`, `scene_projection`, `scene_light`,
+    `scene_ambient`, `scene_clear`, `scene_tint`, `scene_animate`, `scene_cycle`, `scene_skin`,
+    `scene_bodygroup`, `scene_bodygroups`, `scene_visible`, `scene_remove`, `scene_world_light`,
+    `scene_available`, and `scene_status`.
+  - **Menus, custom windows, backdrops and button sounds:** `open_menus`, `menu_panels`, `menu_value`,
+    `menu_set_value`, `menu_set_text`, `menu_set_visible`, `menu_move`, `menu_set_image`, `menu_press`,
+    `menu_command`, `menu_hover`, `menu_add_*`, `menu_list_*`, `menu_remove`, `menu_set_colors`,
+    `menu_set_font`, `menu_set_border`, `menu_reset_style`, `menu_set_hint`, `menu_set_items`,
+    `menu_block`, `window_create`, `window_show`, `window_remove`, `windows`, `menu_backdrop`,
+    `loading_progress`, and `set_button_sound`.
+  - **Input, bindings and terminals:** `is_key_down`, `is_control_down`, `key_binding`, `keys_for`,
+    `block_key`, `clear_blocked_keys`, `press_key`, `terminal_state`, `terminal_input`,
+    `terminal_set_input`, `terminal_screen`, `terminal_commands`, and `terminal_block_key`.
+  - **World, looks, effects, dialogue and weapons:** bone changes, per-entity materials, alpha fades,
+    player scale, particle effects, screen overlays, camera overrides, sounds, `hide_game_hud`,
+    `time_scale`, `set_item`, `add_item_class`, `dialog_state`, `dialog_pick`, `weapon_selection`,
+    `selected_discipline`, and `blse.chargen_*`.
+  - **UI and input events:** `blse.key_down`, `blse.key_up`, `blse.control_down`, `blse.control_up`,
+    `blse.key_simulated`, `blse.hud_click`, `blse.hud_hover`, `blse.hud_text_*`, `blse.menu_*`,
+    `blse.window_closed`, and `blse.ui_frame` (forwarded only when subscribed, with `blse.ui_frame`
+    capped at ~60 Hz; `blse.mouse_move` is not forwarded — use `blse.hud_cursor_pos()` instead).
 
-You only need `split_role`, `split_linked` and `split_send` (below) when your mod has a **window-only screen
-built from world data**:
+All bridged UI state owned by world-process Python scripts is replayed automatically if the link
+reconnects, and cleaned up automatically in the game window on script reload or disconnect.
 
-| Your mod... | In split mode (0.7.2) |
-|---|---|
-| changes the world, looks, effects, camera, sounds, game speed, items, or reacts to keys and commands | **Usually nothing to do.** BLSE bridges the world copy's calls to the window and forwards keys, clicks, menus and typed commands back. |
-| draws a HUD, custom window or 3D scene that only uses window data (FPS counter, clock, static overlay) | **Nothing to do.** The window copy draws it; the same HUD/menu/scene calls in the world copy are safely refused (`0` / `None`). |
-| draws a HUD, menu or 3D scene that **shows world data** (player health, blood packs, NPC stats), or handles **skill attempts with a custom lock screen** | **Use `split_role`, `split_linked` and `split_send`** (below): read the world in the world copy (`1`), draw the screen in the window copy (`2`), and send only the values between them. |
+## When to opt into split-aware mode (`split_aware`)
 
-Things to keep in mind for every mod (0.7.2):
+You only need `split_role`, `split_linked` and `split_send` when your mod intentionally wants code running
+directly inside the game window's process — for example, a script that registers client-side
+`add_file_filter` / `provide_file` hooks, needs zero-latency per-frame `blse.mouse_move` / `camera_view`
+queries, or already manages its own world/window split.
 
-- **Decide by `blse.split_role()` at load, not `blse.split_linked()`.** When scripts first run, the two processes
-  may not have finished connecting yet, so `split_linked()` can still be `0`. Subscribe to `blse.split_link`
-  (payload `'1'` connected, `'0'` disconnected) if you need to react when the link comes up or drops.
-- **HUD overlay, menus and 3D scenes are window-only.** Calling them from the world process returns `0` / `None`
-  and logs one explanation line in `blse_server.log`.
-- **Saved data (`save_set`, `db_set`, `entity_set`, `wear_outfit`) belongs to the world process.** Calling them
-  from the linked window process is refused (`0` / `False`) so data is never silently lost.
-- **Files (`json_write`, `ini_set`)**: because both copies run your script, write shared files from **one** copy
-  (for game data, write only when `blse.split_role() != 2`) so a counter is not written twice.
-- **Model animations, file filters and map filters**: register them at script load (outside a `split_role()`
-  check) so both processes see the same files and animations.
+BLSE decides whether to run a Python mod's scripts in the game window's process in two ways:
+
+1. **Automatic detection (default):** if any `.py` script in a mod folder's `blse/scripts/` (or a loose
+   script in `blse/scripts/`) references `split_role`, `split_linked`, `split_send`, or `'blse.split_link'`
+   in code, BLSE treats it as split-aware and runs it in **both** processes. Otherwise it runs only in
+   the world process. (Note: auto-detection scans only `blse/scripts/*.py`, not modules imported from
+   `<mod>/python/`; if your entry script is a thin loader that imports split-aware code from `<mod>/python/`,
+   set `split_aware = 1` in `mod.ini`.)
+2. **Explicit `mod.ini` override:** set `split_aware` in `[mod]` inside `mod.ini`:
+   - `split_aware = 1` (or `both`): run the mod's Python scripts in **both** processes.
+   - `split_aware = 0` (or `world`): force running the mod's Python scripts **only in the world process**
+     even if a script mentions `split_role`.
+   - `split_aware = auto` (or omitted): use automatic detection.
+
+Things to keep in mind for split-mode mods (0.8):
+
+- **Static mod assets load in both processes automatically:** game files in mod folders, `blse/merge/`,
+  `blse/animations.txt`, `blse/items.txt`, `blse/outfits.txt`, and `<mod>/python/` on `sys.path` are
+  loaded by BLSE in both processes regardless of `split_aware`.
+- **Decide by `blse.split_role()` at load, not `blse.split_linked()`** in split-aware scripts. When
+  scripts first run, the two processes may not have finished connecting yet, so `split_linked()` can still
+  be `0`. Subscribe to `blse.split_link` (payload `'1'` connected, `'0'` disconnected) if you need to
+  react when the link comes up or drops.
+- **Saved data (`save_set`, `db_set`, `entity_set`, `wear_outfit`) belongs to the world process.** Calling
+  them from the linked window process is refused (`0` / `False`) so data is never silently lost.
+- **Files (`json_write`, `ini_set`)**: non-split-aware mods run only in the world process, so they never
+  write files twice. Split-aware mods running in both processes should still write shared files from one
+  copy (`if blse.split_role() != 2:`).
 - **Console variables (`set_cvar`, `get_cvar`)** are per process: each engine has its own copy.
-- **Camera queries (`camera_view`, `camera_mode`), mouse position (`cursor_position`) and `hud_input_text`** are window-only: in the world process `camera_view` and `cursor_position` return `None`, `camera_mode` returns `-1`, and `hud_input_text` raises `ValueError`. `is_key_down` works in both processes while linked.
+- **Camera queries (`camera_view`, `camera_mode`) and `blse.mouse_move`** stay window-only; in the world
+  process `camera_view` returns `None` and `camera_mode` returns `-1`. `hud_cursor_pos()` works in both
+  processes while linked.
+- **Bridged async caveats:** in the world process, `menu_set_*`, `menu_move`, `menu_press`, and
+  `menu_command` are sent asynchronously and return `1` while linked without waiting for VGUI round-trips;
+  `scene_sequences()` returns `None` (client studio interfaces live in the window process), and
+  `scene_state()` / `scene_cycle()` getters report the last world-side values rather than live client
+  animation ticks.
+- **Native C++ `.dll` plugins** still load in both processes; see [Two game processes](../plugins/process-split.md).
 
 ## split_role, split_linked, split_send
 

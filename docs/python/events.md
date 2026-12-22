@@ -256,6 +256,7 @@ An entity received an *input* (a command sent to it): from the map's wiring or f
 | `blse.combat_state` (event), `blse.combat_state()` | `'combat'` while a living NPC has the player as its enemy and hates it (since b0.5.30: bystanders fleeing from the player also target it, but fear it, and do not count), `'alert'` while nobody fights but the stealth meter shows the player noticed or detected, `'normal'` otherwise. Checked ten times a second; calming down waits 2 seconds. `combat_state()` is `''` until the first check in a level. When a level ends (quit, load, level change) during a fight or alert, the event says `'normal'` |
 | `blse.stealth_changed` (event) | `old, new, meter = data.split('\0')`: the stealth level changed: 0 unseen (green), 1 noticed (yellow), 2 detected (red, "!"); `meter` is the percentage the HUD shows at that moment |
 | `blse.stealth_state()` | `(level, meter)` now (the meter changes constantly: read it when needed), or `None` outside a level |
+| `blse.player_crouched()` (0.8) | `1` while the player is crouched, `0` while they stand, or `None` outside a level (and in the game window's process of the split) |
 | `blse.block_input(input[, target[, blocked]])` | While blocked, entities ignore the input: any entity, or `target` by classname or name. `blse.block_input('Use', 'func_door_rotating')` locks hinged doors; doors opened through their knob need `blse.block_input('Use', 'prop_doorknob')` too. `blocked=0` unblocks; `blse.clear_input_blocks()` removes all of them |
 | `blse.change_input(input, target, value[, when])` | (b0.5.33) Entities (any if `target` is `''`, else by classname or name) get the input with `value` instead of its own; with `when`, only when its own value is `when`. `value=None` removes the change; `blse.clear_input_blocks()` removes changes too, and so does a Python restart. Blocks win over changes. Only inputs that carry a value can be changed (`pc.MoneyAdd(5)`, `pc.AwardExperience('Tutor01')`); `value` is converted to the input's type |
 
@@ -278,10 +279,11 @@ blse.subscribe('blse.combat_state', on_combat)
 #### blse.stealth_changed, blse.stealth_state
 
 ```python
-blse.stealth_state()  # -> (level, meter) or None
+blse.stealth_state()    # -> (level, meter) or None
+blse.player_crouched()  # -> 1 crouched, 0 standing, or None (0.8)
 ```
 
-`level`: 0 unseen, 1 noticed, 2 detected. `meter`: 0 to 100, the percentage the HUD's stealth meter shows. The event `blse.stealth_changed` sends `old, new, meter` (as text) when the level changes.
+`level`: 0 unseen, 1 noticed, 2 detected. `meter`: 0 to 100, the percentage the HUD's stealth meter shows. The event `blse.stealth_changed` sends `old, new, meter` (as text) when the level changes. `blse.player_crouched()` tells you whether the player is crouched right now, for example to show a stealth indicator only while sneaking. Both work where the game world runs (in Memory Limit Expansion's split, the world process).
 
 #### blse.block_input, blse.clear_input_blocks
 

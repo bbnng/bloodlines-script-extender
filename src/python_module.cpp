@@ -30,6 +30,8 @@
 #include "dialog_content.h"
 #include "split_link.h"
 #include "split_bridge.h"
+#include "hud_d3d9.h"
+#include "scene_view.h"
 #include <cerrno>
 #include <climits>
 #include <cmath>
@@ -90,6 +92,7 @@ py::MethodDef methods[] = {
     {"clear_input_blocks", nullptr, py::meth_varargs, "clear_input_blocks(). Removes every input block made from Python."},
     {"combat_state", nullptr, py::meth_varargs, "combat_state() -> 'combat', 'alert', 'normal' or '' (none announced yet in this level)."},
     {"stealth_state", nullptr, py::meth_varargs, "stealth_state() -> (level, meter) or None. level 0 unseen, 1 noticed, 2 detected; meter 0..100 as the HUD shows it. None outside a level."},
+    {"player_crouched", nullptr, py::meth_varargs, "player_crouched() -> 1 while the player is crouched, 0 standing, None outside a level or in the game window's process of the split."},
     {"open_menus", nullptr, py::meth_varargs, "open_menus() -> list of the open game screens ('inventory', 'character', 'game_menu', ...)."},
     {"menu_panels", nullptr, py::meth_varargs, "menu_panels(screen) -> list of (path, class, visible, x, y, w, h, text, kind, image, command) for the screen and every panel in it (text: labels, buttons and text fields, else None; kind: 'label', 'button', 'text_entry', 'image', 'panel' or ''; image: an image panel's image, else None; command: the command a button sends, else None), or None if the screen is not open."},
     {"menu_set_text", nullptr, py::meth_varargs, "menu_set_text(screen, path, text) -> 1 or 0. Changes the text of a label, button or text field in an open screen."},
@@ -104,6 +107,7 @@ py::MethodDef methods[] = {
     {"menu_set_image", nullptr, py::meth_varargs, "menu_set_image(screen, path, image) -> 1 or 0. Shows another image in an image panel (a name below materials/vgui/, as in the game's .res files)."},
     {"menu_press", nullptr, py::meth_varargs, "menu_press(screen, path) -> 1 or 0. Presses a button, as a mouse click does."},
     {"menu_command", nullptr, py::meth_varargs, "menu_command(screen, path, command) -> 1 or 0. Gives a panel (usually the screen itself, path '') a command, the way its buttons do."},
+    {"menu_hover", nullptr, py::meth_varargs, "menu_hover(screen, path[, entered]) -> 1 or 0. Tells a panel the mouse came over it (entered 1, the default) or left it (0); some game controls act on hover (the character sheet's dots buy only after it)."},
     {"menu_add_label", nullptr, py::meth_varargs, "menu_add_label(screen, parent_path, name, text, x, y, w, h) -> 1 or 0. Adds a label to an open screen (or updates the one added before with that name)."},
     {"menu_remove", nullptr, py::meth_varargs, "menu_remove(screen, path) -> 1 or 0. Removes a label, button or image added from Python."},
     {"camera_view", nullptr, py::meth_varargs, "camera_view() -> (x, y, z, pitch, yaw, roll) the view is rendered from, or None outside a level."},
@@ -245,8 +249,20 @@ py::MethodDef methods[] = {
     {"hud_line", nullptr, py::meth_varargs, "hud_line(id, x0, y0, x1, y1[, color[, width]]) -> 1. A line between two points (fractions of the screen, -1..2), color '#RRGGBB' or '#RRGGBBAA' (default white), width 1..32 pixels (default 1)."},
     {"hud_polygon", nullptr, py::meth_varargs, "hud_polygon(id, points[, color[, border]]) -> 1. A filled convex polygon: points a list of (x, y) pairs (3..128, fractions of the screen, -1..2); color the fill (default white, alpha 00 = none), border a 1-pixel outline (default none)."},
     {"hud_strip", nullptr, py::meth_varargs, "hud_strip(id, points[, color[, border]]) -> 1. A strip of quads (rings, arcs, thick curves): points as hud_polygon, an even count 4..128, taken in pairs (outer, inner); each two pairs make a quad."},
+    {"hud_circle", nullptr, py::meth_varargs, "hud_circle(id, cx, cy, radius[, color[, border]]) -> 1. An anti-aliased circle at (cx, cy) (screen fractions, -1..2) with radius as a fraction of screen height (0..2); color default white, border optional 1-pixel outline."},
+    {"hud_ring", nullptr, py::meth_varargs, "hud_ring(id, cx, cy, radius, inner_radius[, color[, border[, start_angle[, end_angle]]]]) -> 1. An anti-aliased ring or arc at (cx, cy); radii are fractions of screen height (0 < inner < outer <= 2); angles in degrees (0 = up, clockwise; default 0..360)."},
     {"hud_rotate", nullptr, py::meth_varargs, "hud_rotate(id, degrees) -> 1 if it is a box or image. Turns it around its centre, clockwise; 0 upright again. Kept when the element is set again."},
     {"hud_font", nullptr, py::meth_varargs, "hud_font(id, face[, weight[, options]]) -> 1 if it is a text element or input. A Windows or game font face ('Georgia'), weight 100..900 (default 400), options 'italic', 'underline', 'strikeout' (space-separated). face None or '' gives the default font back. Size stays the element's size."},
+    {"hud_z", nullptr, py::meth_varargs, "hud_z(id, z) -> 1 or 0. The element's drawing layer (-10000..10000, default 0): higher layers are drawn on top and clicked first; within a layer, creation order. Kept when the element is set again."},
+    {"hud_clip", nullptr, py::meth_varargs, "hud_clip(id[, x, y, w, h]) -> 1 or 0. Only the part of the element inside the rectangle (fractions of the screen) is drawn and clicked (scrolling lists); without a rectangle the clip is removed."},
+    {"hud_corner_radius", nullptr, py::meth_varargs, "hud_corner_radius(id, radius) -> 1 or 0. Rounded corners for a box or input: radius as a fraction of screen height (0..0.5; 0 square). Anti-aliased; clicks follow the shape."},
+    {"hud_gradient", nullptr, py::meth_varargs, "hud_gradient(id, color2[, direction]) -> 1 or 0. A box's fill blends from its color (top or left) to color2 (bottom or right); direction 'vertical' (default) or 'horizontal'; color2 None or '' removes the gradient."},
+    {"hud_wrap", nullptr, py::meth_varargs, "hud_wrap(id, max_width[, line_spacing]) -> 1 or 0. A text element wraps at word boundaries to max_width (fraction of the screen width; 0 only at line breaks); line_spacing 0.5..4 (default 1)."},
+    {"hud_measure_text", nullptr, py::meth_varargs, "hud_measure_text(text[, size[, face[, weight[, options[, max_width[, line_spacing]]]]]]) -> (w, h) as fractions of the screen, or None before the first drawn frame. The size a text element would have (as hud_set, hud_font and hud_wrap), for layouts."},
+    {"hud_sprite", nullptr, py::meth_varargs, "hud_sprite(id, path, x, y, w, h[, color]) -> 1. An image file (.png .bmp .jpg .jpeg .gif .tif .tiff .tga) from the game's file system (mod folders first) drawn with Direct3D 9, mipmapped; color tints it (default white)."},
+    {"hud_sprite_uv", nullptr, py::meth_varargs, "hud_sprite_uv(id, u0, v0, u1, v1) -> 1 or 0. The part of a sprite's image drawn, as fractions of the image (icon sheets; u1 < u0 mirrors)."},
+    {"hud_image_size", nullptr, py::meth_varargs, "hud_image_size(path) -> (w, h) in pixels, or None if the file is missing or not an image."},
+    {"hud_cursor_pos", nullptr, py::meth_varargs, "hud_cursor_pos() -> (x, y), the mouse in the game window as fractions (also outside cursor mode), or None."},
     {"screen_size", nullptr, py::meth_varargs, "screen_size() -> (width, height) in pixels as the HUD overlay last drew, or None before the first frame."},
     {"set_chargen_clan_rule", nullptr, py::meth_varargs, "set_chargen_clan_rule(clan, replacement) -> 1 or 0. While a character is made, picking the clan gives the replacement instead; None blocks it, '' removes the rule."},
     {"set_button_sound", nullptr, py::meth_varargs, "set_button_sound(screen, button, kind, file[, volume[, pitch]]) -> 1 or 0. A sound for buttons: screen a name ('game_menu', 'options', 'character', a window) or pattern; button a path or name as menu_panels shows it, '*' and '?' wildcards; kind 'hover', 'leave', 'press' or 'click'; file below sound/, '' or None removes the rule; volume 0..1 (default 1), pitch 100 normal. An exact button beats a wildcard, else the later rule wins."},
@@ -351,6 +367,7 @@ PythonModule::PythonModule(const py::Api& api, MessageBus& bus, HostInfo info, v
     bind("clear_input_blocks", m_clear_input_blocks);
     bind("combat_state", m_combat_state);
     bind("stealth_state", m_stealth_state);
+    bind("player_crouched", m_player_crouched);
     bind("open_menus", m_open_menus);
     bind("menu_panels", m_menu_panels);
     bind("menu_set_text", m_menu_set_text);
@@ -365,6 +382,7 @@ PythonModule::PythonModule(const py::Api& api, MessageBus& bus, HostInfo info, v
     bind("menu_set_image", m_menu_set_image);
     bind("menu_press", m_menu_press);
     bind("menu_command", m_menu_command);
+    bind("menu_hover", m_menu_hover);
     bind("menu_add_label", m_menu_add_label);
     bind("menu_remove", m_menu_remove);
     bind("camera_view", m_camera_view);
@@ -509,8 +527,20 @@ PythonModule::PythonModule(const py::Api& api, MessageBus& bus, HostInfo info, v
     bind("play_ui_sound", m_play_ui_sound);
     bind("hud_polygon", m_hud_polygon);
     bind("hud_strip", m_hud_strip);
+    bind("hud_circle", m_hud_circle);
+    bind("hud_ring", m_hud_ring);
     bind("hud_rotate", m_hud_rotate);
     bind("hud_font", m_hud_font);
+    bind("hud_z", m_hud_z);
+    bind("hud_clip", m_hud_clip);
+    bind("hud_corner_radius", m_hud_corner_radius);
+    bind("hud_gradient", m_hud_gradient);
+    bind("hud_wrap", m_hud_wrap);
+    bind("hud_measure_text", m_hud_measure_text);
+    bind("hud_sprite", m_hud_sprite);
+    bind("hud_sprite_uv", m_hud_sprite_uv);
+    bind("hud_image_size", m_hud_image_size);
+    bind("hud_cursor_pos", m_hud_cursor_pos);
     for (const py::MethodDef* m = methods; m->name; ++m) if (!m->method) log_("internal error: a blse method has no function");
     active_ = this;
 }
@@ -551,7 +581,9 @@ bool PythonModule::reinstall_after_restart() {
     dropped_ = 0;
     exec_queue_.clear(); // queued code was meant for the discarded Python state
     if (damage_) damage_->clear(python_owner); // scripts set their rules again when they run
-    if (hud_) hud_->remove_owner(python_owner);
+    if (hud_) { hud_->remove_owner(python_owner); hud_bridge_clear(python_owner); }
+    scene_store().remove_owner(python_owner);
+    scene_bridge_clear(python_owner);
     remove_input_owner(python_owner);
     input_control().clear_rules(python_owner);
     remove_menu_labels(python_owner); // scripts add them again when they run
@@ -753,15 +785,6 @@ py::Object* PythonModule::m_inventory(py::Object*, py::Object* args) {
     return list;
 }
 
-namespace {
-bool refuse_world_hud_py() {
-    return split_refuse_window_feature("HUD overlay", "this is the world process of the split; the HUD is drawn by the game window's process");
-}
-bool refuse_world_input_py() {
-    return split_refuse_window_feature("input", "this is the world process of the split; input is handled by the game window's process");
-}
-}
-
 py::Object* PythonModule::m_hud_set(py::Object*, py::Object* args) {
     auto* self = enter();
     const char* id = nullptr;
@@ -772,7 +795,6 @@ py::Object* PythonModule::m_hud_set(py::Object*, py::Object* args) {
     const char* align_text = nullptr; // omitted: keep the element's alignment (left/top for a new one)
     const char* valign_text = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "ssff|sizz:hud_set", &id, &text, &x, &y, &color_text, &size, &align_text, &valign_text)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
     if (!self->hud_) return self->fail(self->api_.ExcRuntimeError, "the HUD overlay is not available");
     std::uint32_t color = 0;
     if (!parse_color(color_text, color)) return self->fail(self->api_.ExcValueError, "color must be '#RRGGBB' or '#RRGGBBAA'");
@@ -786,6 +808,7 @@ py::Object* PythonModule::m_hud_set(py::Object*, py::Object* args) {
     if (r != HudSet::ok) return self->fail(self->api_.ExcRuntimeError, describe(r));
     if (align_text) self->hud_->set_align(python_owner, id, align);
     if (valign_text) self->hud_->set_valign(python_owner, id, valign);
+    hud_bridge_sync_element(*self->hud_, python_owner, id, true);
     return self->integer(1);
 }
 
@@ -813,7 +836,7 @@ py::Object* PythonModule::m_is_control_down(py::Object*, py::Object* args) {
     auto* self = enter();
     const char* command = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "s:is_control_down", &command)) return nullptr;
-    if (!input_available()) return self->fail(self->api_.ExcRuntimeError, "input is not available for this game build");
+    if (split_role() != split_world && !input_available()) return self->fail(self->api_.ExcRuntimeError, "input is not available for this game build");
     return self->integer(control_active(command) ? 1 : 0);
 }
 
@@ -841,12 +864,12 @@ py::Object* PythonModule::m_hud_input(py::Object*, py::Object* args) {
     float x = 0, y = 0, w = 0, h = 0;
     int size = 20, max_chars = 64;
     if (!self || !self->api_.ArgParseTuple(args, "sffff|zii:hud_input", &id, &x, &y, &w, &h, &text, &size, &max_chars)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
     if (!self->hud_) return self->fail(self->api_.ExcRuntimeError, "the HUD overlay is not available");
     HudSet r;
     try { r = self->hud_->set_input(python_owner, id, x, y, w, h, text, size, max_chars, 0x000000B0u, 0xA0A0A0FFu, 0xFFFFFFFFu); }
     catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
     if (r == HudSet::invalid) return self->fail(self->api_.ExcValueError, "invalid input (id 1-63 characters, x, y, w, h 0..1, size 8..96, max 1..1023)");
+    if (r == HudSet::ok) hud_bridge_sync_element(*self->hud_, python_owner, id, text != nullptr);
     return self->hud_result(r);
 }
 
@@ -854,13 +877,16 @@ py::Object* PythonModule::m_hud_focus(py::Object*, py::Object* args) {
     auto* self = enter();
     const char* id = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "|z:hud_focus", &id)) return nullptr;
-    if (refuse_world_hud_py() || !self->hud_) return self->integer(0);
+    if (!self->hud_) return self->integer(0);
     if (!id || !*id) {
         const HudElement* f = self->hud_->focused();
         if (f && f->owner == python_owner) self->hud_->clear_focus(); // only its own
+        hud_bridge_focus(python_owner, nullptr);
         return self->integer(1);
     }
-    return self->integer(self->hud_->focus(python_owner, id) ? 1 : 0);
+    const bool ok = self->hud_->focus(python_owner, id);
+    if (ok) hud_bridge_focus(python_owner, id);
+    return self->integer(ok ? 1 : 0);
 }
 
 py::Object* PythonModule::m_hud_input_text(py::Object*, py::Object* args) {
@@ -880,13 +906,13 @@ py::Object* PythonModule::m_hud_align(py::Object*, py::Object* args) {
     const char* align_text = nullptr;
     const char* valign_text = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "ss|s:hud_align", &id, &align_text, &valign_text)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
     HudAlign align = HudAlign::left;
     if (align_text && !parse_align(align_text, align)) return self->fail(self->api_.ExcValueError, "align must be 'left', 'center' or 'right'");
     HudVAlign valign = HudVAlign::top;
     if (valign_text && !parse_valign(valign_text, valign)) return self->fail(self->api_.ExcValueError, "valign must be 'top', 'middle' or 'bottom'");
     if (!self->hud_ || !self->hud_->set_align(python_owner, id, align)) return self->integer(0);
     if (valign_text) self->hud_->set_valign(python_owner, id, valign);
+    hud_bridge_sync_element(*self->hud_, python_owner, id, false);
     return self->integer(1);
 }
 
@@ -959,15 +985,23 @@ py::Object* PythonModule::m_hud_remove(py::Object*, py::Object* args) {
     auto* self = enter();
     const char* id = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "s:hud_remove", &id)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
-    return self->integer(self->hud_ && self->hud_->remove(python_owner, id) ? 1 : 0);
+    const bool ok = self->hud_ && self->hud_->remove(python_owner, id);
+    if (ok) {
+        hud_bridge_remove(python_owner, id);
+        if (scene_store().remove(python_owner, id)) scene_bridge_remove(python_owner, id, nullptr);
+    }
+    return self->integer(ok ? 1 : 0);
 }
 
 py::Object* PythonModule::m_hud_clear(py::Object*, py::Object* args) {
     auto* self = enter();
     if (!self || !self->api_.ArgParseTuple(args, ":hud_clear")) return nullptr;
-    if (refuse_world_hud_py()) return self->none();
-    if (self->hud_) self->hud_->remove_owner(python_owner);
+    if (self->hud_) {
+        self->hud_->remove_owner(python_owner);
+        hud_bridge_clear(python_owner);
+        scene_store().remove_owner(python_owner);
+        scene_bridge_clear(python_owner);
+    }
     return self->none();
 }
 
@@ -984,13 +1018,13 @@ py::Object* PythonModule::m_hud_box(py::Object*, py::Object* args) {
     const char* color_text = "#00000080";
     const char* border_text = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "sffff|sz:hud_box", &id, &x, &y, &w, &h, &color_text, &border_text)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
     if (!self->hud_) return self->fail(self->api_.ExcRuntimeError, "the HUD overlay is not available");
     std::uint32_t color = 0, border = 0;
     if (!parse_color(color_text, color) || (border_text && *border_text && !parse_color(border_text, border)))
         return self->fail(self->api_.ExcValueError, "colors must be '#RRGGBB' or '#RRGGBBAA'");
     HudSet r;
     try { r = self->hud_->set_box(python_owner, id, x, y, w, h, color, border); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
+    if (r == HudSet::ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
     return self->hud_result(r);
 }
 
@@ -1001,12 +1035,12 @@ py::Object* PythonModule::m_hud_image(py::Object*, py::Object* args) {
     float x = 0, y = 0, w = 0, h = 0;
     const char* color_text = "#FFFFFF";
     if (!self || !self->api_.ArgParseTuple(args, "ssffff|s:hud_image", &id, &material, &x, &y, &w, &h, &color_text)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
     if (!self->hud_) return self->fail(self->api_.ExcRuntimeError, "the HUD overlay is not available");
     std::uint32_t color = 0;
     if (!parse_color(color_text, color)) return self->fail(self->api_.ExcValueError, "color must be '#RRGGBB' or '#RRGGBBAA'");
     HudSet r;
     try { r = self->hud_->set_image(python_owner, id, material, x, y, w, h, color); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
+    if (r == HudSet::ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
     return self->hud_result(r);
 }
 
@@ -1015,15 +1049,21 @@ py::Object* PythonModule::m_hud_clickable(py::Object*, py::Object* args) {
     const char* id = nullptr;
     int on = 1;
     if (!self || !self->api_.ArgParseTuple(args, "s|i:hud_clickable", &id, &on)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
-    return self->integer(self->hud_ && self->hud_->set_clickable(python_owner, id, on != 0) ? 1 : 0);
+    const bool ok = self->hud_ && self->hud_->set_clickable(python_owner, id, on != 0);
+    if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->integer(ok ? 1 : 0);
 }
 
 py::Object* PythonModule::m_hud_cursor(py::Object*, py::Object* args) {
     auto* self = enter();
     int on = 1, pointer = 1;
     if (!self || !self->api_.ArgParseTuple(args, "|ii:hud_cursor", &on, &pointer)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
+    if (split_role() == split_world) {
+        if (!split_linked()) return self->integer(0);
+        if (!set_cursor_mode(python_owner, on != 0)) return self->fail(self->api_.ExcRuntimeError, "no level is running");
+        set_cursor_pointer(python_owner, on == 0 || pointer != 0);
+        return self->integer(1);
+    }
     if (!cursor_available()) return self->fail(self->api_.ExcRuntimeError, "cursor mode is not available for this game build");
     if (!set_cursor_mode(python_owner, on != 0)) return self->fail(self->api_.ExcRuntimeError, "no level is running");
     set_cursor_pointer(python_owner, on == 0 || pointer != 0); // 0.7: pointer 0 hides BLSE's pointer
@@ -1032,7 +1072,7 @@ py::Object* PythonModule::m_hud_cursor(py::Object*, py::Object* args) {
 
 // The key number for a Python key name, or -1 with ValueError / RuntimeError set.
 int PythonModule::key_argument(const char* name) {
-    if (!input_available()) { fail(api_.ExcRuntimeError, "input is not available for this game build"); return -1; }
+    if (split_role() != split_world && !input_available()) { fail(api_.ExcRuntimeError, "input is not available for this game build"); return -1; }
     const int key = key_from_name(name);
     if (key < 0) fail(api_.ExcValueError, "unknown key name (use the names of the bind command: 'a', '5', 'F5', 'SPACE', 'MOUSE1', ...)");
     return key;
@@ -1042,12 +1082,6 @@ py::Object* PythonModule::m_is_key_down(py::Object*, py::Object* args) {
     auto* self = enter();
     const char* name = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "s:is_key_down", &name)) return nullptr;
-    // 0.7.2: the world process has no input of its own; key_state answers there from the keys the window forwards
-    if (split_role() == split_world) {
-        const int key = key_from_name(name);
-        if (key < 0) return self->fail(self->api_.ExcValueError, "unknown key name (use the names of the bind command: 'a', '5', 'F5', 'SPACE', 'MOUSE1', ...)");
-        return self->integer(key_state(key) == 1 ? 1 : 0);
-    }
     const int key = self->key_argument(name);
     if (key < 0) return nullptr;
     return self->integer(key_state(key) == 1 ? 1 : 0);
@@ -1068,7 +1102,7 @@ py::Object* PythonModule::m_keys_for(py::Object*, py::Object* args) {
     auto* self = enter();
     const char* command = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "s:keys_for", &command)) return nullptr;
-    if (!input_available()) return self->fail(self->api_.ExcRuntimeError, "input is not available for this game build");
+    if (split_role() != split_world && !input_available()) return self->fail(self->api_.ExcRuntimeError, "input is not available for this game build");
     std::vector<int> keys;
     try { keys = keys_bound_to(command); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
     py::Object* list = self->api_.ListNew(0);
@@ -1089,10 +1123,10 @@ py::Object* PythonModule::m_block_key(py::Object*, py::Object* args) {
     const char* name = nullptr;
     int blocked = 1;
     if (!self || !self->api_.ArgParseTuple(args, "s|i:block_key", &name, &blocked)) return nullptr;
-    refuse_world_input_py();
     const int key = self->key_argument(name);
     if (key < 0) return nullptr;
     try { key_blocks().set(python_owner, key, blocked != 0); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
+    input_bridge_block_key(0, key, blocked != 0);
     return self->integer(1);
 }
 
@@ -1100,6 +1134,8 @@ py::Object* PythonModule::m_clear_blocked_keys(py::Object*, py::Object* args) {
     auto* self = enter();
     if (!self || !self->api_.ArgParseTuple(args, ":clear_blocked_keys")) return nullptr;
     key_blocks().remove_owner(python_owner);
+    terminal_key_blocks().remove_owner(python_owner);
+    input_bridge_clear_blocks(0);
     return self->none();
 }
 
@@ -1108,11 +1144,11 @@ py::Object* PythonModule::m_press_key(py::Object*, py::Object* args) {
     const char* name = nullptr;
     const char* mode_name = "tap";
     if (!self || !self->api_.ArgParseTuple(args, "s|s:press_key", &name, &mode_name)) return nullptr;
-    refuse_world_input_py();
     const int mode = std::strcmp(mode_name, "up") == 0 ? 0 : std::strcmp(mode_name, "down") == 0 ? 1 : std::strcmp(mode_name, "tap") == 0 ? 2 : -1;
     if (mode < 0) return self->fail(self->api_.ExcValueError, "mode must be 'tap', 'down' or 'up'");
     const int key = self->key_argument(name);
     if (key < 0) return nullptr;
+    if (split_role() == split_world && !split_linked()) return self->integer(0);
     if (!press_key(key, mode, python_owner)) return self->fail(self->api_.ExcRuntimeError, "the key could not be pressed");
     return self->integer(1);
 }
@@ -1638,6 +1674,14 @@ py::Object* PythonModule::m_stealth_state(py::Object*, py::Object* args) {
     if (v < 0) return self->none();
     return self->api_.BuildValue("(ii)", v >> 8, v & 0xFF);
 }
+
+py::Object* PythonModule::m_player_crouched(py::Object*, py::Object* args) {
+    auto* self = enter();
+    if (!self || !self->api_.ArgParseTuple(args, ":player_crouched")) return nullptr;
+    const int c = player_crouched();
+    if (c < 0) return self->none();
+    return self->api_.IntFromLong(c);
+}
 // ---------------------------------------------------------------- b0.5.30: menus' contents, camera, sounds
 py::Object* PythonModule::m_open_menus(py::Object*, py::Object* args) {
     auto* self = enter();
@@ -1680,6 +1724,7 @@ py::Object* PythonModule::m_menu_set_text(py::Object*, py::Object* args) {
     const char* path = nullptr;
     const char* text = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "sss:menu_set_text", &screen, &path, &text)) return nullptr;
+    PythonMenuBridgeScope scope;
     return self->integer(blse::menu_set_text(screen, path, text) == MenuResult::ok ? 1 : 0);
 }
 
@@ -1689,6 +1734,7 @@ py::Object* PythonModule::m_menu_set_visible(py::Object*, py::Object* args) {
     const char* path = nullptr;
     int visible = 1;
     if (!self || !self->api_.ArgParseTuple(args, "ssi:menu_set_visible", &screen, &path, &visible)) return nullptr;
+    PythonMenuBridgeScope scope;
     return self->integer(blse::menu_set_visible(screen, path, visible != 0) == MenuResult::ok ? 1 : 0);
 }
 
@@ -1698,6 +1744,7 @@ py::Object* PythonModule::m_menu_move(py::Object*, py::Object* args) {
     const char* path = nullptr;
     int x = 0, y = 0, w = -1, h = -1;
     if (!self || !self->api_.ArgParseTuple(args, "ssii|ii:menu_move", &screen, &path, &x, &y, &w, &h)) return nullptr;
+    PythonMenuBridgeScope scope;
     return self->integer(blse::menu_move(screen, path, x, y, w, h) == MenuResult::ok ? 1 : 0);
 }
 
@@ -1761,6 +1808,7 @@ py::Object* PythonModule::m_menu_set_image(py::Object*, py::Object* args) {
     auto* self = enter();
     const char *screen = nullptr, *path = nullptr, *image = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "sss:menu_set_image", &screen, &path, &image)) return nullptr;
+    PythonMenuBridgeScope scope;
     return self->integer(menu_result(blse::menu_set_image(screen, path, image)));
 }
 
@@ -1768,6 +1816,7 @@ py::Object* PythonModule::m_menu_press(py::Object*, py::Object* args) {
     auto* self = enter();
     const char *screen = nullptr, *path = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "ss:menu_press", &screen, &path)) return nullptr;
+    PythonMenuBridgeScope scope;
     return self->integer(menu_result(blse::menu_press(screen, path)));
 }
 
@@ -1775,7 +1824,17 @@ py::Object* PythonModule::m_menu_command(py::Object*, py::Object* args) {
     auto* self = enter();
     const char *screen = nullptr, *path = nullptr, *command = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "sss:menu_command", &screen, &path, &command)) return nullptr;
+    PythonMenuBridgeScope scope;
     return self->integer(menu_result(blse::menu_command(screen, path, command)));
+}
+
+py::Object* PythonModule::m_menu_hover(py::Object*, py::Object* args) {
+    auto* self = enter();
+    const char *screen = nullptr, *path = nullptr;
+    int entered = 1;
+    if (!self || !self->api_.ArgParseTuple(args, "ss|i:menu_hover", &screen, &path, &entered)) return nullptr;
+    PythonMenuBridgeScope scope;
+    return self->integer(menu_result(blse::menu_hover(screen, path, entered != 0)));
 }
 
 py::Object* PythonModule::m_menu_add_label(py::Object*, py::Object* args) {
@@ -2045,9 +2104,9 @@ py::Object* PythonModule::m_hud_hint(py::Object*, py::Object* args) {
     auto* self = enter();
     const char *id = nullptr, *hint = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "sz:hud_hint", &id, &hint)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
     bool ok = false;
     try { ok = self->hud_ && self->hud_->set_hint(python_owner, id, hint); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
+    if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
     return self->integer(ok ? 1 : 0);
 }
 
@@ -2056,8 +2115,9 @@ py::Object* PythonModule::m_hud_multiline(py::Object*, py::Object* args) {
     const char* id = nullptr;
     int on = 1;
     if (!self || !self->api_.ArgParseTuple(args, "s|i:hud_multiline", &id, &on)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
-    return self->integer(self->hud_ && self->hud_->set_multiline(python_owner, id, on != 0) ? 1 : 0);
+    const bool ok = self->hud_ && self->hud_->set_multiline(python_owner, id, on != 0);
+    if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->integer(ok ? 1 : 0);
 }
 
 // ---------------------------------------------------------------- b0.5.37: restyling, settings files
@@ -3079,6 +3139,7 @@ py::Object* PythonModule::m_menu_set_value(py::Object*, py::Object* args) {
     try {
         std::string v;
         if (!text_of(self->api_, value, v)) return nullptr;
+        PythonMenuBridgeScope scope;
         return self->integer(menu_result(blse::menu_set_value(screen, path, v.c_str())));
     } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
 }
@@ -3110,8 +3171,9 @@ py::Object* PythonModule::m_hud_in_menus(py::Object*, py::Object* args) {
     const char* id = nullptr;
     int on = 1;
     if (!self || !self->api_.ArgParseTuple(args, "s|i:hud_in_menus", &id, &on)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
-    return self->integer(self->hud_ && self->hud_->set_in_menus(python_owner, id, on != 0) ? 1 : 0);
+    const bool ok = self->hud_ && self->hud_->set_in_menus(python_owner, id, on != 0);
+    if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->integer(ok ? 1 : 0);
 }
 
 py::Object* PythonModule::m_npc_senses(py::Object*, py::Object* args) {
@@ -3528,13 +3590,13 @@ py::Object* PythonModule::m_hud_line(py::Object*, py::Object* args) {
     const char* color_text = "#FFFFFF";
     int width = 1;
     if (!self || !self->api_.ArgParseTuple(args, "sffff|si:hud_line", &id, &x0, &y0, &x1, &y1, &color_text, &width)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
     if (!self->hud_) return self->fail(self->api_.ExcRuntimeError, "the HUD overlay is not available");
     std::uint32_t color = 0;
     if (!parse_color(color_text, color)) return self->fail(self->api_.ExcValueError, "color must be '#RRGGBB' or '#RRGGBBAA'");
     HudSet r;
     try { r = self->hud_->set_line(python_owner, id, x0, y0, x1, y1, color, width); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
     if (r == HudSet::invalid) return self->fail(self->api_.ExcValueError, "invalid line (id 1-63 characters, points -1..2, width 1..32)");
+    if (r == HudSet::ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
     return self->hud_result(r);
 }
 
@@ -3544,7 +3606,6 @@ py::Object* PythonModule::hud_shape(py::Object* args, bool strip) {
     const char* color_text = "#FFFFFF";
     const char* border_text = nullptr;
     if (!api_.ArgParseTuple(args, strip ? "sO|sz:hud_strip" : "sO|sz:hud_polygon", &id, &points, &color_text, &border_text)) return nullptr;
-    if (refuse_world_hud_py()) return integer(0);
     if (!hud_) return fail(api_.ExcRuntimeError, "the HUD overlay is not available");
     std::uint32_t color = 0, border = 0;
     if (!parse_color(color_text, color) || (border_text && *border_text && !parse_color(border_text, border)))
@@ -3558,6 +3619,7 @@ py::Object* PythonModule::hud_shape(py::Object* args, bool strip) {
     if (r == HudSet::invalid)
         return fail(api_.ExcValueError, strip ? "invalid strip (id 1-63 characters, an even number of points 4..128, each -1..2)"
                                               : "invalid polygon (id 1-63 characters, 3..128 points, each -1..2)");
+    if (r == HudSet::ok) hud_bridge_sync_element(*hud_, python_owner, id, false);
     return hud_result(r);
 }
 
@@ -3576,8 +3638,9 @@ py::Object* PythonModule::m_hud_rotate(py::Object*, py::Object* args) {
     const char* id = nullptr;
     float degrees = 0;
     if (!self || !self->api_.ArgParseTuple(args, "sf:hud_rotate", &id, &degrees)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
-    return self->integer(self->hud_ && self->hud_->set_rotation(python_owner, id, degrees) ? 1 : 0);
+    const bool ok = self->hud_ && self->hud_->set_rotation(python_owner, id, degrees);
+    if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->integer(ok ? 1 : 0);
 }
 
 py::Object* PythonModule::m_hud_font(py::Object*, py::Object* args) {
@@ -3587,13 +3650,197 @@ py::Object* PythonModule::m_hud_font(py::Object*, py::Object* args) {
     int weight = 400;
     const char* options = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "sz|iz:hud_font", &id, &face, &weight, &options)) return nullptr;
-    if (refuse_world_hud_py()) return self->integer(0);
     int flags = 0;
     if (!parse_font_options(options, flags)) return self->fail(self->api_.ExcValueError, "options: 'italic', 'underline', 'strikeout'");
     if ((face && *face && !valid_font_face(face)) || weight < 100 || weight > 900)
         return self->fail(self->api_.ExcValueError, "face up to 63 characters (no quotes or slashes), weight 100..900");
     bool ok = false;
     try { ok = self->hud_ && self->hud_->set_font(python_owner, id, face, weight, flags); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
+    if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
     return self->integer(ok ? 1 : 0);
+}
+
+py::Object* PythonModule::m_hud_circle(py::Object*, py::Object* args) {
+    auto* self = enter();
+    const char* id = nullptr;
+    float cx = 0, cy = 0, radius = 0;
+    const char* color_text = "#FFFFFF";
+    const char* border_text = nullptr;
+    if (!self || !self->api_.ArgParseTuple(args, "sfff|sz:hud_circle", &id, &cx, &cy, &radius, &color_text, &border_text)) return nullptr;
+    if (!self->hud_) return self->fail(self->api_.ExcRuntimeError, "the HUD overlay is not available");
+    std::uint32_t color = 0, border = 0;
+    if (!parse_color(color_text, color) || (border_text && *border_text && !parse_color(border_text, border)))
+        return self->fail(self->api_.ExcValueError, "colors must be '#RRGGBB' or '#RRGGBBAA'");
+    HudSet r;
+    try { r = self->hud_->set_circle(python_owner, id, cx, cy, radius, color, border); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
+    if (r == HudSet::invalid) return self->fail(self->api_.ExcValueError, "invalid circle (id 1-63 characters, cx/cy -1..2, radius 0..2)");
+    if (r == HudSet::ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->hud_result(r);
+}
+
+py::Object* PythonModule::m_hud_ring(py::Object*, py::Object* args) {
+    auto* self = enter();
+    const char* id = nullptr;
+    float cx = 0, cy = 0, radius = 0, inner_radius = 0;
+    const char* color_text = "#FFFFFF";
+    const char* border_text = nullptr;
+    float start_angle = 0.0f, end_angle = 360.0f;
+    if (!self || !self->api_.ArgParseTuple(args, "sffff|szff:hud_ring", &id, &cx, &cy, &radius, &inner_radius, &color_text, &border_text,
+                                           &start_angle, &end_angle))
+        return nullptr;
+    if (!self->hud_) return self->fail(self->api_.ExcRuntimeError, "the HUD overlay is not available");
+    std::uint32_t color = 0, border = 0;
+    if (!parse_color(color_text, color) || (border_text && *border_text && !parse_color(border_text, border)))
+        return self->fail(self->api_.ExcValueError, "colors must be '#RRGGBB' or '#RRGGBBAA'");
+    HudSet r;
+    try { r = self->hud_->set_ring(python_owner, id, cx, cy, radius, inner_radius, color, border, start_angle, end_angle); }
+    catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
+    if (r == HudSet::invalid)
+        return self->fail(self->api_.ExcValueError, "invalid ring (id 1-63 characters, cx/cy -1..2, 0 < inner_radius < radius <= 2, finite angles)");
+    if (r == HudSet::ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->hud_result(r);
+}
+// ---------------------------------------------------------------- interface building blocks (0.8)
+py::Object* PythonModule::m_hud_z(py::Object*, py::Object* args) {
+    auto* self = enter();
+    const char* id = nullptr;
+    int z = 0;
+    if (!self || !self->api_.ArgParseTuple(args, "si:hud_z", &id, &z)) return nullptr;
+    if (z < min_hud_z || z > max_hud_z) return self->fail(self->api_.ExcValueError, "z must be -10000..10000");
+    const bool ok = self->hud_ && self->hud_->set_z(python_owner, id, z);
+    if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->integer(ok ? 1 : 0);
+}
+
+py::Object* PythonModule::m_hud_clip(py::Object*, py::Object* args) {
+    auto* self = enter();
+    const char* id = nullptr;
+    const float missing = NAN;
+    float x = missing, y = missing, w = missing, h = missing;
+    if (!self || !self->api_.ArgParseTuple(args, "s|ffff:hud_clip", &id, &x, &y, &w, &h)) return nullptr;
+    if (!self->hud_) return self->integer(0);
+    if (std::isnan(x) && std::isnan(y) && std::isnan(w) && std::isnan(h)) {
+        const bool ok = self->hud_->clear_clip(python_owner, id);
+        if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+        return self->integer(ok ? 1 : 0);
+    }
+    if (!(x >= -1.0f && x <= 2.0f) || !(y >= -1.0f && y <= 2.0f) || !(w > 0.0f && w <= 3.0f) || !(h > 0.0f && h <= 3.0f))
+        return self->fail(self->api_.ExcValueError, "clip rectangle: x, y -1..2, w, h more than 0 and at most 3");
+    const bool ok = self->hud_->set_clip(python_owner, id, x, y, w, h);
+    if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->integer(ok ? 1 : 0);
+}
+
+py::Object* PythonModule::m_hud_corner_radius(py::Object*, py::Object* args) {
+    auto* self = enter();
+    const char* id = nullptr;
+    float radius = 0;
+    if (!self || !self->api_.ArgParseTuple(args, "sf:hud_corner_radius", &id, &radius)) return nullptr;
+    if (!(radius >= 0.0f && radius <= 0.5f)) return self->fail(self->api_.ExcValueError, "radius must be 0..0.5 (a fraction of screen height)");
+    const bool ok = self->hud_ && self->hud_->set_corner_radius(python_owner, id, radius);
+    if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->integer(ok ? 1 : 0);
+}
+
+py::Object* PythonModule::m_hud_gradient(py::Object*, py::Object* args) {
+    auto* self = enter();
+    const char* id = nullptr;
+    const char* color_text = nullptr;
+    const char* direction = "vertical";
+    if (!self || !self->api_.ArgParseTuple(args, "sz|s:hud_gradient", &id, &color_text, &direction)) return nullptr;
+    HudGradient g = HudGradient::none;
+    std::uint32_t color2 = 0;
+    if (color_text && *color_text) {
+        if (!parse_color(color_text, color2)) return self->fail(self->api_.ExcValueError, "color2 must be '#RRGGBB' or '#RRGGBBAA'");
+        if (!parse_gradient(direction, g) || g == HudGradient::none) return self->fail(self->api_.ExcValueError, "direction must be 'vertical' or 'horizontal'");
+    }
+    const bool ok = self->hud_ && self->hud_->set_gradient(python_owner, id, g, color2);
+    if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->integer(ok ? 1 : 0);
+}
+
+py::Object* PythonModule::m_hud_wrap(py::Object*, py::Object* args) {
+    auto* self = enter();
+    const char* id = nullptr;
+    float max_width = 0, line_spacing = 1.0f;
+    if (!self || !self->api_.ArgParseTuple(args, "sf|f:hud_wrap", &id, &max_width, &line_spacing)) return nullptr;
+    if (!(max_width >= 0.0f && max_width <= 1.0f) || !(line_spacing >= 0.5f && line_spacing <= 4.0f))
+        return self->fail(self->api_.ExcValueError, "max_width must be 0..1 and line_spacing 0.5..4");
+    const bool ok = self->hud_ && self->hud_->set_wrap(python_owner, id, max_width, line_spacing);
+    if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->integer(ok ? 1 : 0);
+}
+
+py::Object* PythonModule::m_hud_measure_text(py::Object*, py::Object* args) {
+    auto* self = enter();
+    const char* text = nullptr;
+    int size = 24, weight = 0;
+    const char* face = nullptr;
+    const char* options = nullptr;
+    float max_width = 0, line_spacing = 1.0f;
+    if (!self || !self->api_.ArgParseTuple(args, "s|izizff:hud_measure_text", &text, &size, &face, &weight, &options, &max_width, &line_spacing))
+        return nullptr;
+    int flags = 0;
+    if (!parse_font_options(options, flags)) return self->fail(self->api_.ExcValueError, "options: 'italic', 'underline', 'strikeout'");
+    if (size < 8 || size > 96 || (face && *face && !valid_font_face(face)) || weight < 0 || weight > 900 || (weight > 0 && weight < 100) ||
+        !(max_width >= 0.0f && max_width <= 1.0f) || !(line_spacing >= 0.5f && line_spacing <= 4.0f))
+        return self->fail(self->api_.ExcValueError, "size 8..96, face up to 63 characters, weight 0 or 100..900, max_width 0..1, line_spacing 0.5..4");
+    int sw = 0, sh = 0;
+    if (!self->hud_ || !self->hud_->screen_size(sw, sh)) return self->none();
+    int w = 0, h = 0;
+    bool ok = false;
+    try { ok = hud_measure_text(text, size, face, weight, flags, static_cast<int>(max_width * sw), line_spacing, w, h); }
+    catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
+    if (!ok) return self->fail(self->api_.ExcValueError, "the text could not be measured (text up to 4095 bytes)");
+    return self->api_.BuildValue("(dd)", static_cast<double>(w) / sw, static_cast<double>(h) / sh);
+}
+
+py::Object* PythonModule::m_hud_sprite(py::Object*, py::Object* args) {
+    auto* self = enter();
+    const char* id = nullptr;
+    const char* path = nullptr;
+    float x = 0, y = 0, w = 0, h = 0;
+    const char* color_text = "#FFFFFF";
+    if (!self || !self->api_.ArgParseTuple(args, "ssffff|s:hud_sprite", &id, &path, &x, &y, &w, &h, &color_text)) return nullptr;
+    if (!self->hud_) return self->fail(self->api_.ExcRuntimeError, "the HUD overlay is not available");
+    std::uint32_t color = 0;
+    if (!parse_color(color_text, color)) return self->fail(self->api_.ExcValueError, "color must be '#RRGGBB' or '#RRGGBBAA'");
+    HudSet r;
+    try { r = self->hud_->set_sprite(python_owner, id, path, x, y, w, h, color); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
+    if (r == HudSet::invalid)
+        return self->fail(self->api_.ExcValueError, "invalid sprite (id 1-63 characters; path relative, up to 259 characters, .png .bmp .jpg .jpeg .gif .tif .tiff or .tga; x, y, w, h 0..1)");
+    if (r == HudSet::ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->hud_result(r);
+}
+
+py::Object* PythonModule::m_hud_sprite_uv(py::Object*, py::Object* args) {
+    auto* self = enter();
+    const char* id = nullptr;
+    float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+    if (!self || !self->api_.ArgParseTuple(args, "sffff:hud_sprite_uv", &id, &u0, &v0, &u1, &v1)) return nullptr;
+    for (const float v : {u0, v0, u1, v1})
+        if (!(v >= -4.0f && v <= 4.0f)) return self->fail(self->api_.ExcValueError, "u and v must be -4..4");
+    const bool ok = self->hud_ && self->hud_->set_sprite_uv(python_owner, id, u0, v0, u1, v1);
+    if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->integer(ok ? 1 : 0);
+}
+
+py::Object* PythonModule::m_hud_image_size(py::Object*, py::Object* args) {
+    auto* self = enter();
+    const char* path = nullptr;
+    if (!self || !self->api_.ArgParseTuple(args, "s:hud_image_size", &path)) return nullptr;
+    int w = 0, h = 0;
+    bool ok = false;
+    try { ok = hud_image_file_size(path, w, h); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
+    if (!ok) return self->none();
+    return self->api_.BuildValue("(ii)", w, h);
+}
+
+py::Object* PythonModule::m_hud_cursor_pos(py::Object*, py::Object* args) {
+    auto* self = enter();
+    if (!self || !self->api_.ArgParseTuple(args, ":hud_cursor_pos")) return nullptr;
+    float x = 0, y = 0;
+    if (!cursor_position(x, y)) return self->none();
+    return self->api_.BuildValue("(dd)", static_cast<double>(x), static_cast<double>(y));
 }
 }

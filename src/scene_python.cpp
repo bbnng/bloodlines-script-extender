@@ -197,6 +197,7 @@ py::Object* m_scene_set(py::Object*, py::Object* args) {
             store.set_world_light(owner, id, SceneWorldSource::off, 0, nullptr, 1, 1, 10, SceneWorldTurn::view);
         }
     }
+    scene_bridge_sync(owner, id);
     return integer(1);
 }
 
@@ -213,6 +214,7 @@ py::Object* m_scene_world_light(py::Object*, py::Object* args) {
     SceneWorldTurn turn = SceneWorldTurn::view;
     if (!parse_scene_turn(turn_text, turn)) return error(api->ExcValueError, world_values_message);
     const SceneResult r = scene_store().set_world_light(owner, id, source, entity, point, mix, scale, rate, turn);
+    if (r == SceneResult::ok) scene_bridge_sync(owner, id);
     if (r == SceneResult::invalid) return error(api->ExcValueError, world_values_message);
     return result(r, "scene_world_light");
 }
@@ -260,7 +262,11 @@ py::Object* m_scene_camera(py::Object*, py::Object* args) {
     py::Object* first = nullptr;
     float y = 0, z = 0, pitch = 0, yaw = 0, roll = 0, fov = -1;
     if (!api->ArgParseTuple(args, "sO|ffffff:scene_camera", &id, &first, &y, &z, &pitch, &yaw, &roll, &fov)) return nullptr;
-    if (is_none(first)) return result(scene_store().set_camera(owner, id, nullptr, nullptr), "scene_camera");
+    if (is_none(first)) {
+        const SceneResult r = scene_store().set_camera(owner, id, nullptr, nullptr);
+        if (r == SceneResult::ok) scene_bridge_sync(owner, id);
+        return result(r, "scene_camera");
+    }
     float x = 0;
     if (!number_of(first, x)) return error(api->ExcTypeError, "scene_camera: x is a number (or None for the automatic camera)");
     const float position[3] = {x, y, z}, angles[3] = {pitch, yaw, roll};
@@ -272,6 +278,7 @@ py::Object* m_scene_camera(py::Object*, py::Object* args) {
         s = scene_store().find(owner, id);
         r = scene_store().set_projection(owner, id, fov, s->ortho, s->znear, s->zfar);
     }
+    if (r == SceneResult::ok) scene_bridge_sync(owner, id);
     return result(r, "scene_camera");
 }
 
@@ -281,8 +288,9 @@ py::Object* m_scene_projection(py::Object*, py::Object* args) {
     if (!api->ArgParseTuple(args, "sf|fff:scene_projection", &id, &fov, &ortho, &znear, &zfar)) return nullptr;
     const Scene* s = scene_store().find(owner, id);
     if (!s) return integer(0);
-    return result(scene_store().set_projection(owner, id, fov, ortho >= 0 ? ortho : s->ortho, znear >= 0 ? znear : s->znear, zfar >= 0 ? zfar : s->zfar),
-                  "scene_projection");
+    const SceneResult r = scene_store().set_projection(owner, id, fov, ortho >= 0 ? ortho : s->ortho, znear >= 0 ? znear : s->znear, zfar >= 0 ? zfar : s->zfar);
+    if (r == SceneResult::ok) scene_bridge_sync(owner, id);
+    return result(r, "scene_projection");
 }
 
 py::Object* m_scene_light(py::Object*, py::Object* args) {
@@ -292,13 +300,19 @@ py::Object* m_scene_light(py::Object*, py::Object* args) {
     float y = 0, z = 0, range = 0, intensity = 1;
     const char* color_text = "#CCCCFF";
     if (!api->ArgParseTuple(args, "siO|ffsff:scene_light", &id, &n, &first, &y, &z, &color_text, &range, &intensity)) return nullptr;
-    if (is_none(first)) return result(scene_store().set_light(owner, id, n, nullptr, 0, 0, 0), "scene_light");
+    if (is_none(first)) {
+        const SceneResult r = scene_store().set_light(owner, id, n, nullptr, 0, 0, 0);
+        if (r == SceneResult::ok) scene_bridge_sync(owner, id);
+        return result(r, "scene_light");
+    }
     float x = 0;
     if (!number_of(first, x)) return error(api->ExcTypeError, "scene_light: x is a number (or None to remove the light)");
     std::uint32_t color = 0;
     if (!color_of(color_text, color)) return error(api->ExcValueError, color_message);
     const float position[3] = {x, y, z};
-    return result(scene_store().set_light(owner, id, n, position, color, range, intensity), "scene_light");
+    const SceneResult r = scene_store().set_light(owner, id, n, position, color, range, intensity);
+    if (r == SceneResult::ok) scene_bridge_sync(owner, id);
+    return result(r, "scene_light");
 }
 
 py::Object* color_setter(py::Object* args, const char* format, int which) {
@@ -306,12 +320,17 @@ py::Object* color_setter(py::Object* args, const char* format, int which) {
     py::Object* value = nullptr;
     if (!api->ArgParseTuple(args, format, &id, &value)) return nullptr;
     std::uint32_t color = 0;
-    if (which == 1 && is_none(value)) return result(scene_store().set_clear(owner, id, false, 0), "scene_clear");
+    if (which == 1 && is_none(value)) {
+        const SceneResult r = scene_store().set_clear(owner, id, false, 0);
+        if (r == SceneResult::ok) scene_bridge_sync(owner, id);
+        return result(r, "scene_clear");
+    }
     std::string text;
     if (!is_string(value) || !text_of(value, text) || !color_of(text.c_str(), color)) return error(api->ExcValueError, color_message);
     SceneStore& store = scene_store();
-    return result(which == 0 ? store.set_ambient(owner, id, color) : which == 1 ? store.set_clear(owner, id, true, color) : store.set_tint(owner, id, color),
-                  "scene color");
+    const SceneResult r = which == 0 ? store.set_ambient(owner, id, color) : which == 1 ? store.set_clear(owner, id, true, color) : store.set_tint(owner, id, color);
+    if (r == SceneResult::ok) scene_bridge_sync(owner, id);
+    return result(r, "scene color");
 }
 py::Object* m_scene_ambient(py::Object*, py::Object* args) { return color_setter(args, "sO:scene_ambient", 0); }
 py::Object* m_scene_clear(py::Object*, py::Object* args) { return color_setter(args, "sO:scene_clear", 1); }
@@ -360,6 +379,7 @@ py::Object* m_scene_cycle(py::Object*, py::Object* args) {
         const SceneResult r = scene_store().set_cycle(owner, id, object_id, cycle);
         if (r == SceneResult::invalid) return error(api->ExcValueError, "scene_cycle: the cycle is 0 to 1");
         if (r != SceneResult::ok) return none();
+        scene_bridge_sync(owner, id);
     }
     const SceneObject* o = scene_store().object(owner, id, object_id);
     return o ? api->FloatFromDouble(o->cycle) : none();
@@ -427,7 +447,9 @@ py::Object* m_scene_visible(py::Object*, py::Object* args) {
     int on = 1;
     const char* object_id = nullptr;
     if (!api->ArgParseTuple(args, "si|z:scene_visible", &id, &on, &object_id)) return nullptr;
-    return result(scene_store().set_visible(owner, id, object_id, on != 0), "scene_visible");
+    const SceneResult r = scene_store().set_visible(owner, id, object_id, on != 0);
+    if (r == SceneResult::ok) scene_bridge_sync(owner, id);
+    return result(r, "scene_visible");
 }
 
 py::Object* m_scene_remove(py::Object*, py::Object* args) {

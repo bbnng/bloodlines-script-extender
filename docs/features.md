@@ -61,10 +61,13 @@ Everything BLSE gives mods, by area. How to use each part: [Python mods](python/
 ## Interface
 
 - **On-screen text** – messages in the middle or top of the screen, or in the console.
-- **HUD overlay** – text, boxes, images, shapes, clickable elements and text fields drawn over the game, optionally also over its menus, with your own fonts.
+- **HUD overlay** – text, boxes, images, shapes, clickable elements and text fields drawn over the game, optionally also over its menus, with your own fonts. Layers, clipping, rounded corners, gradients, wrapped text and image files give whole interfaces what they need.
 - **Effects** – the game's particle effects at a place, on a character's bones or on the screen, kept by BLSE across levels and loads, and full-screen overlays drawn like the Disciplines' looks (a red tint, a shimmer, a blur) under the HUD. [Effects](python/effects.md)
 - **3D scenes** – game models drawn in a HUD rectangle with their own camera, lights and animations, over the world and without lag: lockpicking screens, item and character previews. A scene can also be lit like a spot in the world. [3D scenes](python/scenes.md)
-- **Hiding the game's HUD** – for full-screen interfaces, photo modes and cut scenes: the game's HUD and subtitles go at once and come back when no mod needs them hidden any more. [Hiding the game's HUD](python/interface.md#hiding-the-games-hud)
+- **Hiding the game's HUD** – for full-screen interfaces, photo modes and cut scenes: the game's HUD and subtitles go at once and come back when no mod needs them hidden any more. Single parts (health, ammunition, the dialogue box, the shop, ...) can be hidden on their own. [Hiding the game's HUD](python/interface.md#hiding-the-games-hud)
+- **Replacing the game's HUD** – read what the game's own HUD shows (weapon list, ammunition, selected Discipline, dialogue box, subtitles, shop and containers, stealth) and draw it your own way.
+- **Main menu and loading screens** – your own picture behind the main menu, the Esc menu and the loading screens, and the loading progress in percent.
+- **Computer terminals** – read and change what is typed on the game's computers and keypads. [Computer terminals](python/screens.md#computer-terminals-08)
 - **The game's own screens** – read, restyle and add to the game's panels: labels, buttons, images, text fields, checkboxes, sliders, drop-downs, progress bars and scrolling lists.
 - **Windows and replaced screens** – a mod can open its own windows, or keep a game screen from opening and show its own.
 - **Button sounds** – give any button of the game's menus its own hover, press and click sounds.
@@ -84,7 +87,7 @@ Everything BLSE gives mods, by area. How to use each part: [Python mods](python/
 
 - **Crash reports** – the game's own crash log gets a BLSE section saying which mod was running, and crashes the game does not report get a BLSE log with a minidump. Both say what the registers and the stack point to.
 - **Plugin isolation** – a plugin that crashes inside BLSE's code is disabled instead of taking the game down.
-- **Memory Limit Expansion's split mode** – BLSE runs in both of its processes and links them, bridging appearance, player scale, particle effects, screen overlays, camera, sounds, game speed, hiding the game's HUD, character creation, item changes, new item classes, window events and typed commands automatically (0.7.2), so most single-player mods work as they are; mods whose HUD or menu shows world data send messages between the two copies ([Two game processes](python/process-split.md)).
+- **Memory Limit Expansion's split mode** – BLSE runs in both of its processes and links them, bridging appearance, player scale, particle effects, screen overlays, camera, sounds, game speed, hiding the game's HUD, character creation, item changes, new item classes, window events and typed commands automatically. Python mods run once, and their HUD, menus and 3D scenes are passed to the game window, so most mods work as they are ([Two game processes](python/process-split.md)).
 - **Build identification** – BLSE checks the game's files before touching its code, and each feature that needs the game's code checks it again before it hooks.
 - **Light when unused** – the bigger features install their hooks only when a mod first uses them, and the rest do no more than a quick check, so BLSE with no mods costs the game almost nothing.
 - **Leak check** – the console command `blse_debug` shows the game's memory and what BLSE holds, to compare across loads.

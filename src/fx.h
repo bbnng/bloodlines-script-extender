@@ -12,10 +12,10 @@
 //   screen  on the screen (centre, border, bottom and sides, random): the player's own
 //           PlayHUDParticle input makes a server env_particle on the view model, drawn by the game's
 //           view-model pass under the HUD. Kept by BLSE across level changes and loads (made again
-//           at each level start; the game neither keeps nor restores these, in-game result
-//           2026-11-17), switched off in saves.
-// Client-side emitters come from client.dll's own pool (128 slots, the `particle` command's and the
-// flamethrower's creator); BLSE uses at most 64 of them.
+//           at each level start; the game neither keeps nor restores these), switched off in saves.
+// Client-side emitters come from client.dll's pool (128 vanilla slots, expanded by BLSE to 640
+// slots by adding 512 overflow slots); BLSE uses at most 512 of them (64 if pool expansion falls
+// back to the vanilla 128-slot pool on an unexpected build).
 //
 // FxManager holds the records and decides what happens when; FxBackend does the game work (fx.cpp
 // has the game backend). Main thread only.
@@ -34,8 +34,12 @@ enum class FxAttach { origin = 0, bone = 1, attachment = 2, hitbox = 3, tree = 4
 // random (16, ScreenRandom).
 enum class FxScreen { center = 0, border = 1, bottom = 2, random = 3 };
 
-constexpr int max_fx_client = 64;   // world and entity effects, all owners (client.dll's pool has 128)
-constexpr int max_fx_screen = 16;   // screen effects, all owners
+constexpr int vanilla_fx_pool_size = 128;   // client.dll's hardcoded C_EnvParticle* array (0x104A1D10)
+constexpr int extra_fx_pool_size = 512;     // BLSE's overflow C_EnvParticle* slots
+constexpr int expanded_fx_pool_size = vanilla_fx_pool_size + extra_fx_pool_size; // 640 total slots
+constexpr int vanilla_max_fx_client = 64;   // fallback BLSE cap when pool expansion is not active
+constexpr int max_fx_client = 512;          // world and entity effects, all owners (leaves 128 slots for vanilla)
+constexpr int max_fx_screen = 16;           // screen effects, all owners
 constexpr float max_fx_life = 3600.0f;
 constexpr float fx_pending_limit = 2.0f; // seconds a world/entity effect may wait to be made
 constexpr float fx_fade_time = 2.0f;     // a stopped screen effect is removed this long after TurnOff
@@ -86,6 +90,7 @@ struct FxRecord {
     // Backend data.
     void* emitter = nullptr;            // client: the C_EnvParticle
     std::uint32_t client_handle = 0;    // client: its client entity handle (checked before every use)
+    int pool_slot = -1;                 // client: cached slot index in ClientParticlePool (O(1) alive check)
     std::uint32_t server_handle = 0;    // screen: the env_particle's handle; entity: the entity's (this level only)
     std::uint32_t serial = 0;           // screen: the number in its targetname ("blse_fx_<serial>")
     bool from_link = false;             // 0.7.2: received from the world process over the split link
@@ -127,6 +132,61 @@ public:
     virtual int clear_leftovers() = 0;                    // kills every "blse_fx_*" entity; how many
     virtual void switch_screen(FxRecord& r, bool on) = 0; // before a save (off) and after it (on)
     virtual bool entity_dead(const FxRecord&) { return false; } // entity places: health 0 or not alive
+    virtual int max_client_effects() const { return max_fx_client; } // 512 expanded, 64 fallback
+};
+
+// Manages client.dll's 128-slot vanilla C_EnvParticle* pool plus BLSE's 512-slot overflow pool
+// (640 slots total when expanded; 128 slots in fallback mode). Pure logic tested offline in fx_test.
+class ClientParticlePool {
+public:
+    using ReadSlotFn = void* (*)(void* const* slot);
+    using WriteSlotFn = bool (*)(void** slot, void* value);
+
+    void attach(void** vanilla, bool expanded);
+    void detach();
+    void reset_extra();
+
+    bool attached() const { return vanilla_ != nullptr; }
+    bool expanded() const { return expanded_; }
+    int capacity() const { return expanded_ ? expanded_fx_pool_size : vanilla_fx_pool_size; }
+    int headroom() const { return expanded_ ? 16 : 8; }
+    int max_blse_effects() const { return expanded_ ? max_fx_client : vanilla_max_fx_client; }
+    int extra_used() const { return extra_used_; }
+    int last_allocated_slot() const { return last_allocated_slot_; }
+
+    void* at(int slot, ReadSlotFn read_slot = nullptr) const;
+    int find_free_slot(ReadSlotFn read_slot = nullptr) const;
+    bool store_slot(int slot, void* obj, WriteSlotFn write_slot = nullptr);
+    int slot_of(const void* emitter, ReadSlotFn read_slot = nullptr) const;
+    bool contains(const void* emitter, int slot_hint, ReadSlotFn read_slot = nullptr) const;
+    int used_count(ReadSlotFn read_slot = nullptr) const;
+
+    template <typename IsDeadFn, typename FreeFn>
+    int sweep_extra(IsDeadFn&& is_dead, FreeFn&& free_entry) {
+        if (!expanded_ || extra_used_ <= 0) return 0;
+        int swept = 0;
+        for (int i = 0; i < extra_fx_pool_size; ++i) {
+            void* obj = extra_[i];
+            if (!obj || !is_dead(obj)) continue;
+            free_entry(extra_[i]);
+            extra_[i] = nullptr;
+            if (extra_used_ > 0) --extra_used_;
+            next_extra_hint_ = i;
+            ++swept;
+        }
+        return swept;
+    }
+
+private:
+    static void* read_slot_ptr(void* const* slot, ReadSlotFn read_slot);
+    static bool write_slot_ptr(void** slot, void* value, WriteSlotFn write_slot);
+
+    void** vanilla_ = nullptr;
+    void* extra_[extra_fx_pool_size] = {};
+    int extra_used_ = 0;
+    int next_extra_hint_ = 0;
+    int last_allocated_slot_ = -1;
+    bool expanded_ = false;
 };
 
 struct FxStateInfo {

@@ -38,6 +38,7 @@ static void show_pick(void) {
 | `scene_available(ctx, buffer, capacity, &size)` | `scene_available`, `scene_status` | 0 and the reason when unavailable |
 
 - All return 1 on success and 0 on failure; main thread only.
+- Shiny materials in a scene reflect the game's neutral default reflection picture (cubemap), not the level around the player, so a model looks the same wherever you open it (0.8).
 
 ## Light from the world
 

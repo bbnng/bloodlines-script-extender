@@ -33,6 +33,9 @@ std::string pending_load;    // the save being loaded, until it is restored or f
 bool targets_available = false;
 int last_stealth = -1;
 constexpr std::size_t stealth_field = 0x58; // CPlayerLocalData::m_tgtStealthInfo
+// CPlayerLocalData::m_bDucked (bool): the player is crouched. Offset from the DT_Local send table
+// ("m_bDucked", 0x9d); vampire.dll's own code reads it as player + 0x1edd.
+constexpr std::size_t ducked_field = 0x9d;
 // The last reported target of each kind (look, using, discipline): handle, or none.
 struct LastTarget { std::uint32_t handle = 0xFFFFFFFFu; bool valid = false; };
 LastTarget last_targets[3];
@@ -190,9 +193,11 @@ SaveLoadResult install_saveload(const char* profile, MessageBus& message_bus, DW
     return {true, "save, load and deleted-save events, player targets"};
 }
 
-bool player_target(TargetKind kind, TargetInfo& out) {
-    if (!targets_available || !world_level_running()) return false;
-    const void* player = entity_by_index(1);
+namespace {
+bool resolve_target_entity(TargetKind kind, const void* player, const void*& out_entity, int& out_index, std::uint32_t& out_handle) {
+    out_entity = nullptr;
+    out_index = 0;
+    out_handle = 0xFFFFFFFFu;
     if (!player) return false;
     const void* e = nullptr;
     int index = 0;
@@ -200,7 +205,8 @@ bool player_target(TargetKind kind, TargetInfo& out) {
         if (!find_picker || GetCurrentThreadId() != main_thread) return false;
         e = call_find_picker(player);
         if (!e || e == player) return false;
-        index = static_cast<int>(entity_handle(e) & 0x1fff);
+        out_handle = entity_handle(e);
+        index = static_cast<int>(out_handle & 0x1fff);
         // Not the world itself (walls, and static props, which are part of it), nor an entity BLSE cannot name.
         if (index <= 1 || entity_by_index(index) != e) return false;
     } else {
@@ -208,11 +214,25 @@ bool player_target(TargetKind kind, TargetInfo& out) {
         if (index <= 1 || index >= max_entities) return false; // 0 none/world, 1 the player
         e = entity_by_index(index);
         if (!e) return false;
+        out_handle = entity_handle(e);
     }
+    out_entity = e;
+    out_index = index;
+    return true;
+}
+}
+
+bool player_target(TargetKind kind, TargetInfo& out) {
+    if (!targets_available || !world_level_running()) return false;
+    const void* player = entity_by_index(1);
+    const void* e = nullptr;
+    int index = 0;
+    std::uint32_t handle = 0xFFFFFFFFu;
+    if (!resolve_target_entity(kind, player, e, index, handle)) return false;
     out.index = index;
     out.classname = entity_classname(e);
     out.name = entity_name(e);
-    out.handle = entity_handle(e);
+    out.handle = handle;
     return !out.classname.empty();
 }
 
@@ -235,23 +255,64 @@ int player_stealth() {
     return v < 0 ? -1 : v;
 }
 
+int player_crouched() {
+    if (!targets_available || !world_level_running()) return -1;
+    const void* player = entity_by_index(1);
+    if (!player) return -1;
+    __try {
+        return *(static_cast<const volatile unsigned char*>(player) + local_data + ducked_field) ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
 void saveload_tick() {
-    if (!targets_available || GetCurrentThreadId() != main_thread || !world_level_running()) return;
-    // The stealth level (not the meter, which changes constantly): published when it changes.
-    const int stealth = player_stealth();
-    const int level = stealth < 0 ? -1 : stealth >> 8;
-    if (level >= 0 && last_stealth < 0) last_stealth = level; // the level's first reading: no change
-    else if (level >= 0 && level != last_stealth) {
-        char text[48];
-        const int n = sprintf_s(text, "%d%c%d%c%d", last_stealth, 0, level, 0, stealth & 0xFF);
-        last_stealth = level;
-        if (n > 0) publish(BLSE_MSG_STEALTH_CHANGED, std::string(text, static_cast<std::size_t>(n)));
+    if (!targets_available || !bus || GetCurrentThreadId() != main_thread || !world_level_running()) return;
+    // Only poll stealth / targets (especially FindPickerEntity's 3D raycast) when a mod actually subscribes.
+    const bool watch_stealth = bus->subscriber_count(BLSE_MSG_STEALTH_CHANGED) > 0;
+    bool watch_target[3] = {
+        bus->subscriber_count(target_topics[0]) > 0,
+        bus->subscriber_count(target_topics[1]) > 0,
+        bus->subscriber_count(target_topics[2]) > 0,
+    };
+    if (!watch_stealth) last_stealth = -1;
+    for (int k = 0; k < 3; ++k) if (!watch_target[k]) last_targets[k] = LastTarget();
+    if (!watch_stealth && !watch_target[0] && !watch_target[1] && !watch_target[2]) return;
+
+    const void* player = entity_by_index(1);
+    if (!player) return;
+
+    if (watch_stealth) {
+        // The stealth level (not the meter, which changes constantly): published when it changes.
+        const int raw = read_raw(player, stealth_field);
+        const int stealth = raw < 0 ? -1 : raw;
+        const int level = stealth < 0 ? -1 : stealth >> 8;
+        if (level >= 0 && last_stealth < 0) last_stealth = level; // the level's first reading: no change
+        else if (level >= 0 && level != last_stealth) {
+            char text[48];
+            const int n = sprintf_s(text, "%d%c%d%c%d", last_stealth, 0, level, 0, stealth & 0xFF);
+            last_stealth = level;
+            if (n > 0) publish(BLSE_MSG_STEALTH_CHANGED, std::string(text, static_cast<std::size_t>(n)));
+        }
     }
     for (int k = 0; k < 3; ++k) {
-        TargetInfo t;
-        const bool valid = player_target(static_cast<TargetKind>(k), t);
-        const std::uint32_t handle = valid ? t.handle : 0xFFFFFFFFu;
+        if (!watch_target[k]) continue;
+        const void* e = nullptr;
+        int index = 0;
+        std::uint32_t handle = 0xFFFFFFFFu;
+        bool valid = resolve_target_entity(static_cast<TargetKind>(k), player, e, index, handle);
+        if (!valid) handle = 0xFFFFFFFFu;
+        // Skip string reads and allocations on every steady frame where the target handle hasn't changed.
         if (valid == last_targets[k].valid && handle == last_targets[k].handle) continue;
+        TargetInfo t;
+        if (valid) {
+            t.index = index;
+            t.classname = entity_classname(e);
+            t.name = entity_name(e);
+            t.handle = handle;
+            if (t.classname.empty()) { valid = false; handle = 0xFFFFFFFFu; }
+            if (valid == last_targets[k].valid && handle == last_targets[k].handle) continue;
+        }
         last_targets[k].valid = valid;
         last_targets[k].handle = handle;
         publish(target_topics[k], valid ? target_payload(t) : std::string("\0\0", 2));

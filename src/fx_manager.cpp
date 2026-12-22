@@ -183,7 +183,8 @@ FxResult FxManager::start(Owner owner, const char* id, const char* definition, c
     FxRecord* old = find(owner, id);
     // Limits count the effect being replaced as gone.
     const std::size_t same_kind = count(place.kind) - (old && (old->place.kind == FxPlaceKind::screen) == screen ? 1 : 0);
-    if (same_kind >= static_cast<std::size_t>(screen ? max_fx_screen : max_fx_client)) return FxResult::full;
+    const int limit = screen ? max_fx_screen : backend_.max_client_effects();
+    if (same_kind >= static_cast<std::size_t>(limit)) return FxResult::full;
     if (ready) {
         const FxResult d = backend_.check_definition(definition);
         if (d != FxResult::ok) return d;
@@ -233,7 +234,8 @@ FxResult FxManager::start_from_link(Owner owner, const char* id, const char* def
         }
     }
     const std::size_t same_kind = count(place.kind) - (old && (old->place.kind == FxPlaceKind::screen) == screen ? 1 : 0);
-    if (same_kind >= static_cast<std::size_t>(screen ? max_fx_screen : max_fx_client)) return FxResult::full;
+    const int limit = screen ? max_fx_screen : backend_.max_client_effects();
+    if (same_kind >= static_cast<std::size_t>(limit)) return FxResult::full;
     if (ready) {
         const FxResult d = backend_.check_definition(definition);
         if (d != FxResult::ok) return d;
@@ -454,7 +456,7 @@ void FxManager::level_ended() {
         r.screen_tries = 0;
         r.emitter = nullptr;
     }
-    dying_.clear(); // entity numbers never cross a level change or a load (in-game result 2026-11-17)
+    dying_.clear(); // entity numbers never cross a level change or a load
     level_start_pending_ = true;
     saved_off_ = false;
 }
@@ -517,10 +519,11 @@ OverlayResult ScreenOverlayList::set(const ScreenOverlay& o, bool* material_chan
         if (material_changed) *material_changed = changed;
         void* handle = e->handle;
         void* module = e->handle_module;
+        const bool pure_blur = e->pure_blur;
         const std::uint64_t made = e->made;
         *e = o;
         e->made = made;
-        if (!changed) { e->handle = handle; e->handle_module = module; }
+        if (!changed) { e->handle = handle; e->handle_module = module; e->pure_blur = pure_blur; }
         return OverlayResult::ok;
     }
     if (list_.size() >= static_cast<std::size_t>(max_screen_overlays)) return OverlayResult::full;
@@ -583,5 +586,97 @@ std::vector<const ScreenOverlay*> ScreenOverlayList::drawing_order() const {
         return a->order != b->order ? a->order < b->order : a->made < b->made;
     });
     return out;
+}
+
+// ---------------------------------------------------------------- client particle pool (fx.h)
+void* ClientParticlePool::read_slot_ptr(void* const* slot, ReadSlotFn read_slot) {
+    return read_slot ? read_slot(slot) : *slot;
+}
+
+bool ClientParticlePool::write_slot_ptr(void** slot, void* value, WriteSlotFn write_slot) {
+    if (write_slot) return write_slot(slot, value);
+    *slot = value;
+    return true;
+}
+
+void ClientParticlePool::attach(void** vanilla, bool expanded) {
+    vanilla_ = vanilla;
+    expanded_ = expanded && vanilla != nullptr;
+    reset_extra();
+}
+
+void ClientParticlePool::detach() {
+    vanilla_ = nullptr;
+    expanded_ = false;
+    reset_extra();
+}
+
+void ClientParticlePool::reset_extra() {
+    std::memset(extra_, 0, sizeof(extra_));
+    extra_used_ = 0;
+    next_extra_hint_ = 0;
+    last_allocated_slot_ = -1;
+}
+
+void* ClientParticlePool::at(int slot, ReadSlotFn read_slot) const {
+    if (slot < 0) return nullptr;
+    if (slot < vanilla_fx_pool_size) return vanilla_ ? read_slot_ptr(vanilla_ + slot, read_slot) : nullptr;
+    const int extra_i = slot - vanilla_fx_pool_size;
+    if (expanded_ && extra_i < extra_fx_pool_size) return extra_[extra_i];
+    return nullptr;
+}
+
+int ClientParticlePool::find_free_slot(ReadSlotFn read_slot) const {
+    if (!vanilla_) return -1;
+    for (int i = 0; i < vanilla_fx_pool_size; ++i)
+        if (!read_slot_ptr(vanilla_ + i, read_slot)) return i;
+    if (!expanded_ || extra_used_ >= extra_fx_pool_size) return -1;
+    for (int step = 0; step < extra_fx_pool_size; ++step) {
+        const int idx = (next_extra_hint_ + step) % extra_fx_pool_size;
+        if (!extra_[idx]) return vanilla_fx_pool_size + idx;
+    }
+    return -1;
+}
+
+bool ClientParticlePool::store_slot(int slot, void* obj, WriteSlotFn write_slot) {
+    if (!vanilla_ || slot < 0) return false;
+    if (slot < vanilla_fx_pool_size) {
+        if (!write_slot_ptr(vanilla_ + slot, obj, write_slot)) return false;
+        last_allocated_slot_ = obj ? slot : -1;
+        return true;
+    }
+    const int extra_i = slot - vanilla_fx_pool_size;
+    if (!expanded_ || extra_i >= extra_fx_pool_size) return false;
+    const bool was_used = extra_[extra_i] != nullptr;
+    const bool now_used = obj != nullptr;
+    extra_[extra_i] = obj;
+    if (!was_used && now_used) ++extra_used_;
+    else if (was_used && !now_used && extra_used_ > 0) --extra_used_;
+    next_extra_hint_ = now_used ? ((extra_i + 1) % extra_fx_pool_size) : extra_i;
+    last_allocated_slot_ = now_used ? slot : -1;
+    return true;
+}
+
+int ClientParticlePool::slot_of(const void* emitter, ReadSlotFn read_slot) const {
+    if (!emitter || !vanilla_) return -1;
+    if (last_allocated_slot_ >= 0 && at(last_allocated_slot_, read_slot) == emitter) return last_allocated_slot_;
+    const int cap = capacity();
+    for (int i = 0; i < cap; ++i)
+        if (at(i, read_slot) == emitter) return i;
+    return -1;
+}
+
+bool ClientParticlePool::contains(const void* emitter, int slot_hint, ReadSlotFn read_slot) const {
+    if (!emitter || !vanilla_) return false;
+    if (slot_hint >= 0 && slot_hint < capacity()) return at(slot_hint, read_slot) == emitter;
+    return slot_of(emitter, read_slot) >= 0;
+}
+
+int ClientParticlePool::used_count(ReadSlotFn read_slot) const {
+    if (!vanilla_) return 0;
+    int used = extra_used_;
+    for (int i = 0; i < vanilla_fx_pool_size; ++i)
+        if (read_slot_ptr(vanilla_ + i, read_slot)) ++used;
+    return used;
 }
 }

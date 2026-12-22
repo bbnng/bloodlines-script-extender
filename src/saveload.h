@@ -36,6 +36,8 @@ std::string target_payload(const TargetInfo& t);
 // where level is 0 unseen (green), 1 noticed (yellow), 2 detected (red / "!") and meter the
 // percentage the HUD shows. -1 outside a level.
 int player_stealth();
+// 1 while the player is crouched (m_Local +0x9d m_bDucked, 0.8), 0 standing, -1 outside a level.
+int player_crouched();
 // At every game frame: publishes blse.look_target_changed when the crosshair target changes,
 // blse.using_changed / blse.discipline_target_changed (b0.5.34) when those do, and
 // blse.stealth_changed when the stealth indicator does.

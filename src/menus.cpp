@@ -1,5 +1,8 @@
 #include "patch_registry.h"
 #include "menus.h"
+#include "barter_hud.h"
+#include "menu_contents.h"
+#include "python_module.h"
 #include "split_bridge.h"
 #include "split_link.h"
 #include "blse_api.h"
@@ -35,6 +38,7 @@ const Screen screens[] = {
     {"VMapScreenUI", "map"}, {"VHotkeysUI", "hotkeys"}, {"VCharWizardUI", "character_creation"}, {"CHudDialog", "dialog"},
     {"CLoadGameDialog", "load_game"}, {"CSaveGameDialog", "save_game"}, {"COptionsDialog", "options"},
     {"CNewGameDialog", "new_game"}, {"CGameConsoleDialog", "console"}, {"CLoadingDialog", "loading"}, {"CLoadingDiscPanel", "loading"}, {"CHelpDialog", "help"},
+    {"CConfirmDialog", "confirm"}, {"CNotifyDialog", "notice"}, // 0.8: "Are you sure?" and message boxes
 };
 
 MessageBus* bus = nullptr;
@@ -120,6 +124,24 @@ bool blocked(const char* name) {
     return false;
 }
 
+bool menus_split_wired = false;
+std::vector<std::string>& mirrored_open_screens() { static std::vector<std::string> v; return v; }
+
+enum : std::uint8_t {
+    menus_op_block = 1,
+    menus_op_unblock_owner = 2,
+    menus_op_open_screens = 3,
+};
+
+void sync_open_screens_to_world() {
+    if (split_role() != split_screen || !split_linked()) return;
+    LinkWriter w;
+    w.u8(menus_op_open_screens);
+    w.u16(static_cast<std::uint16_t>(open_count));
+    for (int i = 0; i < open_count; ++i) w.str(open_panels[i].name);
+    split_bridge_send("menus", w);
+}
+
 // Tracked always (the HUD overlay asks which screens are open); published only when subscribed.
 bool subscribed() {
     return bus->subscriber_count(BLSE_MSG_MENU_OPENED) || bus->subscriber_count(BLSE_MSG_MENU_CLOSED) ||
@@ -129,9 +151,21 @@ bool subscribed() {
 void note_shown(void* self, unsigned vpanel);
 void __fastcall hook_set_visible(void* self, void* edx, unsigned vpanel, bool state) {
     const bool watch = bus && vpanel && GetCurrentThreadId() == main_thread;
-    const bool was = watch && visible(self, vpanel);
+    if (!watch) {
+        original_set_visible(self, edx, vpanel, state);
+        return;
+    }
+    // Hiding a panel that is not tracked as an open screen is a no-op: skip visible() SEH/vcall.
+    if (!state) {
+        const int at_before = find_open(vpanel);
+        if (at_before < 0) {
+            original_set_visible(self, edx, vpanel, false);
+            return;
+        }
+    }
+    const bool was = visible(self, vpanel);
     original_set_visible(self, edx, vpanel, state);
-    if (!watch || was == state) return;
+    if (was == state) return;
     try {
         if (!state) {
             const int at = find_open(vpanel);
@@ -147,6 +181,9 @@ void __fastcall hook_set_visible(void* self, void* edx, unsigned vpanel, bool st
                 if (child_count < 64) children[child_count++] = open_panels[i];
                 open_panels[i] = open_panels[--open_count];
             }
+            sync_open_screens_to_world();
+            for (int i = 0; i < child_count; ++i) menu_contents_bridge_screen_closed(children[i].name);
+            menu_contents_bridge_screen_closed(closed.name);
             if (subscribed()) for (int i = 0; i < child_count; ++i) publish(BLSE_MSG_MENU_CLOSED, children[i].cls, children[i].name);
             if (subscribed()) publish(BLSE_MSG_MENU_CLOSED, closed.cls, closed.name);
             return;
@@ -180,6 +217,11 @@ void note_shown(void* self, unsigned vpanel) {
         Open o = {vpanel, {}, name};
         strncpy_s(o.cls, cls.c_str(), _TRUNCATE);
         open_panels[at] = o;
+        // 0.8: if VBarterUI just opened in Shop/Loot mode, move VBarterUI & VItemInfoUI offscreen
+        // synchronously before VGUI paints even a single frame (zero 1-frame vanilla flash).
+        if (std::strcmp(name, "inventory") == 0) barter_hud_tick();
+        sync_open_screens_to_world();
+        menu_contents_bridge_sync_screen(name);
         // Delivered right away (VGUI code, not game logic); inside game internals Python gets it at
         // the next safe point as usual.
         if (subscribed()) publish(BLSE_MSG_MENU_OPENED, o.cls, name);
@@ -228,12 +270,22 @@ const char* screen_name(const std::string& class_name) {
 }
 
 bool screen_open(bool (*filter)(const char* name)) {
+    if (split_role() == split_world) {
+        for (const auto& name : mirrored_open_screens()) if (!filter || filter(name.c_str())) return true;
+        return false;
+    }
     for (int i = 0; i < open_count; ++i) if (!filter || filter(open_panels[i].name)) return true;
     return false;
 }
 
 void* vgui_panels() { return panel_iface; }
 MessageBus* menu_bus() { return bus; }
+
+void* open_screen_object(const char* name) {
+    const unsigned vpanel = open_screen_panel(name);
+    if (!vpanel || !panel_iface || !client_of || test_screen) return nullptr;
+    return panel_object(panel_iface, vpanel);
+}
 
 unsigned open_screen_panel(const char* name) {
     if (!name) return 0;
@@ -243,6 +295,7 @@ unsigned open_screen_panel(const char* name) {
 }
 
 std::vector<std::string> open_screen_names() {
+    if (split_role() == split_world) return mirrored_open_screens();
     std::vector<std::string> out;
     for (int i = 0; i < open_count; ++i) out.push_back(open_panels[i].name);
     return out;
@@ -318,7 +371,7 @@ bool blockable_screen(const char* name) {
     return false;
 }
 
-bool menu_key_blocked(const char* key_name, const char* binding) {
+bool menu_key_blocked(const char* key_name, const char* binding, bool announce) {
     if (blocks().empty()) return false;
     std::string command = binding ? binding : "";
     const std::size_t space = command.find_first_of(" ;");
@@ -328,7 +381,7 @@ bool menu_key_blocked(const char* key_name, const char* binding) {
         bool match = !s.commands[0] && key_name && !_stricmp(key_name, "ESCAPE");
         for (const char* c : s.commands) match = match || (c && !command.empty() && !_stricmp(c, command.c_str()));
         if (!match) continue;
-        if (bus && (bus->subscriber_count(BLSE_MSG_MENU_BLOCKED) || split_wanted(BLSE_MSG_MENU_BLOCKED))) {
+        if (announce && bus && (bus->subscriber_count(BLSE_MSG_MENU_BLOCKED) || split_wanted(BLSE_MSG_MENU_BLOCKED))) {
             try { publish(BLSE_MSG_MENU_BLOCKED, s.cls, s.name); } catch (...) {}
         }
         return true;
@@ -337,24 +390,48 @@ bool menu_key_blocked(const char* key_name, const char* binding) {
 }
 
 bool menu_block(Owner owner, const char* name, bool block) {
-    if (split_refuse_window_feature("menus", "this is the world process of the split; menus live in the game window's process")) return false;
+    if (owner != python_owner &&
+        split_refuse_window_feature("menus", "this is the world process of the split; menus live in the game window's process"))
+        return false;
     if (!blockable_screen(name)) return false;
     auto& v = blocks();
+    bool changed = false;
     for (auto it = v.begin(); it != v.end(); ++it) {
         if (it->first != owner || it->second != name) continue;
-        if (!block) v.erase(it);
+        if (!block) { v.erase(it); changed = true; }
+        if (changed && split_role() == split_world && owner == python_owner && split_linked()) {
+            LinkWriter w;
+            w.u8(menus_op_block);
+            w.str(name);
+            w.u8(0u);
+            split_bridge_send("menus", w);
+        }
         return true;
     }
     if (block) {
         try { v.push_back({owner, name}); } catch (...) { return false; }
+        if (split_role() == split_world && owner == python_owner && split_linked()) {
+            LinkWriter w;
+            w.u8(menus_op_block);
+            w.str(name);
+            w.u8(1u);
+            split_bridge_send("menus", w);
+        }
     }
     return true;
 }
 
 void menu_unblock_owner(Owner owner) {
     auto& v = blocks();
-    for (std::size_t k = v.size(); k-- > 0;)
-        if (v[k].first == owner) v.erase(v.begin() + static_cast<std::ptrdiff_t>(k));
+    bool had = false;
+    for (std::size_t k = v.size(); k-- > 0;) {
+        if (v[k].first == owner) { v.erase(v.begin() + static_cast<std::ptrdiff_t>(k)); had = true; }
+    }
+    if (had && split_role() == split_world && owner == python_owner && split_linked()) {
+        LinkWriter w;
+        w.u8(menus_op_unblock_owner);
+        split_bridge_send("menus", w);
+    }
 }
 
 std::vector<std::string> blocked_screens() {
@@ -373,10 +450,105 @@ void set_menu_test_panels(void* panels, unsigned (*screen)(const char*), unsigne
     main_thread = thread;
 }
 
+void set_virtual_screen_open(const char* cls, const char* name, bool open) {
+    if (!cls || !*cls || !name || !*name) return;
+    if (main_thread && GetCurrentThreadId() != main_thread) return;
+    int at = -1;
+    for (int i = 0; i < open_count; ++i) {
+        if (open_panels[i].vpanel == 0 && !std::strcmp(open_panels[i].name, name)) { at = i; break; }
+    }
+    if (open) {
+        if (at >= 0) return;
+        if (open_count >= 64) return;
+        Open o = {0, {}, name};
+        strncpy_s(o.cls, cls, _TRUNCATE);
+        open_panels[open_count++] = o;
+        sync_open_screens_to_world();
+        try { if (bus && subscribed()) publish(BLSE_MSG_MENU_OPENED, o.cls, o.name); } catch (...) {}
+    } else {
+        if (at < 0) return;
+        const Open closed = open_panels[at];
+        open_panels[at] = open_panels[--open_count];
+        sync_open_screens_to_world();
+        try { if (bus && subscribed()) publish(BLSE_MSG_MENU_CLOSED, closed.cls, closed.name); } catch (...) {}
+    }
+}
+
 void reset_menu_state() {
     known_count = 0;
     open_count = 0;
     panel_iface = nullptr; // vgui2.dll is loaded again (at another address); install sets it again
+    mirrored_open_screens().clear();
+    sync_open_screens_to_world();
+}
+
+namespace {
+void send_menus_blocks_snapshot(bool clear_first) {
+    if (split_role() != split_world || !split_linked()) return;
+    if (clear_first) {
+        LinkWriter wc;
+        wc.u8(menus_op_unblock_owner);
+        split_bridge_send("menus", wc);
+    }
+    for (const auto& b : blocks()) {
+        if (b.first != python_owner) continue;
+        LinkWriter w;
+        w.u8(menus_op_block);
+        w.str(b.second);
+        w.u8(1u);
+        split_bridge_send("menus", w);
+    }
+}
+
+void on_menus_link_msg(LinkReader& r) {
+    const std::uint8_t op = r.u8();
+    if (!r.ok()) return;
+    if (split_role() == split_screen) {
+        if (op == menus_op_block) {
+            const std::string name = r.str();
+            const bool on = r.u8() != 0;
+            if (!r.at_end()) return;
+            menu_block(remote_python_owner, name.c_str(), on);
+        } else if (op == menus_op_unblock_owner) {
+            if (!r.at_end()) return;
+            menu_unblock_owner(remote_python_owner);
+        }
+    } else if (split_role() == split_world) {
+        if (op == menus_op_open_screens) {
+            const std::uint16_t n = r.u16();
+            if (n > 64) return;
+            std::vector<std::string> next;
+            next.reserve(n);
+            for (std::uint16_t i = 0; i < n && r.ok(); ++i) next.push_back(r.str());
+            if (!r.at_end()) return;
+            mirrored_open_screens() = std::move(next);
+        }
+    }
+}
+
+void on_menus_link_up() {
+    if (split_role() == split_world) send_menus_blocks_snapshot(true);
+    else if (split_role() == split_screen) sync_open_screens_to_world();
+}
+
+void on_menus_link_down() {
+    if (split_role() == split_world) mirrored_open_screens().clear();
+}
+
+void on_menus_snapshot() { send_menus_blocks_snapshot(false); }
+
+void on_menus_drop() {
+    if (split_role() == split_screen) menu_unblock_owner(remote_python_owner);
+}
+}
+
+void init_menus_split() {
+    if (menus_split_wired) return;
+    menus_split_wired = true;
+    split_bridge_on("menus", on_menus_link_msg);
+    split_bridge_on_link(on_menus_link_up, on_menus_link_down);
+    split_bridge_snapshot(on_menus_snapshot);
+    split_bridge_on_drop(on_menus_drop);
 }
 
 MenuEventsResult install_menu_events(MessageBus& message_bus, DWORD thread, void (*log)(const char*)) {

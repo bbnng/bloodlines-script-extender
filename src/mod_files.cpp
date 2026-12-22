@@ -93,6 +93,7 @@ struct State {
     unsigned off_thread_notes = 0;
     std::string patched_entities;
     std::set<std::string> served_logged; // paths whose first use by the game was logged (guarded by `lock`)
+    volatile LONG served_full = 0;       // set to 1 once served_logged hits 300 entries (skips lock)
     // console file_trace: every hooked call whose path contains trace_text (lower case, '/')
     volatile LONG trace_on = 0;
     volatile LONG trace_lines = 0;
@@ -446,11 +447,13 @@ const Built* build(State& s, const std::string& key, const ModFileEntry* e) {
 // The name the file system should look up for `name`: a mod's file, a built copy, or null (as is).
 // One normalization and one binary search for every file the game opens; the lock only when
 // scripts or plugins provide files or filters, or the file has merges.
-const char* resolve(const char* name, std::string& scratch) {
+const char* resolve(const char* name, std::string& scratch, bool* in_index = nullptr) {
+    if (in_index) *in_index = false;
     State& s = *st;
     char key[max_game_path + 1];
     if (!name || !normalize_game_path(name, key)) return nullptr;
     const ModFileEntry* e = s.index.find(key);
+    if (in_index) *in_index = (e != nullptr);
     const bool dynamic = s.dynamic != 0;
     if (!e && !dynamic) return nullptr;
     const bool checked = !std::strcmp(key, stats_key); // a mod's stats.txt is checked before it is served (stats_file_problem)
@@ -476,11 +479,14 @@ void learn(void* fs) { if (!st->fs_object) st->fs_object = fs; }
 // once per path and run, at most 300 lines), so a mod author sees what the game really read.
 void note_served(const char* name, const char* options, const char* target, bool opened) {
     State& s = *st;
+    if (s.served_full) return;
     char key[max_game_path + 1];
     if (!name || !normalize_game_path(name, key) || !s.index.find(key)) return;
     {
         Lock lock(s);
-        if (s.served_logged.size() >= 300 || !s.served_logged.insert(key).second) return;
+        if (s.served_logged.size() >= 300) { s.served_full = 1; return; }
+        if (!s.served_logged.insert(key).second) return;
+        if (s.served_logged.size() >= 300) s.served_full = 1;
     }
     if (!target) note("mods: the game opened %s (\"%s\") as it is: not for reading, or no mod file to serve", key, options ? options : "");
     else if (!opened) note("mods: %s: %s could not be opened; the game's own file is used", key, target);
@@ -527,9 +533,10 @@ void* __fastcall hook_open(void* fs, void* edx, const char* name, const char* op
         return w;
     }
     std::string scratch;
-    const char* target = resolve(name, scratch);
+    bool in_index = false;
+    const char* target = resolve(name, scratch, &in_index);
     void* h = target ? orig(fs, edx, target, options, path_id) : nullptr;
-    try { note_served(name, options, target, h != nullptr); } catch (...) {}
+    if (in_index && !st->served_full) try { note_served(name, options, target, h != nullptr); } catch (...) {}
     void* r = h ? h : orig(fs, edx, name, options, path_id);
     try { trace("Open", name, options, h ? target : nullptr, r != nullptr); } catch (...) {}
     return r;
@@ -957,6 +964,7 @@ bool mod_info(const char* folder, std::vector<std::pair<std::string, std::string
         out.push_back({"description", m.description});
         out.push_back({"requires", m.requires_text});
         out.push_back({"requires_blse", m.requires_blse});
+        out.push_back({"split_aware", m.split_aware_text});
     };
     for (std::size_t i = 0; i < s.mods.size(); ++i) {
         if (lower(s.mods[i].name) != want) continue;
@@ -1029,6 +1037,15 @@ std::vector<std::wstring> mod_script_dirs() {
     for (const auto& m : state().mods) {
         const std::wstring dir = m.dir + L"\\blse\\scripts";
         if (is_dir(dir)) out.push_back(dir);
+    }
+    return out;
+}
+
+std::vector<ModScriptDir> mod_script_dir_entries() {
+    std::vector<ModScriptDir> out;
+    for (const auto& m : state().mods) {
+        const std::wstring dir = m.dir + L"\\blse\\scripts";
+        if (is_dir(dir)) out.push_back({dir, m.name, m.manifest.split_aware});
     }
     return out;
 }

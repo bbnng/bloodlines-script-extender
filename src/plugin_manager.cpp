@@ -10,6 +10,8 @@
 #include "npc_ai.h"
 #include "world.h"
 #include "menus.h"
+#include "console_ui.h"
+#include "terminal.h"
 #include "gameplay_events.h"
 #include "input.h"
 #include "saveload.h"
@@ -25,6 +27,7 @@
 #include "menu_contents.h"
 #include "camera_sound.h"
 #include "hud_overlay.h"
+#include "hud_d3d9.h"
 #include "models.h"
 #include "appearance.h"
 #include "translations.h"
@@ -43,6 +46,14 @@
 #include "skill_attempts.h"
 #include "time_scale.h"
 #include "game_hud.h"
+#include "weapon_select.h"
+#include "dialog_hud.h"
+#include "subtitle_hud.h"
+#include "inventory.h"
+#include "sign_hud.h"
+#include "barter_hud.h"
+#include "fx_screen.h"
+#include "screen_backdrop.h"
 #include "split_link.h"
 #include "split_bridge.h"
 #include "log.h"
@@ -183,6 +194,8 @@ const std::vector<PluginManager::Release>& PluginManager::releases() {
          [](PluginManager&, Session& s) { remove_menu_labels(s.owner); }},
         {{"camera view", unload_or_crash, nullptr, game_state},
          [](PluginManager&, Session& s) { clear_camera_view_of(s.owner); }},
+        {{"music over the paused game", unload_or_crash, nullptr, game_state},
+         [](PluginManager&, Session& s) { music_while_paused_remove_owner(s.owner); }},
         {{"particle effects and screen overlays", unload_or_crash, nullptr, game_state},
          [](PluginManager&, Session& s) { fx_remove_owner(s.owner); }},
         {{"skill attempt take-overs (an attempt it holds ends without a result)", unload_or_crash, nullptr, game_state},
@@ -191,6 +204,8 @@ const std::vector<PluginManager::Release>& PluginManager::releases() {
          [](PluginManager&, Session& s) { try { time_scale_remove_owner(s.owner); } catch (...) {} }},
         {{"game HUD hide request (the HUD comes back without it)", unload_or_crash, nullptr, game_state},
          [](PluginManager&, Session& s) { try { game_hud_remove_owner(s.owner); } catch (...) {} }},
+        {{"main menu / loading screen backdrop", unload_or_crash, nullptr, game_state},
+         [](PluginManager&, Session& s) { try { menu_backdrop_remove_owner(s.owner); transition_defer_remove_owner(s.owner); console_ui_remove_owner(s.owner); } catch (...) {} }},
         {{"item data changes", unload_or_crash, nullptr, game_state},
          [](PluginManager&, Session& s) { try { reset_items_of(s.owner); } catch (...) {} }},
         // Only when the DLL is unloaded: these point into it.
@@ -372,6 +387,15 @@ int BLSE_CALL PluginManager::publish(void* ctx, const char* topic, const void* p
     if (!s || reserved_topic(topic) || (size && !payload)) return 0;
     try {
         const std::string copy(size ? static_cast<const char*>(payload) : "", size); // read here, inside the publisher's call
+        if (std::strcmp(topic, "console_ui.overhaul") == 0) {
+            bool on = false;
+            if (!copy.empty()) {
+                const unsigned char b = static_cast<unsigned char>(copy[0]);
+                on = (b == '1' || b == 1);
+            }
+            console_ui_set_overhaul(s->owner, on);
+            return 1;
+        }
         return s->manager->bus_.publish(topic, copy.data(), copy.size()) ? 1 : 0;
     } catch (...) { return 0; }
 }
@@ -603,6 +627,9 @@ bool refuse_world_hud() {
 }
 bool refuse_world_input() {
     return split_refuse_window_feature("input", "this is the world process of the split; input is handled by the game window's process");
+}
+bool refuse_world_menus() {
+    return split_refuse_window_feature("menus", "this is the world process of the split; menus live in the game window's process");
 }
 }
 
@@ -898,7 +925,16 @@ LoadResult PluginManager::load(const std::wstring& path, DWORD* system_error) {
               fx_available,
               take_skill_attempts, skill_info, skill_result, hud_cursor_pointer, time_scale, time_scale_current,
               camera_override_ex, hide_game_hud, game_hud_hidden, split_role, split_linked, split_send,
-              add_client_bone_callback, remove_client_bone_callback};
+              add_client_bone_callback, remove_client_bone_callback,
+              hud_circle, hud_ring,
+              hud_z, hud_clip, hud_corner_radius, hud_gradient, hud_wrap, hud_measure_text, hud_sprite, hud_sprite_uv,
+              hud_image_size, hud_cursor_pos, hide_game_hud_parts, weapon_selection, selected_discipline,
+              player_stealth, dialog_state, dialog_pick, menu_backdrop, loading_progress, menu_hover,
+              terminal_state, terminal_set_input, terminal_screen, terminal_commands, terminal_block_key,
+              menu_set_alignment, subtitle_state, menu_set_model_center_x,
+              transition_defer, transition_commit, game_hud_suppressed, chargen_can_accept, menu_input_flags,
+              hud_cursor_image, player_name, sign_state, barter_state, barter_action, hud_live_state,
+              fx_prop_highlight, menu_block_key, close_sign, set_inventory_cap, music_while_paused, weapon_ammo};
     const BLSE_HostAPI* api = &s->api;
     int accepted = 0;
     bool ok = true;
@@ -1034,6 +1070,7 @@ int BLSE_CALL PluginManager::add_task(void* ctx, BLSE_TaskFn task, void* user) {
         std::lock_guard<std::mutex> lock(s->manager->tasks_lock_);
         if (s->manager->tasks_.size() >= 4096) return 0;
         s->manager->tasks_.push_back({s, task, user});
+        s->manager->has_tasks_.store(true, std::memory_order_release);
     } catch (...) { return 0; }
     return 1;
 }
@@ -1044,12 +1081,16 @@ std::size_t PluginManager::queued_tasks() {
 }
 
 void PluginManager::run_tasks() {
-    if (!on_thread()) return;
+    if (!has_tasks_.load(std::memory_order_acquire) || !on_thread()) return;
     std::vector<Task> batch;
     try {
         std::lock_guard<std::mutex> lock(tasks_lock_);
-        if (tasks_.empty()) return;
+        if (tasks_.empty()) {
+            has_tasks_.store(false, std::memory_order_release);
+            return;
+        }
         batch.swap(tasks_); // tasks added while these run wait for the next frame
+        has_tasks_.store(false, std::memory_order_release);
     } catch (...) { return; }
     for (const Task& t : batch) {
         if (t.session->crashed) continue;
@@ -1479,7 +1520,7 @@ int BLSE_CALL PluginManager::open_menus(void* ctx, char* buffer, size_t capacity
     HostCallScope host_call_("open_menus");
     if (size) *size = 0;
     if (buffer && capacity) buffer[0] = 0;
-    if (!session(ctx)) return 0;
+    if (!session(ctx) || refuse_world_menus()) return 0;
     try {
         std::string all;
         for (const auto& n : open_screen_names()) {
@@ -1495,7 +1536,7 @@ int BLSE_CALL PluginManager::menu_panels(void* ctx, const char* screen, char* bu
     HostCallScope host_call_("menu_panels");
     if (size) *size = 0;
     if (buffer && capacity) buffer[0] = 0;
-    if (!session(ctx)) return 0;
+    if (!session(ctx) || refuse_world_menus()) return 0;
     try {
         std::vector<MenuPanel> panels;
         if (!blse::menu_panels(screen, panels)) return 0;
@@ -1527,19 +1568,19 @@ int BLSE_CALL PluginManager::menu_panels(void* ctx, const char* screen, char* bu
 
 int BLSE_CALL PluginManager::menu_set_text(void* ctx, const char* screen, const char* path, const char* text) {
     HostCallScope host_call_("menu_set_text");
-    if (!session(ctx) || !text) return 0;
+    if (!session(ctx) || !text || refuse_world_menus()) return 0;
     return blse::menu_set_text(screen, path, text) == MenuResult::ok ? 1 : 0;
 }
 
 int BLSE_CALL PluginManager::menu_set_visible(void* ctx, const char* screen, const char* path, int visible) {
     HostCallScope host_call_("menu_set_visible");
-    if (!session(ctx)) return 0;
+    if (!session(ctx) || refuse_world_menus()) return 0;
     return blse::menu_set_visible(screen, path, visible != 0) == MenuResult::ok ? 1 : 0;
 }
 
 int BLSE_CALL PluginManager::menu_move(void* ctx, const char* screen, const char* path, int x, int y, int w, int h) {
     HostCallScope host_call_("menu_move");
-    if (!session(ctx)) return 0;
+    if (!session(ctx) || refuse_world_menus()) return 0;
     return blse::menu_move(screen, path, x, y, w, h) == MenuResult::ok ? 1 : 0;
 }
 
@@ -1578,19 +1619,19 @@ int BLSE_CALL PluginManager::stop_sound(void* ctx, const char* file) {
 // ---------------------------------------------------------------- More menus, camera view, positional sounds (b0.5.31)
 int BLSE_CALL PluginManager::menu_set_image(void* ctx, const char* screen, const char* path, const char* image) {
     HostCallScope host_call_("menu_set_image");
-    if (!session(ctx)) return 0;
+    if (!session(ctx) || refuse_world_menus()) return 0;
     return blse::menu_set_image(screen, path, image) == MenuResult::ok ? 1 : 0;
 }
 
 int BLSE_CALL PluginManager::menu_press(void* ctx, const char* screen, const char* path) {
     HostCallScope host_call_("menu_press");
-    if (!session(ctx)) return 0;
+    if (!session(ctx) || refuse_world_menus()) return 0;
     return blse::menu_press(screen, path) == MenuResult::ok ? 1 : 0;
 }
 
 int BLSE_CALL PluginManager::menu_command(void* ctx, const char* screen, const char* path, const char* command) {
     HostCallScope host_call_("menu_command");
-    if (!session(ctx)) return 0;
+    if (!session(ctx) || refuse_world_menus()) return 0;
     return blse::menu_command(screen, path, command) == MenuResult::ok ? 1 : 0;
 }
 
@@ -2327,7 +2368,7 @@ int BLSE_CALL PluginManager::menu_value(void* ctx, const char* screen, const cha
     HostCallScope host_call_("menu_value");
     if (size) *size = 0;
     if (buffer && capacity) buffer[0] = 0;
-    if (!session(ctx)) return 0;
+    if (!session(ctx) || refuse_world_menus()) return 0;
     try {
         std::string v;
         if (blse::menu_value(screen, path, v) != MenuResult::ok) return 0;
@@ -2337,7 +2378,7 @@ int BLSE_CALL PluginManager::menu_value(void* ctx, const char* screen, const cha
 }
 int BLSE_CALL PluginManager::menu_set_value(void* ctx, const char* screen, const char* path, const char* value) {
     HostCallScope host_call_("menu_set_value");
-    if (!session(ctx) || !value) return 0;
+    if (!session(ctx) || !value || refuse_world_menus()) return 0;
     try { return blse::menu_set_value(screen, path, value) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
 }
 int BLSE_CALL PluginManager::menu_set_items(void* ctx, const char* screen, const char* path, const char* const* items, size_t count) {
@@ -3573,6 +3614,314 @@ int BLSE_CALL PluginManager::game_hud_hidden(void* ctx) {
     return blse::game_hud_hidden() ? 1 : 0;
 }
 
+int BLSE_CALL PluginManager::hide_game_hud_parts(void* ctx, int parts) {
+    HostCallScope host_call_("hide_game_hud_parts");
+    auto* s = session(ctx);
+    if (!s) return 0;
+    try {
+        const int request = game_hud_parts_request(parts);
+        if (parts != 0 && !request) { plugin_log("hide_game_hud_parts refused: the mask names no known HUD part"); return 0; }
+        std::string why;
+        if (set_game_hud_request(s->owner, request, &why)) return 1;
+        plugin_log(("hide_game_hud_parts refused: " + why).c_str());
+    } catch (...) {}
+    return 0;
+}
+
+// 0.8: the game's weapon selection list and the selected Discipline (weapon_select.cpp)
+int BLSE_CALL PluginManager::weapon_selection(void* ctx, BLSE_WeaponSelection* out) {
+    HostCallScope host_call_("weapon_selection");
+    auto* s = session(ctx);
+    if (!s || !out || out->struct_size < sizeof(BLSE_WeaponSelection) || !s->manager->on_thread() || refuse_world_hud()) return 0;
+    try { return read_weapon_selection(*out) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::selected_discipline(void* ctx, char* name, size_t capacity, int* level) {
+    HostCallScope host_call_("selected_discipline");
+    auto* s = session(ctx);
+    if (!s || !name || !capacity || !s->manager->on_thread() || refuse_world_hud()) return 0;
+    int lv = 0;
+    bool ok = false;
+    try { ok = read_selected_discipline(name, capacity, lv); } catch (...) {}
+    if (level) *level = ok ? lv : 0;
+    return ok ? 1 : 0;
+}
+
+int BLSE_CALL PluginManager::player_stealth(void* ctx, int* level, int* meter, int* crouched) {
+    HostCallScope host_call_("player_stealth");
+    auto* s = session(ctx);
+    if (level) *level = 0;
+    if (meter) *meter = 0;
+    if (crouched) *crouched = 0;
+    if (!s || !s->manager->on_thread()) return 0;
+    int v = -1, c = -1;
+    try { v = blse::player_stealth(); c = blse::player_crouched(); } catch (...) { return 0; }
+    if (v < 0 || c < 0) return 0;
+    if (level) *level = v >> 8;
+    if (meter) *meter = v & 0xFF;
+    if (crouched) *crouched = c;
+    return 1;
+}
+
+// 0.8: the game's dialogue box (dialog_hud.cpp)
+int BLSE_CALL PluginManager::dialog_state(void* ctx, BLSE_DialogState* out) {
+    HostCallScope host_call_("dialog_state");
+    auto* s = session(ctx);
+    if (!s || !out || out->struct_size < sizeof(BLSE_DialogState) || !s->manager->on_thread() || refuse_world_hud()) return 0;
+    try { return read_dialog_state(*out) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::menu_backdrop(void* ctx, const char* screen, const char* image) {
+    HostCallScope host_call_("menu_backdrop");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread()) return 0;
+    try {
+        std::string why;
+        if (set_menu_backdrop(s->owner, screen, image, &why)) return 1;
+        plugin_log(("menu_backdrop refused: " + why).c_str());
+    } catch (...) {}
+    return 0;
+}
+
+int BLSE_CALL PluginManager::menu_hover(void* ctx, const char* screen, const char* path, int entered) {
+    HostCallScope host_call_("menu_hover");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread() || refuse_world_menus()) return 0;
+    try { return blse::menu_hover(screen, path, entered != 0) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::loading_progress(void* ctx) {
+    HostCallScope host_call_("loading_progress");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread() || refuse_world_hud()) return -1;
+    try { return blse::loading_progress(); } catch (...) { return -1; }
+}
+
+int BLSE_CALL PluginManager::dialog_pick(void* ctx, int index) {
+    HostCallScope host_call_("dialog_pick");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread() || refuse_world_hud()) return 0;
+    try { return pick_dialog_reply(index) ? 1 : 0; } catch (...) { return 0; }
+}
+
+// ---------------------------------------------------------------- In-game computer terminals (0.8; terminal.cpp)
+int BLSE_CALL PluginManager::terminal_state(void* ctx, BLSE_TerminalState* out) {
+    HostCallScope host_call_("terminal_state");
+    auto* s = session(ctx);
+    if (!s || !out || out->struct_size < sizeof(BLSE_TerminalState) || !s->manager->on_thread() || refuse_world_hud()) return 0;
+    try { return read_terminal_state(*out) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::terminal_set_input(void* ctx, const char* text, int caret) {
+    HostCallScope host_call_("terminal_set_input");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread() || refuse_world_hud()) return 0;
+    try { return set_terminal_input(text, caret) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::terminal_screen(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("terminal_screen");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread() || refuse_world_hud()) return 0;
+    try {
+        std::vector<std::string> lines;
+        if (!read_terminal_screen(lines)) return 0;
+        std::string all;
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            if (i) all.push_back('\n');
+            all += lines[i];
+        }
+        copy_out(all, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::terminal_commands(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("terminal_commands");
+    if (size) *size = 0;
+    if (buffer && capacity) buffer[0] = 0;
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread()) return 0;
+    try {
+        std::vector<TerminalCommand> cmds;
+        if (!read_terminal_commands(cmds)) return 0;
+        copy_out(terminal_format_commands(cmds), buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::terminal_block_key(void* ctx, const char* key, int blocked) {
+    HostCallScope host_call_("terminal_block_key");
+    auto* s = session(ctx);
+    if (!s || refuse_world_input()) return 0;
+    const int k = key ? key_from_name(key) : -1;
+    if (k < 0 || !input_available()) return 0;
+    try { terminal_key_blocks().set(s->owner, k, blocked != 0); } catch (...) { return 0; }
+    return 1;
+}
+
+int BLSE_CALL PluginManager::menu_set_alignment(void* ctx, const char* screen, const char* path, int align) {
+    HostCallScope host_call_("menu_set_alignment");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread()) return 0;
+    try { return blse::menu_set_alignment(s->owner, screen, path, align) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::subtitle_state(void* ctx, BLSE_SubtitleState* out) {
+    HostCallScope host_call_("subtitle_state");
+    auto* s = session(ctx);
+    if (!s || !out || !s->manager->on_thread() || refuse_world_input()) return 0;
+    try { return read_subtitle_state(*out) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::menu_set_model_center_x(void* ctx, const char* screen, const char* path, float center_x_norm) {
+    HostCallScope host_call_("menu_set_model_center_x");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread()) return 0;
+    try { return blse::menu_set_model_center_x(s->owner, screen, path, center_x_norm) == MenuResult::ok ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::transition_defer(void* ctx, int enabled) {
+    HostCallScope host_call_("transition_defer");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread()) return 0;
+    try { blse::transition_defer_set(s->owner, enabled != 0); return 1; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::transition_commit(void* ctx) {
+    HostCallScope host_call_("transition_commit");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread()) return 0;
+    try { return blse::transition_commit() ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::game_hud_suppressed(void* ctx) {
+    HostCallScope host_call_("game_hud_suppressed");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread()) return 0;
+    try { return blse::game_hud_suppressed(); } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::chargen_can_accept(void* ctx) {
+    HostCallScope host_call_("chargen_can_accept");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread()) return 0;
+    try { return blse::chargen_can_accept() ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::menu_input_flags(void* ctx) {
+    HostCallScope host_call_("menu_input_flags");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread()) return 0;
+    try { return blse::menu_input_flags(); } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::hud_cursor_image(void* ctx, const char* path) {
+    HostCallScope host_call_("hud_cursor_image");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread() || refuse_world_input()) return 0;
+    try { return blse::set_cursor_image(s->owner, path) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::player_name(void* ctx, char* buffer, size_t capacity, size_t* size) {
+    HostCallScope host_call_("player_name");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread()) return 0;
+    try {
+        const std::string name = blse::player_character_name();
+        if (name.empty()) {
+            if (size) *size = 0;
+            if (buffer && capacity) buffer[0] = '\0';
+            return 0;
+        }
+        copy_out(name, buffer, capacity, size);
+        return 1;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::sign_state(void* ctx, BLSE_SignState* out) {
+    HostCallScope host_call_("sign_state");
+    auto* s = session(ctx);
+    if (!s || !out || !s->manager->on_thread() || refuse_world_input()) return 0;
+    try { return read_sign_state(*out) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::barter_state(void* ctx, BLSE_BarterState* out) {
+    HostCallScope host_call_("barter_state");
+    auto* s = session(ctx);
+    if (!s || !out || !s->manager->on_thread() || refuse_world_input()) return 0;
+    try { return read_barter_state(*out) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::barter_action(void* ctx, int action, int entity_index) {
+    HostCallScope host_call_("barter_action");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread() || refuse_world_input()) return 0;
+    try { return run_barter_action(action, entity_index) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::hud_live_state(void* ctx, BLSE_HudLiveState* out) {
+    HostCallScope host_call_("hud_live_state");
+    auto* s = session(ctx);
+    if (!s || !out || !s->manager->on_thread() || refuse_world_input()) return 0;
+    try { return read_hud_live_state(*out) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::fx_prop_highlight(void* ctx, const BLSE_PropHighlight* options) {
+    HostCallScope host_call_("fx_prop_highlight");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread() || refuse_world_input()) return 0;
+    try {
+        if (!options) {
+            fx_prop_highlight_remove_owner(s->owner);
+            return 1;
+        }
+        if (options->struct_size < offsetof(BLSE_PropHighlight, flags)) return 0;
+        const std::uint32_t flags = (options->struct_size >= offsetof(BLSE_PropHighlight, flags) + sizeof(options->flags)) ? options->flags : 0u;
+        const float pickup_int = (options->struct_size >= offsetof(BLSE_PropHighlight, pickup_intensity) + sizeof(options->pickup_intensity)) ? options->pickup_intensity : -1.0f;
+        const std::uint32_t lock_rgb = (options->struct_size >= offsetof(BLSE_PropHighlight, lock_rgb) + sizeof(options->lock_rgb)) ? options->lock_rgb : 0u;
+        return fx_prop_highlight_set(s->owner, options->intensity, options->loot_rgb, options->grab_rgb, options->material, flags, pickup_int, lock_rgb) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::menu_block_key(void* ctx, const char* key, int blocked) {
+    HostCallScope host_call_("menu_block_key");
+    auto* s = session(ctx);
+    if (!s || refuse_world_input()) return 0;
+    const int k = key ? key_from_name(key) : -1;
+    if (k < 0 || !input_available()) return 0;
+    try { menu_key_blocks().set(s->owner, k, blocked != 0); } catch (...) { return 0; }
+    return 1;
+}
+
+int BLSE_CALL PluginManager::close_sign(void* ctx) {
+    HostCallScope host_call_("close_sign");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread() || refuse_world_input()) return 0;
+    try { return blse::close_sign() ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::set_inventory_cap(void* ctx, int slots_per_section) {
+    HostCallScope host_call_("set_inventory_cap");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread()) return 0;
+    try { return blse::set_inventory_cap(slots_per_section); } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::music_while_paused(void* ctx, int on) {
+    HostCallScope host_call_("music_while_paused");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread() || refuse_world_input()) return 0;
+    try { return blse::music_while_paused(s->owner, on != 0) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::weapon_ammo(void* ctx, const char* classname, BLSE_WeaponAmmo* out) {
+    HostCallScope host_call_("weapon_ammo");
+    auto* s = session(ctx);
+    if (!s || !out || out->struct_size < sizeof(BLSE_WeaponAmmo) || !s->manager->on_thread() || refuse_world_input()) return 0;
+    try { return read_weapon_ammo(classname, *out) ? 1 : 0; } catch (...) { return 0; }
+}
 // ---------------------------------------------------------------- Memory Expansion's process split (split_link.cpp)
 int BLSE_CALL PluginManager::split_role(void* ctx) {
     HostCallScope host_call_("split_role");
@@ -3642,5 +3991,101 @@ void PluginManager::run_client_bone(void* user, const ClientBones& bones) {
     const Checkpoint before = s->manager->checkpoint();
     Fault fault;
     if (!guarded(call, fault)) s->manager->disable(*s, "its client bone callback", fault, before);
+}
+int BLSE_CALL PluginManager::hud_circle(void* ctx, const char* id, float cx, float cy, float radius, uint32_t color, uint32_t border) {
+    HostCallScope host_call_("hud_circle");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
+    try { return s->manager->hud_->set_circle(s->owner, id, cx, cy, radius, color, border) == HudSet::ok ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_ring(void* ctx, const char* id, float cx, float cy, float radius, float inner_radius, uint32_t color,
+                                      uint32_t border, float start_angle, float end_angle) {
+    HostCallScope host_call_("hud_ring");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
+    try {
+        return s->manager->hud_->set_ring(s->owner, id, cx, cy, radius, inner_radius, color, border, start_angle, end_angle) == HudSet::ok ? 1 : 0;
+    } catch (...) { return 0; }
+}
+// Interface building blocks (0.8).
+int BLSE_CALL PluginManager::hud_z(void* ctx, const char* id, int z) {
+    HostCallScope host_call_("hud_z");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
+    try { return s->manager->hud_->set_z(s->owner, id, z) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_clip(void* ctx, const char* id, float x, float y, float w, float h) {
+    HostCallScope host_call_("hud_clip");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
+    try {
+        if (!(w > 0.0f) || !(h > 0.0f)) return s->manager->hud_->clear_clip(s->owner, id) ? 1 : 0;
+        return s->manager->hud_->set_clip(s->owner, id, x, y, w, h) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_corner_radius(void* ctx, const char* id, float radius) {
+    HostCallScope host_call_("hud_corner_radius");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
+    try { return s->manager->hud_->set_corner_radius(s->owner, id, radius) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_gradient(void* ctx, const char* id, uint32_t color2, int direction) {
+    HostCallScope host_call_("hud_gradient");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_ || refuse_world_hud() || direction < BLSE_GRADIENT_NONE || direction > BLSE_GRADIENT_VERTICAL) return 0;
+    try { return s->manager->hud_->set_gradient(s->owner, id, static_cast<HudGradient>(direction), color2) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_wrap(void* ctx, const char* id, float max_width, float line_spacing) {
+    HostCallScope host_call_("hud_wrap");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
+    try { return s->manager->hud_->set_wrap(s->owner, id, max_width, line_spacing == 0.0f ? 1.0f : line_spacing) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_measure_text(void* ctx, const char* text, int size, const char* face, int weight, int flags, float max_width,
+                                              float line_spacing, float* w, float* h) {
+    HostCallScope host_call_("hud_measure_text");
+    auto* s = session(ctx);
+    if (w) *w = 0;
+    if (h) *h = 0;
+    int sw = 0, sh = 0;
+    // Main thread only: measuring shares the renderer's GDI surface and glyph atlas.
+    if (!s || !s->manager->hud_ || !s->manager->on_thread() || blse::split_role() == split_world || !w || !h ||
+        !(max_width >= 0.0f && max_width <= 1.0f) || !s->manager->hud_->screen_size(sw, sh))
+        return 0;
+    try {
+        int pw = 0, ph = 0;
+        if (!blse::hud_measure_text(text, size, face, weight, flags, static_cast<int>(max_width * sw), line_spacing == 0.0f ? 1.0f : line_spacing, pw, ph))
+            return 0;
+        *w = static_cast<float>(pw) / static_cast<float>(sw);
+        *h = static_cast<float>(ph) / static_cast<float>(sh);
+        return 1;
+    } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_sprite(void* ctx, const char* id, const char* path, float x, float y, float w, float h, uint32_t color) {
+    HostCallScope host_call_("hud_sprite");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
+    try { return s->manager->hud_->set_sprite(s->owner, id, path, x, y, w, h, color) == HudSet::ok ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_sprite_uv(void* ctx, const char* id, float u0, float v0, float u1, float v1) {
+    HostCallScope host_call_("hud_sprite_uv");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_ || refuse_world_hud()) return 0;
+    try { return s->manager->hud_->set_sprite_uv(s->owner, id, u0, v0, u1, v1) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_image_size(void* ctx, const char* path, int* w, int* h) {
+    HostCallScope host_call_("hud_image_size");
+    if (w) *w = 0;
+    if (h) *h = 0;
+    auto* s = session(ctx);
+    if (!s || !w || !h || !s->manager->on_thread()) return 0; // main thread: the game's file system and the cache
+    try { return hud_image_file_size(path, *w, *h) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_cursor_pos(void* ctx, float* x, float* y) {
+    HostCallScope host_call_("hud_cursor_pos");
+    if (x) *x = 0;
+    if (y) *y = 0;
+    if (!session(ctx) || !x || !y || blse::split_role() == split_world) return 0;
+    return cursor_position(*x, *y) ? 1 : 0;
 }
 }

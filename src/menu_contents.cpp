@@ -9,12 +9,15 @@
 #include "input.h"
 #include "hud_overlay.h"
 #include "patch_registry.h"
+#include "python_module.h"
 #include "split_bridge.h"
 #include "split_link.h"
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 namespace blse {
@@ -25,7 +28,7 @@ constexpr std::size_t entry_length = 0x58, entry_data = 0x60, image_field = 0x58
 constexpr int slot_set_pos = 2, slot_set_size = 4, slot_set_visible = 13;
 constexpr int slot_deleting_destructor = 20, slot_on_command = 78, slot_set_text = 107, slot_set_image = 107, slot_do_click = 147;
 constexpr int slot_get_scheme = 4, slot_get_image = 1; // VGUI_Scheme004, IScheme
-constexpr int max_panels = 512, max_depth = 16, max_children = 1024;
+constexpr int max_panels = 2048, max_depth = 16, max_children = 1024;
 const char* const panel_type = ".?AVPanel@vgui2@@";
 const char* const label_type = ".?AVLabel@vgui2@@";
 const char* const button_type = ".?AVButton@vgui2@@";
@@ -43,6 +46,14 @@ const unsigned char code_entry_set_text[18] = {0x83, 0xEC, 0x0C, 0x53, 0x8B, 0x5
 const unsigned char code_set_image[13] = {0x51, 0x56, 0x8B, 0xF1, 0x8B, 0x4C, 0x24, 0x0C, 0x85, 0xC9, 0x89, 0x4E, 0x58};
 // Button::DoClick(): push esi; mov esi,ecx; push 1; mov eax,[esi]; call [eax+23Ch] (SetSelected)
 const unsigned char code_do_click[13] = {0x56, 0x8B, 0xF1, 0x6A, 0x01, 0x8B, 0x06, 0xFF, 0x90, 0x3C, 0x02, 0x00, 0x00};
+// 0.8: the main menu's and Esc menu's buttons (CVMenuButton) do not use the action signal DoClick fires:
+// their OnMousePressed (slot 87) tells the menu which button it is:
+//   push esi; mov esi,ecx; mov ecx,[menu]; mov eax,[esi+0F0h]; push eax; call menu_press (thiscall, ret 4)
+// menu_press(id) checks the menu can act, runs the button's action and plays the click sound.
+constexpr int slot_on_mouse_pressed = 87;
+const unsigned char code_menu_button_a[5] = {0x56, 0x8B, 0xF1, 0x8B, 0x0D};                         // + menu global
+const unsigned char code_menu_button_b[8] = {0x8B, 0x86, 0xF0, 0x00, 0x00, 0x00, 0x50, 0xE8};       // + rel32
+const unsigned char code_menu_press[4] = {0x56, 0x8B, 0xF1, 0xE8};                                  // push esi; mov esi,ecx; call
 // vgui2.dll CSchemeManager::GetIScheme(HScheme): this + 4 + scheme * 0x154
 const unsigned char code_get_scheme[21] = {0x8B, 0x54, 0x24, 0x04, 0x8B, 0xC2, 0xC1, 0xE0, 0x04, 0x03, 0xC2, 0x8D, 0x04, 0x80, 0x8D, 0x44, 0x81, 0x04, 0xC2, 0x04, 0x00};
 // CScheme::GetImage(name): mov eax,fs:[0]; push -1; push <handler>
@@ -170,6 +181,30 @@ void read_label_text(const void* object, wchar_t (&out)[1024]) {
         out[0] = 0;
     }
 }
+// vgui2::Frame::_title (TextImage* at +0x88, text at +0x1C), up to 1023 characters.
+void read_frame_title_text(const void* object, wchar_t (&out)[1024]) {
+    out[0] = 0;
+    __try {
+        const unsigned char* image = *reinterpret_cast<const unsigned char* const*>(static_cast<const unsigned char*>(object) + 0x88);
+        if (!image) return;
+        const wchar_t* s = *reinterpret_cast<const wchar_t* const*>(image + text_image_text);
+        std::size_t i = 0;
+        for (; s && i + 1 < 1024 && s[i]; ++i) out[i] = s[i];
+        out[i] = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out[0] = 0;
+    }
+}
+bool write_frame_title_color(void* object, std::uint32_t col) {
+    __try {
+        auto* p = static_cast<unsigned char*>(object);
+        *reinterpret_cast<std::uint32_t*>(p + 0x80) = col; // _titleFgColor
+        *reinterpret_cast<std::uint32_t*>(p + 0x84) = col; // _titleDimFgColor
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 // A text entry's text (8-bit, kept as a length and a buffer without a terminator), up to 1023 characters.
 void read_entry_text(const void* object, char (&out)[1024]) {
     out[0] = 0;
@@ -200,6 +235,13 @@ void* pointer_at(const void* object, std::size_t offset) {
 int int_at(const void* object, std::size_t offset) {
     __try { return *reinterpret_cast<const int*>(static_cast<const unsigned char*>(object) + offset); }
     __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+// Both addresses inside one loaded module (a jump computed from game code stays in its DLL).
+bool same_module(const void* a, const void* b) {
+    HMODULE ma = nullptr, mb = nullptr;
+    const DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    return GetModuleHandleExA(flags, static_cast<LPCSTR>(a), &ma) && GetModuleHandleExA(flags, static_cast<LPCSTR>(b), &mb) &&
+           ma == mb;
 }
 bool call_set_visible(void* fn, void* iface, unsigned vpanel, bool state) {
     __try { reinterpret_cast<SetVisibleFn>(fn)(iface, nullptr, vpanel, state); return true; }
@@ -481,6 +523,10 @@ void walk(unsigned vpanel, const std::string& path, int depth, std::vector<MenuP
         p.text = ansi_to_utf8(text);
     } else if (k == kind_image) {
         p.image = image_of(r.object);
+    } else if (depth == 0 && rtti_derives_from(r.object, ".?AVFrame@vgui2@@")) {
+        wchar_t text[1024];
+        read_frame_title_text(r.object, text);
+        if (text[0]) p.text = utf8(text);
     }
     out.push_back(p);
     if (depth >= max_depth) return;
@@ -1038,6 +1084,14 @@ void poll_widgets() {
         payload.push_back('\0');
         payload += v;
         const std::string sent = payload; // a subscriber may add panels (the vector may move)
+        if (split_role() == split_screen && split_linked()) {
+            LinkWriter w;
+            w.u8(35u); // menu_op_value_update
+            w.str(a.screen);
+            w.str(a.path);
+            w.str(v);
+            split_bridge_send("menu", w);
+        }
         bus->publish(BLSE_MSG_MENU_CHANGED, sent.data(), sent.size());
     }
 }
@@ -1055,8 +1109,232 @@ const char* describe(MenuResult r) {
     return "unknown";
 }
 
+// ================================================================ 0.8: split-link menu/window bridge (helpers)
+namespace {
+unsigned py_menu_scope_depth = 0;
+bool menu_split_wired = false;
+
+enum : std::uint8_t {
+    mop_window_create = 1,
+    mop_window_show = 2,
+    mop_window_remove = 3,
+    mop_set_text = 4,
+    mop_set_visible = 5,
+    mop_move = 6,
+    mop_set_image = 7,
+    mop_press = 8,
+    mop_command = 9,
+    mop_hover = 10,
+    mop_add_label = 11,
+    mop_add_button = 12,
+    mop_add_image = 13,
+    mop_add_text_entry = 14,
+    mop_add_checkbox = 15,
+    mop_add_slider = 16,
+    mop_add_dropdown = 17,
+    mop_add_progress = 18,
+    mop_add_list = 19,
+    mop_list_add = 20,
+    mop_list_clear = 21,
+    mop_remove = 22,
+    mop_set_colors = 23,
+    mop_set_font = 24,
+    mop_set_border = 25,
+    mop_set_alignment = 26,
+    mop_set_model_center_x = 27,
+    mop_reset_style = 28,
+    mop_set_hint = 29,
+    mop_set_value = 30,
+    mop_set_items = 31,
+    mop_owner_gone = 32,
+    mop_panels_sync = 33,
+    mop_windows_sync = 34,
+    mop_value_update = 35,
+};
+
+std::string menu_lower(const char* s) {
+    std::string r(s ? s : "");
+    for (char& c : r) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return r;
+}
+
+struct WindowReplayOp {
+    std::string window;
+    std::uint8_t op = 0;
+    std::string path; // lower-cased panel path (or list_path + '\x1f' + row for list_add)
+    std::string payload;
+};
+
+std::map<std::string, std::vector<MenuPanel>>& mirrored_panels() { static std::map<std::string, std::vector<MenuPanel>> m; return m; }
+std::map<std::string, std::map<std::string, std::string>>& mirrored_values() { static std::map<std::string, std::map<std::string, std::string>> m; return m; }
+std::vector<std::string>& mirrored_windows() { static std::vector<std::string> v; return v; }
+std::vector<WindowReplayOp>& world_window_replay() { static std::vector<WindowReplayOp> v; return v; }
+std::vector<std::string>& dirty_sync_screens() { static std::vector<std::string> v; return v; }
+bool dirty_sync_windows = false;
+
+bool world_has_window(const char* name) {
+    if (!name || !*name) return false;
+    const std::string key = menu_lower(name);
+    for (const auto& w : mirrored_windows()) if (menu_lower(w.c_str()) == key) return true;
+    return false;
+}
+
+bool world_py_owner(Owner owner) { return split_role() == split_world && owner == python_owner; }
+bool world_py_call() { return split_role() == split_world && py_menu_scope_depth > 0; }
+
+bool is_panel_setter_op(std::uint8_t op) {
+    return (op >= mop_set_text && op <= mop_set_image) ||
+           (op >= mop_set_colors && op <= mop_set_model_center_x) ||
+           op == mop_set_hint || op == mop_set_value || op == mop_set_items;
+}
+
+bool is_panel_add_op(std::uint8_t op) {
+    return op >= mop_add_label && op <= mop_add_list;
+}
+
+bool path_is_same_or_child(const std::string& candidate, const std::string& target) {
+    if (candidate == target) return true;
+    if (target.empty() || candidate.size() <= target.size()) return false;
+    return candidate.compare(0, target.size(), target) == 0 &&
+           (candidate[target.size()] == '/' || candidate[target.size()] == '\x1f');
+}
+
+void record_window_replay_op(const std::string& win_key, const std::string& raw) {
+    LinkReader r(raw.data(), raw.size());
+    const std::uint8_t op = r.u8();
+    const std::string screen = r.str();
+    if (!r.ok()) return;
+    (void)screen;
+    auto& rep = world_window_replay();
+    if (op == mop_window_create) {
+        // Re-calling window_create updates title/rect/shown in place (keeping creation before children).
+        for (auto it = rep.begin(); it != rep.end();) {
+            it = (it->window == win_key && it->op == mop_window_show) ? rep.erase(it) : it + 1;
+        }
+        for (auto& e : rep) {
+            if (e.window == win_key && e.op == mop_window_create) {
+                e.payload = raw;
+                return;
+            }
+        }
+        if (rep.size() < 4096) rep.push_back({win_key, op, "", raw});
+        return;
+    }
+    if (op == mop_window_show) {
+        for (auto it = rep.begin(); it != rep.end();) {
+            it = (it->window == win_key && it->op == mop_window_show) ? rep.erase(it) : it + 1;
+        }
+        if (rep.size() < 4096) rep.push_back({win_key, op, "", raw});
+        return;
+    }
+    if (is_panel_setter_op(op)) {
+        const std::string path = menu_lower(r.str().c_str());
+        if (!r.ok()) return;
+        for (auto it = rep.begin(); it != rep.end();) {
+            it = (it->window == win_key && it->op == op && it->path == path) ? rep.erase(it) : it + 1;
+        }
+        if (rep.size() < 4096) rep.push_back({win_key, op, path, raw});
+        return;
+    }
+    if (op == mop_reset_style) {
+        const std::string path = menu_lower(r.str().c_str());
+        if (!r.ok()) return;
+        for (auto it = rep.begin(); it != rep.end();) {
+            const bool is_style = it->op == mop_set_colors || it->op == mop_set_font || it->op == mop_set_border ||
+                                  it->op == mop_set_alignment || it->op == mop_reset_style;
+            it = (it->window == win_key && it->path == path && is_style) ? rep.erase(it) : it + 1;
+        }
+        if (rep.size() < 4096) rep.push_back({win_key, op, path, raw});
+        return;
+    }
+    if (op == mop_remove) {
+        const std::string path = menu_lower(r.str().c_str());
+        if (!r.ok()) return;
+        bool removed_added = false;
+        for (auto it = rep.begin(); it != rep.end();) {
+            if (it->window == win_key && !it->path.empty() && path_is_same_or_child(it->path, path)) {
+                if (is_panel_add_op(it->op) && it->path == path) removed_added = true;
+                it = rep.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (!removed_added && rep.size() < 4096) rep.push_back({win_key, op, path, raw});
+        return;
+    }
+    if (op == mop_list_clear) {
+        const std::string list_path = menu_lower(r.str().c_str());
+        if (!r.ok()) return;
+        const std::string prefix = list_path + "\x1f";
+        for (auto it = rep.begin(); it != rep.end();) {
+            const bool match = it->window == win_key &&
+                               ((it->op == mop_list_add && it->path.compare(0, prefix.size(), prefix) == 0) ||
+                                (it->op == mop_list_clear && it->path == list_path));
+            it = match ? rep.erase(it) : it + 1;
+        }
+        return;
+    }
+    if (op == mop_list_add) {
+        const std::string list_path = menu_lower(r.str().c_str());
+        const std::string row = menu_lower(r.str().c_str());
+        if (!r.ok()) return;
+        const std::string key = list_path + "\x1f" + row;
+        for (auto& e : rep) {
+            if (e.window == win_key && e.op == mop_list_add && e.path == key) {
+                e.payload = raw;
+                return;
+            }
+        }
+        if (rep.size() < 4096) rep.push_back({win_key, op, key, raw});
+        return;
+    }
+    if (is_panel_add_op(op)) {
+        const std::string parent = menu_lower(r.str().c_str());
+        const std::string name = menu_lower(r.str().c_str());
+        if (!r.ok()) return;
+        const std::string full = parent.empty() ? name : (parent + "/" + name);
+        if (rep.size() < 4096) rep.push_back({win_key, op, full, raw});
+        return;
+    }
+    if (rep.size() < 4096) rep.push_back({win_key, op, "", raw});
+}
+
+bool send_menu_op(const LinkWriter& w, const char* record_window = nullptr) {
+    if (record_window && *record_window && w.ok()) {
+        const std::string key = menu_lower(record_window);
+        if (world_has_window(record_window)) record_window_replay_op(key, w.data());
+    }
+    return split_linked() && split_bridge_send("menu", w);
+}
+
+void update_cached_value(const char* screen, const char* path, const char* value) {
+    if (!screen || !*screen) return;
+    mirrored_values()[menu_lower(screen)][menu_lower(path)] = value ? value : "";
+}
+
+void send_windows_to_world() {
+    if (split_role() != split_screen || !split_linked()) return;
+    const auto names = window_names();
+    LinkWriter w;
+    w.u8(mop_windows_sync);
+    w.u16(static_cast<std::uint16_t>(names.size()));
+    for (const auto& n : names) w.str(n);
+    split_bridge_send("menu", w);
+}
+}
+
+PythonMenuBridgeScope::PythonMenuBridgeScope() { ++py_menu_scope_depth; }
+PythonMenuBridgeScope::~PythonMenuBridgeScope() { if (py_menu_scope_depth) --py_menu_scope_depth; }
+
 bool menu_panels(const char* screen, std::vector<MenuPanel>& out) {
     out.clear();
+    if (split_role() == split_world) {
+        if (!screen || !*screen) return false;
+        const auto it = mirrored_panels().find(menu_lower(screen));
+        if (it == mirrored_panels().end()) return false;
+        out = it->second;
+        return true;
+    }
     if (!on_menu_thread()) return false;
     const unsigned root = screen_root(screen);
     if (!root) return false;
@@ -1065,6 +1343,23 @@ bool menu_panels(const char* screen, std::vector<MenuPanel>& out) {
 }
 
 MenuResult menu_set_text(const char* screen, const char* path, const char* text_given) {
+    if (world_py_call()) {
+        if (!screen || !*screen || !text_given) return MenuResult::failed;
+        const std::string shown = ui_text(text_given);
+        LinkWriter w;
+        w.u8(mop_set_text);
+        w.str(screen);
+        w.str(path ? path : "");
+        w.str(shown);
+        send_menu_op(w, screen);
+        // Optimistic local panel text cache update.
+        auto it = mirrored_panels().find(menu_lower(screen));
+        if (it != mirrored_panels().end()) {
+            const std::string lp = menu_lower(path);
+            for (auto& p : it->second) if (menu_lower(p.path.c_str()) == lp) { p.text = shown; break; }
+        }
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     std::string shown; // "$KEY" translated (b0.5.43); null stays null
     if (text_given) shown = ui_text(text_given);
     const char* text = text_given ? shown.c_str() : nullptr;
@@ -1079,6 +1374,16 @@ MenuResult menu_set_text(const char* screen, const char* path, const char* text_
 }
 
 MenuResult menu_set_visible(const char* screen, const char* path, bool visible) {
+    if (world_py_call()) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter w;
+        w.u8(mop_set_visible);
+        w.str(screen);
+        w.str(path ? path : "");
+        w.u8(visible ? 1u : 0u);
+        send_menu_op(w, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     unsigned vpanel = 0;
     const MenuResult found = locate(screen, path, vpanel);
     if (found != MenuResult::ok) return found;
@@ -1087,6 +1392,16 @@ MenuResult menu_set_visible(const char* screen, const char* path, bool visible) 
 }
 
 MenuResult menu_move(const char* screen, const char* path, int x, int y, int w, int h) {
+    if (world_py_call()) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_move);
+        lw.str(screen);
+        lw.str(path ? path : "");
+        lw.i32(x); lw.i32(y); lw.i32(w); lw.i32(h);
+        send_menu_op(lw, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     unsigned vpanel = 0;
     const MenuResult found = locate(screen, path, vpanel);
     if (found != MenuResult::ok) return found;
@@ -1095,6 +1410,16 @@ MenuResult menu_move(const char* screen, const char* path, int x, int y, int w, 
 
 MenuResult menu_set_image(const char* screen, const char* path, const char* image) {
     if (!image || !*image) return MenuResult::failed;
+    if (world_py_call()) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter w;
+        w.u8(mop_set_image);
+        w.str(screen);
+        w.str(path ? path : "");
+        w.str(image);
+        send_menu_op(w, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     unsigned vpanel = 0;
     void* object = nullptr;
     const MenuResult found = locate(screen, path, vpanel, &object);
@@ -1104,11 +1429,33 @@ MenuResult menu_set_image(const char* screen, const char* path, const char* imag
 }
 
 MenuResult menu_press(const char* screen, const char* path) {
+    if (world_py_call()) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter w;
+        w.u8(mop_press);
+        w.str(screen);
+        w.str(path ? path : "");
+        return send_menu_op(w) ? MenuResult::ok : MenuResult::failed;
+    }
     unsigned vpanel = 0;
     void* object = nullptr;
     const MenuResult found = locate(screen, path, vpanel, &object);
     if (found != MenuResult::ok) return found;
     if (kind_of(object) != kind_button) return MenuResult::wrong_kind;
+    // A game menu button: press it as its mouse handler does (it works hidden too).
+    auto* pressed = static_cast<unsigned char*>(slot_of(object, slot_on_mouse_pressed));
+    if (code_is(pressed, code_menu_button_a, sizeof(code_menu_button_a)) &&
+        code_is(pressed + 9, code_menu_button_b, sizeof(code_menu_button_b))) {
+        void* const* menu_global = static_cast<void* const*>(pointer_at(pressed, 5));
+        void* menu = menu_global ? pointer_at(menu_global, 0) : nullptr;
+        const int rel = int_at(pressed, 17);
+        void* press = pressed + 21 + rel;
+        const int id = int_at(object, 0xF0);
+        if (!menu || !code_is(press, code_menu_press, sizeof(code_menu_press)) || !same_module(press, pressed))
+            return MenuResult::failed;
+        return call_pointer(press, menu, reinterpret_cast<void*>(static_cast<std::intptr_t>(id))) ? MenuResult::ok
+                                                                                                 : MenuResult::failed;
+    }
     void* fn = slot_of(object, slot_do_click);
     if (!code_is(fn, code_do_click, sizeof(code_do_click))) return MenuResult::failed;
     return call_void(fn, object) ? MenuResult::ok : MenuResult::failed;
@@ -1116,6 +1463,15 @@ MenuResult menu_press(const char* screen, const char* path) {
 
 MenuResult menu_command(const char* screen, const char* path, const char* command) {
     if (!command) return MenuResult::failed;
+    if (world_py_call()) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter w;
+        w.u8(mop_command);
+        w.str(screen);
+        w.str(path ? path : "");
+        w.str(command);
+        return send_menu_op(w) ? MenuResult::ok : MenuResult::failed;
+    }
     unsigned vpanel = 0;
     void* object = nullptr;
     const MenuResult found = locate(screen, path, vpanel, &object);
@@ -1125,24 +1481,81 @@ MenuResult menu_command(const char* screen, const char* path, const char* comman
     return fn && call_narrow(fn, object, command) ? MenuResult::ok : MenuResult::failed;
 }
 
+// vgui2 Panel::OnCursorEntered / OnCursorExited (VHButton, VUnderscoreLabel: 85 and 86 in client.dll).
+constexpr int slot_cursor_entered = 85, slot_cursor_exited = 86;
+
+MenuResult menu_hover(const char* screen, const char* path, bool entered) {
+    if (world_py_call()) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter w;
+        w.u8(mop_hover);
+        w.str(screen);
+        w.str(path ? path : "");
+        w.u8(entered ? 1u : 0u);
+        return send_menu_op(w) ? MenuResult::ok : MenuResult::failed;
+    }
+    unsigned vpanel = 0;
+    void* object = nullptr;
+    const MenuResult found = locate(screen, path, vpanel, &object);
+    if (found != MenuResult::ok) return found;
+    if (kind_of(object) == kind_other) return MenuResult::wrong_kind; // not a vgui2 panel
+    void* fn = slot_of(object, entered ? slot_cursor_entered : slot_cursor_exited);
+    return fn && call_void(fn, object) ? MenuResult::ok : MenuResult::failed;
+}
+
 MenuResult menu_add_label(Owner owner, const char* screen, const char* parent_path, const char* name, const char* text,
                           int x, int y, int w, int h) {
     const std::string shown = text ? ui_text(text) : std::string(); // "$KEY" translated (b0.5.43)
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen || !name || !*name) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_add_label);
+        lw.str(screen); lw.str(parent_path ? parent_path : ""); lw.str(name); lw.str(shown);
+        lw.i32(x); lw.i32(y); lw.i32(w); lw.i32(h);
+        send_menu_op(lw, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     return add_panel(NewKind::label, owner, screen, parent_path, name, text ? shown.c_str() : nullptr, x, y, w, h);
 }
 
 MenuResult menu_add_button(Owner owner, const char* screen, const char* parent_path, const char* name, const char* text,
                            int x, int y, int w, int h) {
     const std::string shown = text ? ui_text(text) : std::string(); // "$KEY" translated (b0.5.43)
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen || !name || !*name) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_add_button);
+        lw.str(screen); lw.str(parent_path ? parent_path : ""); lw.str(name); lw.str(shown);
+        lw.i32(x); lw.i32(y); lw.i32(w); lw.i32(h);
+        send_menu_op(lw, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     return add_panel(NewKind::button, owner, screen, parent_path, name, text ? shown.c_str() : nullptr, x, y, w, h);
 }
 
 MenuResult menu_add_image(Owner owner, const char* screen, const char* parent_path, const char* name, const char* image,
                           int x, int y, int w, int h) {
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen || !name || !*name || !image || !*image) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_add_image);
+        lw.str(screen); lw.str(parent_path ? parent_path : ""); lw.str(name); lw.str(image);
+        lw.i32(x); lw.i32(y); lw.i32(w); lw.i32(h);
+        send_menu_op(lw, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     return add_panel(NewKind::image, owner, screen, parent_path, name, image, x, y, w, h);
 }
 
 MenuResult menu_remove(Owner owner, const char* screen, const char* path) {
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen || !path || !*path) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_remove);
+        lw.str(screen); lw.str(path);
+        send_menu_op(lw, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     unsigned vpanel = 0;
     void* object = nullptr;
     const MenuResult found = locate(screen, path, vpanel, &object);
@@ -1159,6 +1572,15 @@ MenuResult menu_remove(Owner owner, const char* screen, const char* path) {
 
 MenuResult menu_add_text_entry(Owner owner, const char* screen, const char* parent_path, const char* name, const char* text,
                                int x, int y, int w, int h, bool multiline) {
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen || !name || !*name) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_add_text_entry);
+        lw.str(screen); lw.str(parent_path ? parent_path : ""); lw.str(name); lw.str(text ? text : "");
+        lw.i32(x); lw.i32(y); lw.i32(w); lw.i32(h); lw.u8(multiline ? 1u : 0u);
+        send_menu_op(lw, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     return add_panel(NewKind::entry, owner, screen, parent_path, name, text ? text : "", x, y, w, h, multiline);
 }
 
@@ -1171,9 +1593,27 @@ namespace {
 // SetFont in this version: its constructor sets the font at +0x124 and its painting reads it there.
 // A game screen sets its panels' colors and fonts when it applies its scheme (usually once, sometimes
 // again): kept styles are checked at every paint and set again where they differ.
-constexpr std::size_t panel_fg = 0x20, panel_bg = 0x24, panel_paint_bg = 0x29, entry_font = 0x124, entry_multiline = 0xb1;
-constexpr int slot_repaint = 6, slot_set_bg = 50, slot_set_fg = 51, slot_paint_border = 62, slot_paint_bg = 63, slot_set_font = 118, slot_get_font = 119;
+constexpr std::size_t panel_fg = 0x20, panel_bg = 0x24, panel_paint_bg = 0x29, label_alignment = 0x58, label_inset_x = 0x88,
+                      button_focus_rect = 0xED, entry_font = 0x124, entry_multiline = 0xb1;
+constexpr int slot_repaint = 6, slot_set_bg = 50, slot_set_fg = 51, slot_paint_border = 62, slot_paint_bg = 63,
+              slot_paint_panel = 98, slot_set_alignment = 111, slot_set_inset = 112, slot_set_font = 118, slot_get_font = 119;
 constexpr std::size_t panel_paint_border = 0x28;
+// vgui2::Label::SetContentAlignment (slot 111 in client.dll and GameUI.dll):
+//   mov eax,[esp+4]; mov edx,[ecx]; mov [ecx+58h],eax; call [edx+18h]; ret 4
+const unsigned char code_set_alignment[15] = {
+    0x8B, 0x44, 0x24, 0x04, 0x8B, 0x11, 0x89, 0x41, 0x58, 0xFF, 0x52, 0x18, 0xC2, 0x04, 0x00};
+// vgui2::Label::SetTextInset (slot 112 in client.dll and GameUI.dll):
+//   mov eax,[esp+4]; push esi; mov esi,ecx; mov ecx,[esp+0Ch]; lea edx,[esp+0Ch]; mov ...
+const unsigned char code_set_inset[16] = {
+    0x8B, 0x44, 0x24, 0x04, 0x56, 0x8B, 0xF1, 0x8B, 0x4C, 0x24, 0x0C, 0x8D, 0x54, 0x24, 0x0C, 0x89};
+// vgui2::Button::Paint (slot 98 in client.dll and GameUI.dll):
+//   sub esp,18h; push esi; mov esi,ecx; call Label::Paint; ... mov al,[esi+0EDh]; test al,al
+// Clearing [object + 0xED] (m_bShouldPaintFocusRect) removes the legacy black dotted focus box.
+const unsigned char code_btn_paint_head[7] = {0x83, 0xEC, 0x18, 0x56, 0x8B, 0xF1, 0xE8};
+const unsigned char code_btn_paint_tail[44] = {
+    0x8B, 0x06, 0x8B, 0xCE, 0xFF, 0x90, 0xE0, 0x00, 0x00, 0x00, 0x84, 0xC0, 0x0F, 0x84, 0xB0, 0x00, 0x00, 0x00,
+    0x8B, 0x16, 0x8B, 0xCE, 0xFF, 0x92, 0xBC, 0x00, 0x00, 0x00, 0x84, 0xC0, 0x0F, 0x84, 0x9E, 0x00, 0x00, 0x00,
+    0x8A, 0x86, 0xED, 0x00, 0x00, 0x00, 0x84, 0xC0};
 // Panel::SetPaintBorderEnabled: mov al,[esp+4]; mov [ecx+28h],al; ret 4
 const unsigned char code_paint_border[10] = {0x8A, 0x44, 0x24, 0x04, 0x88, 0x41, 0x28, 0xC2, 0x04, 0x00};
 // Panel::Repaint: push ebx; push esi; mov esi,ecx; push edi; mov byte [esi+18h],1; call
@@ -1219,6 +1659,9 @@ struct Style {
     Owner owner; void* object; const void* vtable; Kind kind;
     bool fg_set, bg_set, font_set, border_set, border; // border: its outline drawn (b0.5.37)
     bool old_border, seen_border;
+    bool align_set, clear_focus_rect, old_focus_rect_saved;
+    unsigned char old_focus_rect;
+    int align, old_align, seen_align;
     std::uint32_t fg, bg, font;             // wanted (colors in the panel's byte order)
     std::uint32_t old_fg, old_bg, old_font; // the game's own (also what the game set since: a panel that
     bool old_paint_bg;                      // applies its scheme after it was restyled)
@@ -1257,6 +1700,30 @@ bool put_bg(void* object, std::uint32_t color, bool paint) {
     void* enable = slot_of(object, slot_paint_bg);
     return code_is(fn, code_set_bg, sizeof(code_set_bg)) && code_is(enable, code_paint_bg, sizeof(code_paint_bg)) &&
            call_u32(fn, object, color) && call_bool(enable, object, paint);
+}
+bool can_clear_focus_box(void* object, Kind k) {
+    void* paint_fn = (k == kind_button) ? slot_of(object, slot_paint_panel) : nullptr;
+    return paint_fn && code_is(paint_fn, code_btn_paint_head, sizeof(code_btn_paint_head)) &&
+           code_is(static_cast<unsigned char*>(paint_fn) + 0x0B, code_btn_paint_tail, sizeof(code_btn_paint_tail));
+}
+bool put_alignment(void* object, int align) {
+    void* fn = slot_of(object, slot_set_alignment);
+    if (!code_is(fn, code_set_alignment, sizeof(code_set_alignment))) return false;
+    void* inset_fn = (align == 1 || align == 4 || align == 7) ? slot_of(object, slot_set_inset) : nullptr;
+    if (inset_fn && !code_is(inset_fn, code_set_inset, sizeof(code_set_inset))) inset_fn = nullptr;
+    typedef void(__fastcall* SetAlignFn)(void*, void*, int);
+    typedef void(__fastcall* SetInsetFn)(void*, void*, int, int);
+    __try {
+        if (inset_fn) reinterpret_cast<SetInsetFn>(inset_fn)(object, nullptr, 0, 0);
+        reinterpret_cast<SetAlignFn>(fn)(object, nullptr, align);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool write_byte(void* object, std::size_t offset, unsigned char value) {
+    __try { *(static_cast<unsigned char*>(object) + offset) = value; return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 // Sets what differs from the style; false if a function's code differs.
 // A value that differs from what BLSE last saw was set by the game (its scheme, applied after the
@@ -1299,6 +1766,22 @@ bool apply_style(Style& s) {
             s.seen_font = s.font;
         }
     }
+    if ((s.kind == kind_label || s.kind == kind_button) && s.align_set && read_u32(s.object, label_alignment, now)) {
+        const int cur_align = static_cast<int>(now);
+        if (cur_align != s.seen_align) { s.old_align = s.seen_align = cur_align; }
+        std::uint32_t inset_x = 0;
+        const bool centered = (s.align == 1 || s.align == 4 || s.align == 7);
+        const bool bad_inset = centered && read_u32(s.object, label_inset_x, inset_x) && inset_x != 0;
+        if (cur_align != s.align || bad_inset) {
+            if (!put_alignment(s.object, s.align)) return false;
+            s.seen_align = s.align;
+        }
+    }
+    if (s.clear_focus_rect && s.kind == kind_button) {
+        unsigned char focus_rect = 0;
+        if (read_byte(s.object, button_focus_rect, focus_rect) && focus_rect != 0)
+            write_byte(s.object, button_focus_rect, 0);
+    }
     return true;
 }
 void restore_style(const Style& s) {
@@ -1306,6 +1789,8 @@ void restore_style(const Style& s) {
     if (s.fg_set) put_fg(s.object, s.old_fg);
     if (s.bg_set) put_bg(s.object, s.old_bg, s.old_paint_bg);
     if (s.font_set) put_font(s.object, s.kind, s.old_font);
+    if (s.align_set && (s.kind == kind_label || s.kind == kind_button)) put_alignment(s.object, s.old_align);
+    if (s.clear_focus_rect && s.old_focus_rect_saved && s.kind == kind_button) write_byte(s.object, button_focus_rect, s.old_focus_rect);
     if (s.border_set) {
         void* fn = slot_of(s.object, slot_paint_border);
         if (code_is(fn, code_paint_border, sizeof(code_paint_border))) call_bool(fn, s.object, s.old_border);
@@ -1338,6 +1823,10 @@ Style* style_for(Owner owner, void* object, Kind k) {
     unsigned char outlined = 0;
     read_byte(object, panel_paint_border, outlined);
     s.old_border = s.seen_border = outlined != 0;
+    std::uint32_t raw_align = 0;
+    if ((k == kind_label || k == kind_button) && read_u32(object, label_alignment, raw_align)) {
+        s.old_align = s.seen_align = static_cast<int>(raw_align);
+    }
     v.push_back(s);
     return &v.back();
 }
@@ -1389,6 +1878,28 @@ std::uint32_t panel_to_rgba(std::uint32_t c) {
 
 MenuResult menu_set_colors(Owner owner, const char* screen, const char* path, const std::uint32_t* fg, const std::uint32_t* bg) {
     if (!fg && !bg) return MenuResult::failed;
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter w;
+        w.u8(mop_set_colors);
+        w.str(screen); w.str(path ? path : "");
+        w.u8((fg ? 1u : 0u) | (bg ? 2u : 0u));
+        w.u32(fg ? *fg : 0u);
+        w.u32(bg ? *bg : 0u);
+        send_menu_op(w, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
+    if (path && std::strcmp(path, "__title") == 0) {
+        if (!fg) return MenuResult::failed;
+        unsigned vpanel = 0;
+        const MenuResult found = locate(screen, "", vpanel);
+        if (found != MenuResult::ok) return found;
+        Raw r = {};
+        if (!read_vpanel(vpanel, r) || !r.object || !rtti_derives_from(r.object, ".?AVFrame@vgui2@@"))
+            return MenuResult::wrong_kind;
+        const std::uint32_t col = rgba_to_panel(*fg);
+        return write_frame_title_color(r.object, col) ? MenuResult::ok : MenuResult::failed;
+    }
     void* object = nullptr;
     Kind k = kind_other;
     const MenuResult found = styled_panel(screen, path, object, k);
@@ -1402,6 +1913,14 @@ MenuResult menu_set_colors(Owner owner, const char* screen, const char* path, co
 }
 
 MenuResult menu_set_border(Owner owner, const char* screen, const char* path, bool visible) {
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter w;
+        w.u8(mop_set_border);
+        w.str(screen); w.str(path ? path : ""); w.u8(visible ? 1u : 0u);
+        send_menu_op(w, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     void* object = nullptr;
     Kind k = kind_other;
     const MenuResult found = styled_panel(screen, path, object, k);
@@ -1414,8 +1933,93 @@ MenuResult menu_set_border(Owner owner, const char* screen, const char* path, bo
     return apply_style(*s) ? MenuResult::ok : MenuResult::failed;
 }
 
+MenuResult menu_set_alignment(Owner owner, const char* screen, const char* path, int align) {
+    if (align < 0 || align > 8) return MenuResult::failed;
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter w;
+        w.u8(mop_set_alignment);
+        w.str(screen); w.str(path ? path : ""); w.i32(align);
+        send_menu_op(w, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
+    void* object = nullptr;
+    Kind k = kind_other;
+    const MenuResult found = styled_panel(screen, path, object, k);
+    if (found != MenuResult::ok) return found;
+    if (k != kind_label && k != kind_button) return MenuResult::not_label;
+    void* fn = slot_of(object, slot_set_alignment);
+    if (!code_is(fn, code_set_alignment, sizeof(code_set_alignment))) return MenuResult::failed;
+    Style* s = nullptr;
+    try { s = style_for(owner, object, k); } catch (...) { return MenuResult::failed; }
+    if (!s) return MenuResult::failed;
+    s->align_set = true;
+    s->align = align;
+    if (can_clear_focus_box(object, k)) {
+        if (!s->old_focus_rect_saved) {
+            unsigned char cur_fr = 0;
+            if (read_byte(object, button_focus_rect, cur_fr)) {
+                s->old_focus_rect = cur_fr;
+                s->old_focus_rect_saved = true;
+            }
+        }
+        s->clear_focus_rect = true;
+    }
+    // Apply immediately (including SetTextInset(0,0) for centered alignments), and let apply_style()
+    // keep it enforced whenever PropertySheet::PerformLayout resets PageTab alignment back to west.
+    if (!put_alignment(object, align)) return MenuResult::failed;
+    s->seen_align = align;
+    if (s->clear_focus_rect) write_byte(object, button_focus_rect, 0);
+    return MenuResult::ok;
+}
+
+namespace {
+MenuResult send_model_center_x(const char* screen, const char* path, float center_x_norm) {
+    if (!screen || !*screen) return MenuResult::failed;
+    LinkWriter w;
+    w.u8(mop_set_model_center_x);
+    w.str(screen); w.str(path ? path : ""); w.f32(center_x_norm);
+    send_menu_op(w, screen);
+    return split_linked() ? MenuResult::ok : MenuResult::failed;
+}
+}
+
+MenuResult menu_set_model_center_x(Owner owner, const char* screen, const char* path, float center_x_norm) {
+    if (!(center_x_norm >= 0.0f && center_x_norm <= 1.0f)) return MenuResult::failed;
+    if (world_py_owner(owner)) return send_model_center_x(screen, path, center_x_norm);
+    (void)owner;
+    unsigned vpanel = 0;
+    const MenuResult found = locate(screen, path, vpanel);
+    if (found != MenuResult::ok) return found;
+    Raw r = {};
+    if (!read_vpanel(vpanel, r) || !r.object) return MenuResult::failed;
+    if (!rtti_derives_from(r.object, ".?AVCStudiomodelPanel@@")) return MenuResult::wrong_kind;
+    // CStudiomodelPanel::Paint (client.dll 0x1018B5C0): off-axis frustum with half-FOV 20 deg
+    // (tan(20 deg) = 0.36397023426620234), translating model by (+0x60, +0x64, +0x68) when *(+0x5C) != 0.
+    constexpr float kTan20 = 0.36397023426620234f;
+    __try {
+        auto* p = static_cast<unsigned char*>(r.object);
+        if (*(p + 0x5C) == 0) return MenuResult::failed;
+        const float cam_z = *reinterpret_cast<const float*>(p + 0x68);
+        if (!(cam_z < -10.0f && cam_z > -600.0f)) return MenuResult::failed;
+        const float cam_x = (center_x_norm * 2.0f - 1.0f) * (-cam_z) * kTan20;
+        *reinterpret_cast<float*>(p + 0x60) = cam_x;
+        return MenuResult::ok;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return MenuResult::failed;
+    }
+}
+
 MenuResult menu_set_font(Owner owner, const char* screen, const char* path, const char* face, int size, int weight) {
     if (!valid_font_face(face) || size < 6 || size > 128 || weight < 100 || weight > 900) return MenuResult::failed;
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter w;
+        w.u8(mop_set_font);
+        w.str(screen); w.str(path ? path : ""); w.str(face); w.i32(size); w.i32(weight);
+        send_menu_op(w, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     void* object = nullptr;
     Kind k = kind_other;
     const MenuResult found = styled_panel(screen, path, object, k);
@@ -1433,6 +2037,14 @@ MenuResult menu_set_font(Owner owner, const char* screen, const char* path, cons
 }
 
 MenuResult menu_reset_style(Owner owner, const char* screen, const char* path) {
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter w;
+        w.u8(mop_reset_style);
+        w.str(screen); w.str(path ? path : "");
+        send_menu_op(w, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     void* object = nullptr;
     Kind k = kind_other;
     const MenuResult found = styled_panel(screen, path, object, k);
@@ -1451,6 +2063,14 @@ MenuResult menu_reset_style(Owner owner, const char* screen, const char* path) {
 
 MenuResult menu_set_hint(Owner owner, const char* screen, const char* path, const char* hint_given) {
     const std::string shown = ui_text(hint_given ? hint_given : "");
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter w;
+        w.u8(mop_set_hint);
+        w.str(screen); w.str(path ? path : ""); w.str(shown);
+        send_menu_op(w, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     const char* hint = shown.c_str();
     void* object = nullptr;
     unsigned vpanel = 0;
@@ -1494,6 +2114,16 @@ void forget_window(const std::string& name) {
 }
 
 MenuResult window_create(Owner owner, const char* name, const char* title_given, int x, int y, int w, int h) {
+    if (world_py_owner(owner)) {
+        const std::string shown = ui_text(title_given ? title_given : "");
+        if (!valid_window_name(name) || w <= 0 || h <= 0) return MenuResult::failed;
+        if (!world_has_window(name)) mirrored_windows().push_back(name);
+        LinkWriter lw;
+        lw.u8(mop_window_create);
+        lw.str(name); lw.str(shown); lw.i32(x); lw.i32(y); lw.i32(w); lw.i32(h);
+        send_menu_op(lw, name);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     if (split_refuse_window_feature("menus", "this is the world process of the split; menus live in the game window's process")) return MenuResult::failed;
     const std::string shown = ui_text(title_given ? title_given : "");
     const char* title = shown.c_str();
@@ -1534,6 +2164,14 @@ MenuResult window_create(Owner owner, const char* name, const char* title_given,
 }
 
 MenuResult window_show(Owner owner, const char* name, bool visible) {
+    if (world_py_owner(owner)) {
+        if (!valid_window_name(name)) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_window_show);
+        lw.str(name); lw.u8(visible ? 1u : 0u);
+        send_menu_op(lw, name);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     if (split_refuse_window_feature("menus", "this is the world process of the split; menus live in the game window's process")) return MenuResult::failed;
     if (!on_menu_thread() || !vgui_panels()) return MenuResult::failed;
     Window* w = window_named(name);
@@ -1545,6 +2183,21 @@ MenuResult window_show(Owner owner, const char* name, bool visible) {
 }
 
 MenuResult window_remove(Owner owner, const char* name) {
+    if (world_py_owner(owner)) {
+        if (!valid_window_name(name)) return MenuResult::failed;
+        const std::string key = menu_lower(name);
+        auto& mw = mirrored_windows();
+        for (auto it = mw.begin(); it != mw.end();) it = menu_lower(it->c_str()) == key ? mw.erase(it) : it + 1;
+        auto& rep = world_window_replay();
+        for (auto it = rep.begin(); it != rep.end();) it = it->window == key ? rep.erase(it) : it + 1;
+        mirrored_panels().erase(key);
+        mirrored_values().erase(key);
+        LinkWriter lw;
+        lw.u8(mop_window_remove);
+        lw.str(name);
+        send_menu_op(lw);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     if (split_refuse_window_feature("menus", "this is the world process of the split; menus live in the game window's process")) return MenuResult::failed;
     if (!on_menu_thread() || !vgui_panels()) return MenuResult::failed;
     Window* w = window_named(name);
@@ -1557,6 +2210,7 @@ MenuResult window_remove(Owner owner, const char* name) {
 }
 
 std::vector<std::string> window_names() {
+    if (split_role() == split_world) return mirrored_windows();
     std::vector<std::string> out;
     for (const auto& w : windows()) if (window_alive(w)) out.push_back(w.name);
     return out;
@@ -1567,13 +2221,33 @@ namespace {
 // crashed elsewhere), where destroying VGUI panels would race the game's painting.
 std::mutex removal_lock;
 std::vector<Owner> removals;
+std::atomic<bool> has_pending_removals{false};
 }
 
 void remove_menu_labels(Owner owner) {
     menu_unblock_owner(owner); // plain data: also before menus are installed (a plugin loading)
+    if (world_py_owner(owner)) {
+        for (const auto& wn : mirrored_windows()) {
+            const std::string wk = menu_lower(wn.c_str());
+            mirrored_panels().erase(wk);
+            mirrored_values().erase(wk);
+        }
+        world_window_replay().clear();
+        mirrored_windows().clear();
+        if (split_linked()) {
+            LinkWriter w;
+            w.u8(mop_owner_gone);
+            split_bridge_send("menu", w);
+        }
+        return;
+    }
     if (!on_menu_thread()) {
         if (!vgui_panels()) return; // menus not installed: nothing was added
-        try { std::lock_guard<std::mutex> hold(removal_lock); removals.push_back(owner); } catch (...) {}
+        try {
+            std::lock_guard<std::mutex> hold(removal_lock);
+            removals.push_back(owner);
+            has_pending_removals.store(true, std::memory_order_release);
+        } catch (...) {}
         return;
     }
     // Its restyled panels get the game's look back (b0.5.37).
@@ -1704,45 +2378,71 @@ bool any_button_added() {
 
 void menu_tick() {
     if (!on_menu_thread()) return;
-    std::vector<Owner> gone;
-    try { std::lock_guard<std::mutex> hold(removal_lock); gone.swap(removals); } catch (...) {}
-    for (Owner o : gone) remove_menu_labels(o);
+    if (has_pending_removals.load(std::memory_order_acquire)) {
+        std::vector<Owner> gone;
+        try {
+            std::lock_guard<std::mutex> hold(removal_lock);
+            gone.swap(removals);
+            has_pending_removals.store(false, std::memory_order_release);
+        } catch (...) {}
+        for (Owner o : gone) remove_menu_labels(o);
+    }
     adopt_shown_main_menu(); // the first main menu was never listed open
     try { menu_sounds_tick(); } catch (...) {} // one quick check unless sounds or hover listeners exist
     // Panels that are gone are forgotten; clicks VGUI delivered since the last paint are published
     // (here, not inside the game's click code: a subscriber may remove the button).
-    try {
-        auto& v = added();
-        v.erase(std::remove_if(v.begin(), v.end(), [](const Added& a) { return !alive(a); }), v.end());
-        std::vector<void*> clicks;
-        clicks.swap(pending_clicks);
-        for (void* object : clicks) publish_click(object);
-    } catch (...) {}
+    auto& v = added();
+    if (!v.empty() || !pending_clicks.empty()) {
+        try {
+            if (!v.empty()) v.erase(std::remove_if(v.begin(), v.end(), [](const Added& a) { return !alive(a); }), v.end());
+            if (!pending_clicks.empty()) {
+                std::vector<void*> clicks;
+                clicks.swap(pending_clicks);
+                for (void* object : clicks) publish_click(object);
+            }
+        } catch (...) {}
+    }
     // Styles: gone panels are forgotten, the others set again where the game changed them (b0.5.37).
     {
         auto& st = styles();
-        for (auto it = st.begin(); it != st.end();) {
-            if (!style_alive(*it)) { it = st.erase(it); continue; }
-            apply_style(*it);
-            ++it;
+        if (!st.empty()) {
+            for (auto it = st.begin(); it != st.end();) {
+                if (!style_alive(*it)) { it = st.erase(it); continue; }
+                apply_style(*it);
+                ++it;
+            }
         }
     }
     // Windows the player closed (their close button hides them) or the game deleted (b0.5.36).
-    try {
-        std::vector<std::string> closed;
-        for (auto& w : windows()) {
-            if (!w.shown) continue;
-            Raw r = {};
-            if (window_alive(w) && read_vpanel(window_vpanel(w), r) && r.visible) continue;
-            w.shown = false;
-            closed.push_back(w.name);
+    if (!windows().empty()) {
+        try {
+            std::vector<std::string> closed;
+            for (auto& w : windows()) {
+                if (!w.shown) continue;
+                Raw r = {};
+                if (window_alive(w) && read_vpanel(window_vpanel(w), r) && r.visible) continue;
+                w.shown = false;
+                closed.push_back(w.name);
+            }
+            for (const auto& n : closed) {
+                if (!window_named(n.c_str())) forget_window(n); // deleted: its panels went with it
+                send_windows_to_world();
+                if (MessageBus* bus = menu_bus()) bus->publish(BLSE_MSG_WINDOW_CLOSED, n.data(), n.size());
+            }
+        } catch (...) {}
+    }
+    if (!v.empty()) { try { poll_widgets(); } catch (...) {} } // b0.5.46
+    if (split_role() == split_screen && split_linked()) {
+        if (dirty_sync_windows) {
+            dirty_sync_windows = false;
+            send_windows_to_world();
         }
-        for (const auto& n : closed) {
-            if (!window_named(n.c_str())) forget_window(n); // deleted: its panels went with it
-            if (MessageBus* bus = menu_bus()) bus->publish(BLSE_MSG_WINDOW_CLOSED, n.data(), n.size());
+        if (!dirty_sync_screens().empty()) {
+            std::vector<std::string> screens;
+            screens.swap(dirty_sync_screens());
+            for (const auto& s : screens) menu_contents_bridge_sync_screen(s.c_str());
         }
-    } catch (...) {}
-    try { poll_widgets(); } catch (...) {} // b0.5.46
+    }
     if (!any_button_added()) { button_was_down = false; pending_release = 0; return; }
     const int vk = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
     const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0 && ours_in_front();
@@ -1813,9 +2513,21 @@ std::string shown_text(const char* text) { return text ? ui_text(text) : std::st
 
 MenuResult menu_add_checkbox(Owner owner, const char* screen, const char* parent_path, const char* name, const char* text, bool checked,
                              int x, int y, int w, int h) {
+    const std::string shown = shown_text(text);
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen || !name || !*name) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_add_checkbox);
+        lw.str(screen); lw.str(parent_path ? parent_path : ""); lw.str(name); lw.str(shown);
+        lw.u8(checked ? 1u : 0u);
+        lw.i32(x); lw.i32(y); lw.i32(w); lw.i32(h);
+        send_menu_op(lw, screen);
+        const std::string p = parent_path && *parent_path ? std::string(parent_path) + "/" + name : std::string(name);
+        update_cached_value(screen, p.c_str(), checked ? "1" : "0");
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     void* made = nullptr;
     bool fresh = false;
-    const std::string shown = shown_text(text);
     const MenuResult r = add_widget(Widget::checkbox, owner, screen, parent_path, name, shown.c_str(), 0, x, y, w, h, &made, &fresh);
     if (r != MenuResult::ok) return r;
     const MenuResult t = set_label_text(made, shown.c_str());
@@ -1827,6 +2539,18 @@ MenuResult menu_add_checkbox(Owner owner, const char* screen, const char* parent
 MenuResult menu_add_slider(Owner owner, const char* screen, const char* parent_path, const char* name, int minimum, int maximum, int value,
                            int x, int y, int w, int h) {
     if (maximum <= minimum) return MenuResult::failed;
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen || !name || !*name) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_add_slider);
+        lw.str(screen); lw.str(parent_path ? parent_path : ""); lw.str(name);
+        lw.i32(minimum); lw.i32(maximum); lw.i32(value);
+        lw.i32(x); lw.i32(y); lw.i32(w); lw.i32(h);
+        send_menu_op(lw, screen);
+        const std::string p = parent_path && *parent_path ? std::string(parent_path) + "/" + name : std::string(name);
+        update_cached_value(screen, p.c_str(), std::to_string(value).c_str());
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     void* made = nullptr;
     bool fresh = false;
     const MenuResult r = add_widget(Widget::slider, owner, screen, parent_path, name, nullptr, 0, x, y, w, h, &made, &fresh);
@@ -1851,6 +2575,21 @@ MenuResult menu_add_slider(Owner owner, const char* screen, const char* parent_p
 MenuResult menu_add_dropdown(Owner owner, const char* screen, const char* parent_path, const char* name, const std::vector<std::string>& items,
                              const char* selected, int x, int y, int w, int h) {
     if (items.empty() || items.size() > 256) return MenuResult::failed;
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen || !name || !*name) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_add_dropdown);
+        lw.str(screen); lw.str(parent_path ? parent_path : ""); lw.str(name);
+        lw.u16(static_cast<std::uint16_t>(items.size()));
+        for (const auto& it : items) lw.str(it);
+        const std::string first = shown_text(selected && *selected ? selected : items[0].c_str());
+        lw.str(first);
+        lw.i32(x); lw.i32(y); lw.i32(w); lw.i32(h);
+        send_menu_op(lw, screen);
+        const std::string p = parent_path && *parent_path ? std::string(parent_path) + "/" + name : std::string(name);
+        update_cached_value(screen, p.c_str(), first.c_str());
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     void* made = nullptr;
     bool fresh = false;
     const int lines = items.size() < 12 ? static_cast<int>(items.size()) : 12;
@@ -1865,6 +2604,22 @@ MenuResult menu_add_dropdown(Owner owner, const char* screen, const char* parent
 }
 
 MenuResult menu_add_progress(Owner owner, const char* screen, const char* parent_path, const char* name, float value, int x, int y, int w, int h) {
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen || !name || !*name) return MenuResult::failed;
+        if (!(value >= 0.0f)) value = 0.0f;
+        if (value > 1.0f) value = 1.0f;
+        LinkWriter lw;
+        lw.u8(mop_add_progress);
+        lw.str(screen); lw.str(parent_path ? parent_path : ""); lw.str(name);
+        lw.f32(value);
+        lw.i32(x); lw.i32(y); lw.i32(w); lw.i32(h);
+        send_menu_op(lw, screen);
+        char text[32];
+        sprintf_s(text, "%f", static_cast<double>(value));
+        const std::string p = parent_path && *parent_path ? std::string(parent_path) + "/" + name : std::string(name);
+        update_cached_value(screen, p.c_str(), text);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     void* made = nullptr;
     bool fresh = false;
     const MenuResult r = add_widget(Widget::progress, owner, screen, parent_path, name, nullptr, 0, x, y, w, h, &made, &fresh);
@@ -1877,6 +2632,15 @@ MenuResult menu_add_progress(Owner owner, const char* screen, const char* parent
 }
 
 MenuResult menu_add_list(Owner owner, const char* screen, const char* parent_path, const char* name, int x, int y, int w, int h) {
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen || !name || !*name) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_add_list);
+        lw.str(screen); lw.str(parent_path ? parent_path : ""); lw.str(name);
+        lw.i32(x); lw.i32(y); lw.i32(w); lw.i32(h);
+        send_menu_op(lw, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     void* made = nullptr;
     bool fresh = false;
     return add_widget(Widget::list, owner, screen, parent_path, name, nullptr, 0, x, y, w, h, &made, &fresh);
@@ -1884,6 +2648,14 @@ MenuResult menu_add_list(Owner owner, const char* screen, const char* parent_pat
 
 MenuResult menu_list_add(Owner owner, const char* screen, const char* list_path, const char* row, const char* text, int height) {
     if (!row || !*row || std::strchr(row, '/') || row[0] == '#' || height < 8 || height > 512) return MenuResult::failed;
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_list_add);
+        lw.str(screen); lw.str(list_path ? list_path : ""); lw.str(row); lw.str(shown_text(text)); lw.i32(height);
+        send_menu_op(lw, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     unsigned vpanel = 0;
     void* list = nullptr;
     const MenuResult found = locate(screen, list_path, vpanel, &list);
@@ -1931,6 +2703,14 @@ MenuResult menu_list_add(Owner owner, const char* screen, const char* list_path,
 }
 
 MenuResult menu_list_clear(Owner owner, const char* screen, const char* list_path) {
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_list_clear);
+        lw.str(screen); lw.str(list_path ? list_path : "");
+        send_menu_op(lw, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     unsigned vpanel = 0;
     void* list = nullptr;
     const MenuResult found = locate(screen, list_path, vpanel, &list);
@@ -1949,6 +2729,24 @@ MenuResult menu_list_clear(Owner owner, const char* screen, const char* list_pat
 }
 
 MenuResult menu_value(const char* screen, const char* path, std::string& out) {
+    if (split_role() == split_world) {
+        if (!screen || !*screen) return MenuResult::not_open;
+        const std::string ks = menu_lower(screen);
+        const std::string kp = menu_lower(path);
+        const auto sit = mirrored_values().find(ks);
+        if (sit != mirrored_values().end()) {
+            const auto pit = sit->second.find(kp);
+            if (pit != sit->second.end()) { out = pit->second; return MenuResult::ok; }
+        }
+        const auto mit = mirrored_panels().find(ks);
+        if (mit != mirrored_panels().end()) {
+            for (const auto& p : mit->second) {
+                if (menu_lower(p.path.c_str()) == kp && p.kind == "text_entry") { out = p.text; return MenuResult::ok; }
+            }
+            return MenuResult::not_found;
+        }
+        return MenuResult::not_open;
+    }
     unsigned vpanel = 0;
     void* object = nullptr;
     const MenuResult found = locate(screen, path, vpanel, &object);
@@ -1957,6 +2755,16 @@ MenuResult menu_value(const char* screen, const char* path, std::string& out) {
 }
 
 MenuResult menu_set_value(const char* screen, const char* path, const char* value) {
+    if (world_py_call()) {
+        if (!screen || !*screen) return MenuResult::failed;
+        const std::string shown = shown_text(value);
+        LinkWriter lw;
+        lw.u8(mop_set_value);
+        lw.str(screen); lw.str(path ? path : ""); lw.str(shown);
+        send_menu_op(lw, screen);
+        update_cached_value(screen, path, shown.c_str());
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     unsigned vpanel = 0;
     void* object = nullptr;
     const MenuResult found = locate(screen, path, vpanel, &object);
@@ -1969,6 +2777,16 @@ MenuResult menu_set_value(const char* screen, const char* path, const char* valu
 
 MenuResult menu_set_items(Owner owner, const char* screen, const char* path, const std::vector<std::string>& items) {
     if (items.size() > 256) return MenuResult::failed;
+    if (world_py_owner(owner)) {
+        if (!screen || !*screen) return MenuResult::failed;
+        LinkWriter lw;
+        lw.u8(mop_set_items);
+        lw.str(screen); lw.str(path ? path : "");
+        lw.u16(static_cast<std::uint16_t>(items.size()));
+        for (const auto& it : items) lw.str(it);
+        send_menu_op(lw, screen);
+        return split_linked() ? MenuResult::ok : MenuResult::failed;
+    }
     unsigned vpanel = 0;
     void* object = nullptr;
     const MenuResult found = locate(screen, path, vpanel, &object);
@@ -1978,6 +2796,84 @@ MenuResult menu_set_items(Owner owner, const char* screen, const char* path, con
     const MenuResult r = set_combo_items(object, items);
     note_value(object);
     return r;
+}
+
+namespace {
+bool read_chargen_pools_zero(const void* stats_panel) {
+    if (!stats_panel) return false;
+    __try {
+        // Matches client.dll CharEditStatsPanel::OnCommand("accept") (0x10180E20):
+        // checks 7 pool counts at stats_panel + 128, stride 8 bytes.
+        const auto* base = static_cast<const unsigned char*>(stats_panel) + 128;
+        for (int i = 0; i < 7; ++i) {
+            const int pool = *reinterpret_cast<const int*>(base + i * 8);
+            if (pool != 0) return false;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+}
+
+bool chargen_can_accept() {
+    std::vector<MenuPanel> panels;
+    if (!menu_panels("character", panels)) return false;
+    std::string stats_path, name_text;
+    for (const MenuPanel& p : panels) {
+        if (p.cls == "CharEditStatsPanel") stats_path = p.path;
+        else if (p.path == "Name" && p.kind == "text_entry") name_text = p.text;
+    }
+    if (stats_path.empty()) return false;
+    std::size_t a = 0, b = name_text.size();
+    while (a < b && static_cast<unsigned char>(name_text[a]) <= ' ') ++a;
+    while (b > a && static_cast<unsigned char>(name_text[b - 1]) <= ' ') --b;
+    const std::string trimmed = name_text.substr(a, b - a);
+    if (trimmed.empty() || _stricmp(trimmed.c_str(), "Unnamed") == 0) return false;
+    unsigned vpanel = 0;
+    void* stats_obj = nullptr;
+    if (locate("character", stats_path.c_str(), vpanel, &stats_obj) != MenuResult::ok || !stats_obj) return false;
+    return read_chargen_pools_zero(stats_obj);
+}
+
+int menu_input_flags() {
+    if (!on_menu_thread()) return 0;
+    HMODULE vgui = GetModuleHandleW(L"vgui2.dll");
+    auto create = vgui ? reinterpret_cast<CreateInterfaceFn>(GetProcAddress(vgui, "CreateInterface")) : nullptr;
+    int code = 0;
+    void* input = create ? create("VGUI_Input004", &code) : nullptr;
+    if (!input) return 0;
+    // Verified in vgui2.dll (CInputWin32):
+    //   slot 3  GetFocus():           mov eax,[ecx+3B0h]; push eax; call ...
+    //   slot 24 GetAppModalSurface(): mov eax,[ecx+3A4h]; ret
+    //   slot 35 GetMouseCapture():    mov eax,[ecx+3A0h]; ret
+    static const unsigned char code_get_focus[8] = {0x8B, 0x81, 0xB0, 0x03, 0x00, 0x00, 0x50, 0xE8};
+    static const unsigned char code_get_modal[7] = {0x8B, 0x81, 0xA4, 0x03, 0x00, 0x00, 0xC3};
+    static const unsigned char code_get_capture[7] = {0x8B, 0x81, 0xA0, 0x03, 0x00, 0x00, 0xC3};
+    int flags = 0;
+    void* fn_focus = slot_of(input, 3);
+    std::uint32_t focus_vp = 0;
+    if (code_is(fn_focus, code_get_focus, sizeof(code_get_focus)) && call_get_u32(fn_focus, input, focus_vp) && focus_vp) {
+        Raw r = {};
+        if (read_vpanel(focus_vp, r) && r.object &&
+            rtti_derives_from(r.object, entry_type) && !rtti_derives_from(r.object, combo_type)) {
+            flags |= BLSE_MENU_INPUT_TEXT_FOCUS;
+        }
+    }
+    void* fn_capture = slot_of(input, 35);
+    std::uint32_t cap_vp = 0;
+    if (code_is(fn_capture, code_get_capture, sizeof(code_get_capture)) && call_get_u32(fn_capture, input, cap_vp) && cap_vp) {
+        flags |= BLSE_MENU_INPUT_CAPTURE;
+    }
+    void* fn_modal = slot_of(input, 24);
+    std::uint32_t modal_vp = 0;
+    if (code_is(fn_modal, code_get_modal, sizeof(code_get_modal)) && call_get_u32(fn_modal, input, modal_vp) && modal_vp) {
+        Raw r = {};
+        if (read_vpanel(modal_vp, r) && r.object && !rtti_derives_from(r.object, frame_type)) {
+            flags |= BLSE_MENU_INPUT_CAPTURE;
+        }
+    }
+    return flags;
 }
 
 // ---------------------------------------------------------------- menu sounds
@@ -2268,4 +3164,416 @@ void reset_menu_sounds() {
 }
 }
 std::size_t menu_sound_copy_count() { return static_cast<std::size_t>(copy_count); }
+
+// ================================================================ 0.8: split-link menu/window dispatch
+void menu_contents_bridge_sync_screen(const char* screen) {
+    if (split_role() != split_screen || !split_linked() || !screen || !*screen) return;
+    std::vector<MenuPanel> list;
+    if (!menu_panels(screen, list)) return;
+    if (list.size() > 512) list.resize(512);
+    LinkWriter w;
+    w.u8(mop_panels_sync);
+    w.str(screen);
+    w.u16(static_cast<std::uint16_t>(list.size()));
+    for (const auto& p : list) {
+        w.str(p.path);
+        w.str(p.cls);
+        w.str(p.kind);
+        w.str(p.text);
+        w.str(p.image);
+        w.str(p.command);
+        w.u8((p.label ? 1u : 0u) | (p.visible ? 2u : 0u));
+        w.i32(p.x); w.i32(p.y); w.i32(p.w); w.i32(p.h);
+        std::string val;
+        const bool has_val = menu_value(screen, p.path.c_str(), val) == MenuResult::ok;
+        w.u8(has_val ? 1u : 0u);
+        if (has_val) w.str(val);
+    }
+    split_bridge_send("menu", w);
+}
+
+void menu_contents_bridge_screen_closed(const char* screen) {
+    if (split_role() != split_screen || !split_linked() || !screen || !*screen) return;
+    LinkWriter w;
+    w.u8(mop_panels_sync);
+    w.str(screen);
+    w.u16(0xFFFFu);
+    split_bridge_send("menu", w);
+}
+
+namespace {
+void on_menu_contents_msg(LinkReader& r) {
+    const std::uint8_t op = r.u8();
+    if (!r.ok()) return;
+    if (split_role() == split_screen) {
+        std::string sync_screen;
+        bool sync_windows = false;
+        switch (op) {
+        case mop_window_create: {
+            const std::string name = r.str(), title = r.str();
+            const int x = r.i32(), y = r.i32(), w = r.i32(), h = r.i32();
+            if (!r.at_end()) return;
+            window_create(remote_python_owner, name.c_str(), title.c_str(), x, y, w, h);
+            sync_screen = name;
+            sync_windows = true;
+            break;
+        }
+        case mop_window_show: {
+            const std::string name = r.str();
+            const bool vis = r.u8() != 0;
+            if (!r.at_end()) return;
+            window_show(remote_python_owner, name.c_str(), vis);
+            sync_screen = name;
+            sync_windows = true;
+            break;
+        }
+        case mop_window_remove: {
+            const std::string name = r.str();
+            if (!r.at_end()) return;
+            window_remove(remote_python_owner, name.c_str());
+            menu_contents_bridge_screen_closed(name.c_str());
+            sync_windows = true;
+            break;
+        }
+        case mop_set_text: {
+            const std::string s = r.str(), p = r.str(), t = r.str();
+            if (!r.at_end()) return;
+            menu_set_text(s.c_str(), p.c_str(), t.c_str());
+            sync_screen = s;
+            break;
+        }
+        case mop_set_visible: {
+            const std::string s = r.str(), p = r.str();
+            const bool v = r.u8() != 0;
+            if (!r.at_end()) return;
+            menu_set_visible(s.c_str(), p.c_str(), v);
+            sync_screen = s;
+            break;
+        }
+        case mop_move: {
+            const std::string s = r.str(), p = r.str();
+            const int x = r.i32(), y = r.i32(), w = r.i32(), h = r.i32();
+            if (!r.at_end()) return;
+            menu_move(s.c_str(), p.c_str(), x, y, w, h);
+            sync_screen = s;
+            break;
+        }
+        case mop_set_image: {
+            const std::string s = r.str(), p = r.str(), img = r.str();
+            if (!r.at_end()) return;
+            menu_set_image(s.c_str(), p.c_str(), img.c_str());
+            sync_screen = s;
+            break;
+        }
+        case mop_press: {
+            const std::string s = r.str(), p = r.str();
+            if (!r.at_end()) return;
+            menu_press(s.c_str(), p.c_str());
+            break;
+        }
+        case mop_command: {
+            const std::string s = r.str(), p = r.str(), c = r.str();
+            if (!r.at_end()) return;
+            menu_command(s.c_str(), p.c_str(), c.c_str());
+            break;
+        }
+        case mop_hover: {
+            const std::string s = r.str(), p = r.str();
+            const bool entered = r.u8() != 0;
+            if (!r.at_end()) return;
+            menu_hover(s.c_str(), p.c_str(), entered);
+            break;
+        }
+        case mop_add_label: {
+            const std::string s = r.str(), par = r.str(), name = r.str(), text = r.str();
+            const int x = r.i32(), y = r.i32(), w = r.i32(), h = r.i32();
+            if (!r.at_end()) return;
+            menu_add_label(remote_python_owner, s.c_str(), par.c_str(), name.c_str(), text.c_str(), x, y, w, h);
+            sync_screen = s;
+            break;
+        }
+        case mop_add_button: {
+            const std::string s = r.str(), par = r.str(), name = r.str(), text = r.str();
+            const int x = r.i32(), y = r.i32(), w = r.i32(), h = r.i32();
+            if (!r.at_end()) return;
+            menu_add_button(remote_python_owner, s.c_str(), par.c_str(), name.c_str(), text.c_str(), x, y, w, h);
+            sync_screen = s;
+            break;
+        }
+        case mop_add_image: {
+            const std::string s = r.str(), par = r.str(), name = r.str(), img = r.str();
+            const int x = r.i32(), y = r.i32(), w = r.i32(), h = r.i32();
+            if (!r.at_end()) return;
+            menu_add_image(remote_python_owner, s.c_str(), par.c_str(), name.c_str(), img.c_str(), x, y, w, h);
+            sync_screen = s;
+            break;
+        }
+        case mop_add_text_entry: {
+            const std::string s = r.str(), par = r.str(), name = r.str(), text = r.str();
+            const int x = r.i32(), y = r.i32(), w = r.i32(), h = r.i32();
+            const bool ml = r.u8() != 0;
+            if (!r.at_end()) return;
+            menu_add_text_entry(remote_python_owner, s.c_str(), par.c_str(), name.c_str(), text.c_str(), x, y, w, h, ml);
+            sync_screen = s;
+            break;
+        }
+        case mop_add_checkbox: {
+            const std::string s = r.str(), par = r.str(), name = r.str(), text = r.str();
+            const bool chk = r.u8() != 0;
+            const int x = r.i32(), y = r.i32(), w = r.i32(), h = r.i32();
+            if (!r.at_end()) return;
+            menu_add_checkbox(remote_python_owner, s.c_str(), par.c_str(), name.c_str(), text.c_str(), chk, x, y, w, h);
+            sync_screen = s;
+            break;
+        }
+        case mop_add_slider: {
+            const std::string s = r.str(), par = r.str(), name = r.str();
+            const int mn = r.i32(), mx = r.i32(), val = r.i32();
+            const int x = r.i32(), y = r.i32(), w = r.i32(), h = r.i32();
+            if (!r.at_end()) return;
+            menu_add_slider(remote_python_owner, s.c_str(), par.c_str(), name.c_str(), mn, mx, val, x, y, w, h);
+            sync_screen = s;
+            break;
+        }
+        case mop_add_dropdown: {
+            const std::string s = r.str(), par = r.str(), name = r.str();
+            const std::uint16_t n = r.u16();
+            if (n > 256) return;
+            std::vector<std::string> items;
+            items.reserve(n);
+            for (std::uint16_t i = 0; i < n && r.ok(); ++i) items.push_back(r.str());
+            const std::string sel = r.str();
+            const int x = r.i32(), y = r.i32(), w = r.i32(), h = r.i32();
+            if (!r.at_end()) return;
+            menu_add_dropdown(remote_python_owner, s.c_str(), par.c_str(), name.c_str(), items, sel.c_str(), x, y, w, h);
+            sync_screen = s;
+            break;
+        }
+        case mop_add_progress: {
+            const std::string s = r.str(), par = r.str(), name = r.str();
+            const float val = r.f32();
+            const int x = r.i32(), y = r.i32(), w = r.i32(), h = r.i32();
+            if (!r.at_end()) return;
+            menu_add_progress(remote_python_owner, s.c_str(), par.c_str(), name.c_str(), val, x, y, w, h);
+            sync_screen = s;
+            break;
+        }
+        case mop_add_list: {
+            const std::string s = r.str(), par = r.str(), name = r.str();
+            const int x = r.i32(), y = r.i32(), w = r.i32(), h = r.i32();
+            if (!r.at_end()) return;
+            menu_add_list(remote_python_owner, s.c_str(), par.c_str(), name.c_str(), x, y, w, h);
+            sync_screen = s;
+            break;
+        }
+        case mop_list_add: {
+            const std::string s = r.str(), lp = r.str(), row = r.str(), text = r.str();
+            const int height = r.i32();
+            if (!r.at_end()) return;
+            menu_list_add(remote_python_owner, s.c_str(), lp.c_str(), row.c_str(), text.c_str(), height);
+            sync_screen = s;
+            break;
+        }
+        case mop_list_clear: {
+            const std::string s = r.str(), lp = r.str();
+            if (!r.at_end()) return;
+            menu_list_clear(remote_python_owner, s.c_str(), lp.c_str());
+            sync_screen = s;
+            break;
+        }
+        case mop_remove: {
+            const std::string s = r.str(), p = r.str();
+            if (!r.at_end()) return;
+            menu_remove(remote_python_owner, s.c_str(), p.c_str());
+            sync_screen = s;
+            break;
+        }
+        case mop_set_colors: {
+            const std::string s = r.str(), p = r.str();
+            const std::uint8_t mask = r.u8();
+            const std::uint32_t fg = r.u32(), bg = r.u32();
+            if (!r.at_end()) return;
+            menu_set_colors(remote_python_owner, s.c_str(), p.c_str(), (mask & 1u) ? &fg : nullptr, (mask & 2u) ? &bg : nullptr);
+            break;
+        }
+        case mop_set_font: {
+            const std::string s = r.str(), p = r.str(), face = r.str();
+            const int sz = r.i32(), wt = r.i32();
+            if (!r.at_end()) return;
+            menu_set_font(remote_python_owner, s.c_str(), p.c_str(), face.c_str(), sz, wt);
+            break;
+        }
+        case mop_set_border: {
+            const std::string s = r.str(), p = r.str();
+            const bool vis = r.u8() != 0;
+            if (!r.at_end()) return;
+            menu_set_border(remote_python_owner, s.c_str(), p.c_str(), vis);
+            break;
+        }
+        case mop_set_alignment: {
+            const std::string s = r.str(), p = r.str();
+            const int al = r.i32();
+            if (!r.at_end()) return;
+            menu_set_alignment(remote_python_owner, s.c_str(), p.c_str(), al);
+            break;
+        }
+        case mop_set_model_center_x: {
+            const std::string s = r.str(), p = r.str();
+            const float cx = r.f32();
+            if (!r.at_end()) return;
+            menu_set_model_center_x(remote_python_owner, s.c_str(), p.c_str(), cx);
+            break;
+        }
+        case mop_reset_style: {
+            const std::string s = r.str(), p = r.str();
+            if (!r.at_end()) return;
+            menu_reset_style(remote_python_owner, s.c_str(), p.c_str());
+            break;
+        }
+        case mop_set_hint: {
+            const std::string s = r.str(), p = r.str(), hint = r.str();
+            if (!r.at_end()) return;
+            menu_set_hint(remote_python_owner, s.c_str(), p.c_str(), hint.c_str());
+            break;
+        }
+        case mop_set_value: {
+            const std::string s = r.str(), p = r.str(), val = r.str();
+            if (!r.at_end()) return;
+            menu_set_value(s.c_str(), p.c_str(), val.c_str());
+            sync_screen = s;
+            break;
+        }
+        case mop_set_items: {
+            const std::string s = r.str(), p = r.str();
+            const std::uint16_t n = r.u16();
+            if (n > 256) return;
+            std::vector<std::string> items;
+            items.reserve(n);
+            for (std::uint16_t i = 0; i < n && r.ok(); ++i) items.push_back(r.str());
+            if (!r.at_end()) return;
+            menu_set_items(remote_python_owner, s.c_str(), p.c_str(), items);
+            sync_screen = s;
+            break;
+        }
+        case mop_owner_gone:
+            if (!r.at_end()) return;
+            remove_menu_labels(remote_python_owner);
+            sync_windows = true;
+            break;
+        default: break;
+        }
+        if (sync_windows) dirty_sync_windows = true;
+        if (!sync_screen.empty()) {
+            const std::string k = menu_lower(sync_screen.c_str());
+            bool seen = false;
+            for (const auto& existing : dirty_sync_screens()) {
+                if (menu_lower(existing.c_str()) == k) { seen = true; break; }
+            }
+            if (!seen) dirty_sync_screens().push_back(sync_screen);
+        }
+    } else if (split_role() == split_world) {
+        if (op == mop_panels_sync) {
+            const std::string screen = r.str();
+            const std::uint16_t n = r.u16();
+            const std::string key = menu_lower(screen.c_str());
+            if (n == 0xFFFFu) {
+                if (!r.at_end()) return;
+                mirrored_panels().erase(key);
+                mirrored_values().erase(key);
+                return;
+            }
+            if (n > 512) return;
+            std::vector<MenuPanel> list;
+            list.reserve(n);
+            std::map<std::string, std::string> vals;
+            for (std::uint16_t i = 0; i < n && r.ok(); ++i) {
+                MenuPanel p;
+                p.path = r.str();
+                p.cls = r.str();
+                p.kind = r.str();
+                p.text = r.str();
+                p.image = r.str();
+                p.command = r.str();
+                const std::uint8_t fl = r.u8();
+                p.label = (fl & 1u) != 0;
+                p.visible = (fl & 2u) != 0;
+                p.x = r.i32(); p.y = r.i32(); p.w = r.i32(); p.h = r.i32();
+                const bool has_val = r.u8() != 0;
+                if (has_val) vals[menu_lower(p.path.c_str())] = r.str();
+                list.push_back(std::move(p));
+            }
+            if (!r.at_end()) return;
+            mirrored_panels()[key] = std::move(list);
+            mirrored_values()[key] = std::move(vals);
+        } else if (op == mop_windows_sync) {
+            const std::uint16_t n = r.u16();
+            if (n > 128) return;
+            std::vector<std::string> names;
+            names.reserve(n);
+            for (std::uint16_t i = 0; i < n && r.ok(); ++i) names.push_back(r.str());
+            if (!r.at_end()) return;
+            mirrored_windows() = std::move(names);
+        } else if (op == mop_value_update) {
+            const std::string screen = r.str(), path = r.str(), val = r.str();
+            if (!r.at_end()) return;
+            update_cached_value(screen.c_str(), path.c_str(), val.c_str());
+        }
+    }
+}
+
+void replay_world_windows(bool clear_first) {
+    if (split_role() != split_world || !split_linked()) return;
+    if (clear_first) {
+        LinkWriter wc;
+        wc.u8(mop_owner_gone);
+        split_bridge_send("menu", wc);
+    }
+    for (const auto& entry : world_window_replay()) {
+        // entry.payload is already version-prefixed binary LinkWriter data; send directly.
+        split_bridge_send_raw("menu", entry.payload);
+    }
+}
+
+void on_menu_contents_link_up() {
+    if (split_role() == split_world) {
+        replay_world_windows(true);
+    } else if (split_role() == split_screen) {
+        send_windows_to_world();
+        for (const auto& name : open_screen_names()) menu_contents_bridge_sync_screen(name.c_str());
+    }
+}
+
+void on_menu_contents_link_down() {
+    if (split_role() == split_world) {
+        mirrored_panels().clear();
+        mirrored_values().clear();
+    } else if (split_role() == split_screen) {
+        dirty_sync_screens().clear();
+        dirty_sync_windows = false;
+    }
+}
+
+void on_menu_contents_snapshot() { replay_world_windows(false); }
+
+void on_menu_contents_drop() {
+    if (split_role() == split_screen) {
+        dirty_sync_screens().clear();
+        dirty_sync_windows = false;
+        remove_menu_labels(remote_python_owner);
+    }
+}
+}
+
+void init_menu_contents_split() {
+    if (menu_split_wired) return;
+    menu_split_wired = true;
+    split_bridge_on("menu", on_menu_contents_msg);
+    split_bridge_on_link(on_menu_contents_link_up, on_menu_contents_link_down);
+    split_bridge_snapshot(on_menu_contents_snapshot);
+    split_bridge_on_drop(on_menu_contents_drop);
+}
+
+#ifdef BLSE_OFFLINE_TESTS
+std::size_t menu_contents_test_replay_size() { return world_window_replay().size(); }
+#endif
 }

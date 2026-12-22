@@ -45,6 +45,30 @@ const void* entity_by_index(int index) {
     return list ? entry_entity(list, index, false, 0) : nullptr;
 }
 
+namespace {
+int scan_non_null_raw(const unsigned char* list, int start, int end, const void** out, int capacity) {
+    int count = 0;
+    __try {
+        const unsigned char* entry = list + 4 + static_cast<std::size_t>(start) * 12;
+        for (int i = start; i < end && count < capacity; ++i, entry += 12) {
+            const void* e = *reinterpret_cast<const void* const*>(entry);
+            if (e) out[count++] = e;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return count;
+}
+}
+
+int list_non_null_entities(int start, int end, const void** out, int capacity) {
+    if (!out || capacity <= 0) return 0;
+    if (start < 0) start = 0;
+    if (end > max_entities) end = max_entities;
+    if (start >= end) return 0;
+    const unsigned char* list = list_base();
+    return list ? scan_non_null_raw(list, start, end, out, capacity) : 0;
+}
+
 std::string entity_classname(const void* entity) {
     char text[128] = "";
     if (entity) read_entity_string(entity, 0x11c, text);
@@ -54,6 +78,15 @@ std::string entity_classname(const void* entity) {
 std::string entity_name(const void* entity) {
     char text[128] = "";
     if (entity) read_entity_string(entity, 0x26c, text);
+    return text;
+}
+
+std::string player_character_name() {
+    // CBasePlayer::pl (+0x2068) + CPlayerState::netname (+0x10) = +0x2078 (FIELD_STRING).
+    // (CVampirePlayer::m_sPlayerName at +0x1c54 holds a dangling Cmd_Argv pointer from vplayername.)
+    const void* player = entity_by_index(1);
+    char text[128] = "";
+    if (player && is_character(player)) read_entity_string(player, 0x2078, text);
     return text;
 }
 
@@ -110,9 +143,13 @@ const void* stat_list_owner(const void* list, int index) {
     }
 }
 namespace {
-bool read_handles(const void* character, std::uint32_t (&handles)[inventory_slots]) {
+InventoryOverflowReader g_overflow_reader = nullptr;
+int g_active_inventory_slots = inventory_slots;
+
+bool read_inline_handles(const void* character, std::uint32_t* handles, int count) {
     __try {
-        std::memcpy(handles, static_cast<const unsigned char*>(character) + inventory_offset, sizeof(handles));
+        std::memcpy(handles, static_cast<const unsigned char*>(character) + inventory_offset,
+                    static_cast<std::size_t>(count) * sizeof(std::uint32_t));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -120,21 +157,39 @@ bool read_handles(const void* character, std::uint32_t (&handles)[inventory_slot
 }
 }
 
+void set_inventory_overflow_reader(InventoryOverflowReader reader, int total_slots) {
+    g_overflow_reader = reader;
+    g_active_inventory_slots = (reader && total_slots > inventory_slots) ? total_slots : inventory_slots;
+}
+
+int active_inventory_slots() { return g_active_inventory_slots; }
+
+bool read_inventory_handles(const void* character, std::vector<std::uint32_t>& out) {
+    out.clear();
+    if (!character) return false;
+    if (g_overflow_reader) return g_overflow_reader(character, out);
+    out.resize(inventory_slots, 0xFFFFFFFFu);
+    return read_inline_handles(character, out.data(), inventory_slots);
+}
+
 int inventory_slot(const void* character, const void* item) {
-    std::uint32_t handles[inventory_slots];
-    if (!item || !is_character(character) || !read_handles(character, handles)) return -1;
-    for (int slot = 0; slot < inventory_slots; ++slot)
-        if (handles[slot] != 0xFFFFFFFFu && entity_from_handle(handles[slot]) == item) return slot;
+    std::vector<std::uint32_t> handles;
+    if (!item || !is_character(character) || !read_inventory_handles(character, handles)) return -1;
+    for (int slot = 0; slot < static_cast<int>(handles.size()); ++slot)
+        if (handles[static_cast<std::size_t>(slot)] != 0xFFFFFFFFu &&
+            entity_from_handle(handles[static_cast<std::size_t>(slot)]) == item) return slot;
     return -1;
 }
 
 bool read_inventory(const void* character, std::vector<InventoryItem>& out) {
     out.clear();
     if (!is_character(character)) return false;
-    std::uint32_t handles[inventory_slots];
-    if (!read_handles(character, handles)) return false;
-    for (int slot = 0; slot < inventory_slots; ++slot) {
-        const void* item = entity_from_handle(handles[slot]);
+    std::vector<std::uint32_t> handles;
+    if (!read_inventory_handles(character, handles)) return false;
+    for (int slot = 0; slot < static_cast<int>(handles.size()); ++slot) {
+        const std::uint32_t h = handles[static_cast<std::size_t>(slot)];
+        if (h == 0xFFFFFFFFu) continue;
+        const void* item = entity_from_handle(h);
         if (!item) continue;
         out.push_back({slot, entity_classname(item), entity_name(item)});
     }

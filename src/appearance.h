@@ -129,7 +129,9 @@ void appearance_before_save();   // kept entries note where their entities are
 // the server's (mask: the bones asked for).
 void appearance_client_bones(void* client_entity, const void* computed);
 void appearance_server_bones(void* entity, float* bone_to_world, int mask);
+bool appearance_has_client_bones(); // any bone modifiers or client bone callbacks (a quick test for hook_build)
 bool appearance_has_server_bones(); // any modifier with `hitboxes` (a quick test for the hook)
+void appearance_note_scaled_bones(); // a model's or 3D scene object's bones were built with a scale: the eye hooks look at the bones from now on
 
 // ---- client-side bone callbacks (0.7.1): plugins read or overwrite world-space bone matrices right
 // after client.dll's BuildTransformations (and BLSE's model scale / bone modifiers).

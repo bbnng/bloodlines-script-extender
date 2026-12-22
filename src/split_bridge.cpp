@@ -200,18 +200,18 @@ Owner RemoteOwners::owner_for(const std::string& name, Owner (*lookup)(const cha
     if (name == "python") return python_owner;
     if (lookup && !name.empty()) {
         const Owner local = lookup(name.c_str());
-        if (local && local != internal_owner && local != python_owner) return local;
+        if (local && local != internal_owner && local != python_owner && local != remote_python_owner) return local;
     }
     for (const auto& entry : synthetic_)
         if (entry.first == name) return entry.second;
-    // Reserved synthetic range just below internal_owner: internal_owner - 1, -2, ...
-    const Owner id = internal_owner - 1 - static_cast<Owner>(synthetic_.size());
+    // Reserved synthetic range just below remote_python_owner: remote_python_owner - 1, -2, ...
+    const Owner id = remote_python_owner - 1 - static_cast<Owner>(synthetic_.size());
     try { synthetic_.emplace_back(name, id); } catch (...) {}
     return id;
 }
 
 std::string RemoteOwners::name_of(Owner owner, const char* (*name_lookup)(Owner)) {
-    if (owner == python_owner) return "python";
+    if (owner == python_owner || owner == remote_python_owner) return "python";
     if (name_lookup) {
         if (const char* n = name_lookup(owner))
             if (*n) return n;
@@ -249,14 +249,15 @@ ConsoleRegistry* bridge_console = nullptr;
 void (*bridge_log)(const char*) = nullptr;
 bool bridge_initialized = false;
 
-// 0.7.2: forwardable window events (never mouse_move).
+// 0.8: forwardable window events (never mouse_move).
 const char* const forwardable_topics[] = {
     BLSE_MSG_KEY_DOWN,        BLSE_MSG_KEY_UP,          BLSE_MSG_CONTROL_DOWN,   BLSE_MSG_CONTROL_UP,
     BLSE_MSG_KEY_SIMULATED,   BLSE_MSG_HUD_CLICK,       BLSE_MSG_HUD_HOVER,      BLSE_MSG_HUD_TEXT_CHANGED,
     BLSE_MSG_HUD_TEXT_SUBMIT, BLSE_MSG_HUD_TEXT_CANCEL, BLSE_MSG_MENU_OPENED,    BLSE_MSG_MENU_CLOSED,
     BLSE_MSG_MENU_BUTTON,     BLSE_MSG_MENU_HOVER,      BLSE_MSG_MENU_CHANGED,   BLSE_MSG_MENU_BLOCKED,
-    BLSE_MSG_WINDOW_CLOSED,
+    BLSE_MSG_WINDOW_CLOSED,   BLSE_MSG_UI_FRAME,
 };
+ULONGLONG last_ui_frame_sent_ms = 0;
 
 std::uint64_t last_interest_rev = ~static_cast<std::uint64_t>(0);
 std::vector<std::string>& last_interest_sent() { static std::vector<std::string> v; return v; }
@@ -283,8 +284,14 @@ void on_window_publish_tap(const char* topic, const void* payload, std::size_t s
     const auto& wanted = wanted_topics();
     if (wanted.empty() && !screen_key_mirror_wanted) return;
     bool pub = in_list(wanted, topic);
-    const bool is_key = std::strcmp(topic, BLSE_MSG_KEY_DOWN) == 0 || std::strcmp(topic, BLSE_MSG_KEY_UP) == 0;
+    const bool is_key = std::strcmp(topic, BLSE_MSG_KEY_DOWN) == 0 || std::strcmp(topic, BLSE_MSG_KEY_UP) == 0 ||
+                        std::strcmp(topic, BLSE_MSG_CONTROL_DOWN) == 0 || std::strcmp(topic, BLSE_MSG_CONTROL_UP) == 0;
     if (!pub && !is_key) return;
+    if (pub && std::strcmp(topic, BLSE_MSG_UI_FRAME) == 0) {
+        const ULONGLONG now = GetTickCount64();
+        if (last_ui_frame_sent_ms && now - last_ui_frame_sent_ms < 16) return;
+        last_ui_frame_sent_ms = now;
+    }
     LinkWriter w;
     w.str(topic);
     w.str(payload && size ? std::string(static_cast<const char*>(payload), size) : std::string());
@@ -299,6 +306,18 @@ void on_key_watch(LinkReader& r) {
         const std::string p = key_payload(k, "game");
         LinkWriter w;
         w.str(BLSE_MSG_KEY_DOWN);
+        w.str(p);
+        w.u8(0u);
+        split_bridge_send("event", w);
+    }
+    for (const auto& c : input_active_controls()) {
+        const char* kname = key_name(c.first);
+        if (!kname) continue;
+        std::string p = c.second;
+        p.push_back('\0');
+        p.append(kname);
+        LinkWriter w;
+        w.str(BLSE_MSG_CONTROL_DOWN);
         w.str(p);
         w.u8(0u);
         split_bridge_send("event", w);
@@ -329,6 +348,14 @@ void on_event(LinkReader& r) {
         const std::string name = nul == std::string::npos ? payload : payload.substr(0, nul);
         const int key = key_from_name(name.c_str());
         if (key >= 0) input_set_mirrored_key(key, topic == BLSE_MSG_KEY_DOWN);
+    } else if (topic == BLSE_MSG_CONTROL_DOWN || topic == BLSE_MSG_CONTROL_UP) {
+        const std::size_t nul = payload.find('\0');
+        if (nul != std::string::npos) {
+            const std::string cmd = payload.substr(0, nul);
+            const std::string name = payload.substr(nul + 1);
+            const int key = key_from_name(name.c_str());
+            if (key >= 0) input_set_mirrored_control(key, topic == BLSE_MSG_CONTROL_DOWN ? cmd.c_str() : "");
+        }
     }
     if (pub && bridge_bus) {
         MirroredScope mirrored;
@@ -416,19 +443,24 @@ void split_bridge_on(const char* name, LinkHandler handler) {
     try { list.push_back({name, handler}); } catch (...) {}
 }
 
-bool split_bridge_send(const char* name, const LinkWriter& writer) {
-    if (!name || !*name || !writer.ok()) return false;
+bool split_bridge_send_raw(const char* name, const std::string& payload) {
+    if (!name || !*name) return false;
 #ifdef BLSE_OFFLINE_TESTS
     if (test_sender) {
         if (split_role() == split_none || !split_linked()) return false;
-        test_sender(name, writer.data());
+        test_sender(name, payload);
         return true;
     }
 #endif
     if (split_role() == split_none || !split_linked()) return false;
     std::string topic = "blse.link.";
     topic += name;
-    return split_send(topic.c_str(), writer.data().data(), writer.data().size());
+    return split_send(topic.c_str(), payload.data(), payload.size());
+}
+
+bool split_bridge_send(const char* name, const LinkWriter& writer) {
+    if (!writer.ok()) return false;
+    return split_bridge_send_raw(name, writer.data());
 }
 
 void split_bridge_on_link(void (*up)(), void (*down)()) {
@@ -505,6 +537,12 @@ void split_bridge_request_key_mirror() {
     }
 }
 
+void split_bridge_engine_restart() {
+    world_key_mirror_wanted = false;
+    world_key_mirror_sent = false;
+    screen_key_mirror_wanted = false;
+}
+
 std::vector<std::string> split_chunk_world_output(const std::string& text, std::size_t max_bytes) {
     std::vector<std::string> chunks;
     if (text.empty()) return chunks;
@@ -572,6 +610,7 @@ void split_bridge_link_changed(bool now_linked) {
         if (split_role() == split_screen) {
             wanted_topics().clear();
             screen_key_mirror_wanted = false;
+            last_ui_frame_sent_ms = 0;
         }
         if (split_role() == split_world) {
             last_interest_rev = ~static_cast<std::uint64_t>(0);

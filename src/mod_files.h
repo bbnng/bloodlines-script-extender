@@ -76,6 +76,9 @@ std::string mod_file_owner(const char* path);
 std::vector<std::string> mod_conflicts();
 std::vector<std::wstring> mod_python_dirs(); // <mod>\python and its subfolders, highest priority first
 std::vector<std::wstring> mod_script_dirs(); // <mod>\blse\scripts that exist, in load order
+// 0.8: <mod>\blse\scripts with the mod folder name and mod.ini split_aware setting.
+struct ModScriptDir { std::wstring dir; std::string mod; SplitAware split_aware = SplitAware::auto_detect; };
+std::vector<ModScriptDir> mod_script_dir_entries();
 // <mod>\blse\plugins that exist, in load order, with the mod's folder name.
 std::vector<std::pair<std::wstring, std::string>> mod_plugin_dirs();
 

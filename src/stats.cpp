@@ -155,13 +155,14 @@ struct ActiveScope {
 template <int M> std::uint32_t __fastcall hook1(void* self, void* edx, int stat) {
     int before = 0, after = 0;
     const bool watch = wanted() && !nested(self, stat) && read_stat(self, stat, before);
+    if (!watch) return reinterpret_cast<Fn1>(hooks[M].original())(self, edx, stat);
     std::uint32_t r;
     {
         // Open only around the game's call: changes made by subscribers below are reported too.
-        ActiveScope scope(watch ? self : nullptr, stat);
+        ActiveScope scope(self, stat);
         r = reinterpret_cast<Fn1>(hooks[M].original())(self, edx, stat);
     }
-    if (watch && read_stat(self, stat, after) && after != before) {
+    if (read_stat(self, stat, after) && after != before) {
         try { publish_change(self, M, stat, before, after); }
         catch (...) { if (!reported_failure && log_fn) log_fn("stats: a subscriber threw a C++ exception (further reports suppressed)"); reported_failure = true; }
     }
@@ -195,7 +196,12 @@ bool in_stat_action() {
 // activation, the next notice 56 within a second is not sent (the mod can explain the block itself).
 constexpr std::size_t rva_send_infobar = 0x1cebc0;
 const unsigned char send_infobar_prologue[8] = {0x83, 0xEC, 0x2C, 0x56, 0x8B, 0x74, 0x24, 0x34}; // sub esp,2Ch; push esi; mov esi,[esp+34h]
+constexpr int notice_humanity_loss = 12;
+constexpr int notice_humanity_gain = 13;
+constexpr int notice_need_lockpick = 15;
+constexpr int notice_lockpick_skill_low = 24;
 constexpr int notice_need_more_blood = 56;
+constexpr int notice_lockpick_succeeded = 75;
 InlineHook infobar_hook;
 std::uintptr_t vampire_base = 0;
 DWORD blocked_at = 0;
@@ -216,6 +222,47 @@ void __cdecl hook_send_infobar(void* player, int index, int value) {
             }
             return;
         }
+    }
+    if ((index == notice_humanity_loss || index == notice_humanity_gain) &&
+        bus && GetCurrentThreadId() == main_thread &&
+        bus->subscriber_count("blse.humanity_event") > 0) {
+        const char* kind = (index == notice_humanity_loss) ? "loss" : "gain";
+        try {
+            InternalsScope internals;
+            bus->publish("blse.humanity_event", kind, std::strlen(kind));
+        } catch (...) {}
+    }
+    if (index == notice_need_lockpick &&
+        bus && GetCurrentThreadId() == main_thread &&
+        bus->subscriber_count("blse.need_lockpick") > 0) {
+        try {
+            InternalsScope internals;
+            bus->publish("blse.need_lockpick", "1", 1);
+        } catch (...) {}
+    }
+    if ((index == notice_need_lockpick || index == notice_lockpick_skill_low || index == notice_lockpick_succeeded) &&
+        bus && GetCurrentThreadId() == main_thread &&
+        bus->subscriber_count("blse.lockpick_event") > 0) {
+        const char* kind = (index == notice_need_lockpick) ? "need_lockpick"
+                         : (index == notice_lockpick_skill_low) ? "skill_low"
+                         : "succeeded";
+        std::string payload = kind;
+        payload.push_back('\0');
+        payload.append(std::to_string(value));
+        try {
+            InternalsScope internals;
+            bus->publish("blse.lockpick_event", payload.data(), payload.size());
+        } catch (...) {}
+    }
+    if (bus && GetCurrentThreadId() == main_thread &&
+        bus->subscriber_count("blse.infobar_event") > 0) {
+        std::string payload = std::to_string(index);
+        payload.push_back('\0');
+        payload.append(std::to_string(value));
+        try {
+            InternalsScope internals;
+            bus->publish("blse.infobar_event", payload.data(), payload.size());
+        } catch (...) {}
     }
     reinterpret_cast<SendInfobarFn>(infobar_hook.original())(player, index, value);
 }
@@ -267,15 +314,16 @@ bool control_discipline(void* list, int stat, int& value, float& cost) {
 
 template <int M> std::uint32_t __fastcall hook2(void* self, void* edx, int stat, int value) {
     float cost = -1.0f;
-    if (M == add_base) {
+    if (M == add_base && (activation_cost >= 0.0f || discipline_control_active())) {
         bool allow = true;
         try { allow = control_discipline(self, stat, value, cost); }
         catch (...) { if (!reported_failure && log_fn) log_fn("stats: a Discipline filter threw a C++ exception (further reports suppressed)"); reported_failure = true; }
         if (!allow) return 0; // blocked: the game's call (the effect and its blood cost) does not run
     }
-    CostScope cost_scope(cost);
     int before = 0, after = 0;
     const bool watch = wanted() && !nested(self, stat) && read_stat(self, stat, before);
+    if (!watch && cost < 0.0f) return reinterpret_cast<Fn2>(hooks[M].original())(self, edx, stat, value);
+    CostScope cost_scope(cost);
     std::uint32_t r;
     {
         // Open only around the game's call: changes made by subscribers below are reported too.

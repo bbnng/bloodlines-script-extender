@@ -115,6 +115,10 @@ struct SceneWorldLight {
     float lights[max_world_lights][22] = {}; // descriptions; positions relative to `where`
     float view_yaw = 0;             // the player's view yaw when sampled (turn 'view')
     std::string status = "not sampled yet"; // why not active ("" when active)
+    // 0.8: split-link world entity/player position mirrored from BLSE_SPLIT_WORLD to BLSE_SPLIT_SCREEN.
+    bool remote_pos_valid = false;
+    float remote_pos[3] = {0, 0, 0};
+    long long remote_pos_sent = 0;
 };
 
 struct SceneNative; // the engine-side object (scene_view.cpp)
@@ -132,6 +136,7 @@ struct SceneObject {
     bool finished = false;          // a held (non-looping) sequence reached its end
     int skin = 0, body = 0;
     bool visible = true;
+    std::uint32_t anim_rev = 0;     // 0.8: bumped when sequence/cycle is explicitly set (split sync)
     SceneNative* native = nullptr;  // made on first use
     // Later: per-bone overrides and particles attach here (docs/python/scenes.md, "Later").
 };
@@ -257,6 +262,7 @@ public:
     // A scene for a HUD element just made (kept if it exists). Null when max_scenes exist.
     Scene* add(Owner owner, const char* id);
     bool remove(Owner owner, const char* id);
+    void remove_owner(Owner owner);
     // Removes scenes whose HUD element is gone or is no longer a scene.
     void sync(const HudOverlay& hud);
     SceneObject* object(Owner owner, const char* id, const char* object_id);
@@ -337,5 +343,12 @@ void scene_counts(std::size_t& scenes, std::size_t& objects, std::size_t& native
 // For blse_debug: new models BLSE added to the engine's table, the engine's model count (-1 if it
 // cannot be read) and the loads refused by the limits.
 void scene_model_counts(std::size_t& added, int& engine_known, std::size_t& refused);
+
+// 0.8: process-split 3D scenes bridge (WORLD <-> SCREEN for Python).
+void init_scenes_split();
+void scenes_world_tick();
+void scene_bridge_sync(Owner owner, const char* id);
+void scene_bridge_remove(Owner owner, const char* id, const char* object_id = nullptr);
+void scene_bridge_clear(Owner owner);
 }
 #endif

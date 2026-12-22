@@ -153,6 +153,7 @@ private:
     static py::Object* m_clear_input_blocks(py::Object*, py::Object*);
     static py::Object* m_combat_state(py::Object*, py::Object*);
     static py::Object* m_stealth_state(py::Object*, py::Object*);
+    static py::Object* m_player_crouched(py::Object*, py::Object*);
     static py::Object* m_open_menus(py::Object*, py::Object*);
     static py::Object* m_menu_panels(py::Object*, py::Object*);
     static py::Object* m_menu_set_text(py::Object*, py::Object*);
@@ -167,6 +168,7 @@ private:
     static py::Object* m_menu_set_image(py::Object*, py::Object*);
     static py::Object* m_menu_press(py::Object*, py::Object*);
     static py::Object* m_menu_command(py::Object*, py::Object*);
+    static py::Object* m_menu_hover(py::Object*, py::Object*);
     static py::Object* m_menu_add_label(py::Object*, py::Object*);
     static py::Object* m_menu_remove(py::Object*, py::Object*);
     static py::Object* m_camera_view(py::Object*, py::Object*);
@@ -317,9 +319,22 @@ private:
     static py::Object* m_play_ui_sound(py::Object*, py::Object*);
     static py::Object* m_hud_polygon(py::Object*, py::Object*);
     static py::Object* m_hud_strip(py::Object*, py::Object*);
+    static py::Object* m_hud_circle(py::Object*, py::Object*);
+    static py::Object* m_hud_ring(py::Object*, py::Object*);
     py::Object* hud_shape(py::Object* args, bool strip);
     static py::Object* m_hud_rotate(py::Object*, py::Object*);
     static py::Object* m_hud_font(py::Object*, py::Object*);
+    // Interface building blocks (0.8)
+    static py::Object* m_hud_z(py::Object*, py::Object*);
+    static py::Object* m_hud_clip(py::Object*, py::Object*);
+    static py::Object* m_hud_corner_radius(py::Object*, py::Object*);
+    static py::Object* m_hud_gradient(py::Object*, py::Object*);
+    static py::Object* m_hud_wrap(py::Object*, py::Object*);
+    static py::Object* m_hud_measure_text(py::Object*, py::Object*);
+    static py::Object* m_hud_sprite(py::Object*, py::Object*);
+    static py::Object* m_hud_sprite_uv(py::Object*, py::Object*);
+    static py::Object* m_hud_image_size(py::Object*, py::Object*);
+    static py::Object* m_hud_cursor_pos(py::Object*, py::Object*);
     static py::Object* m_discipline_target(py::Object*, py::Object*);
     py::Object* target_result(py::Object* args, int kind, const char* format);
     static py::Object* m_hud_focus(py::Object*, py::Object*);

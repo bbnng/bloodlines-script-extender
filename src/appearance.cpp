@@ -731,21 +731,25 @@ typedef int(__fastcall* EyeballFn)(void* sr, void* edx, const void* eyeball, flo
 typedef float*(__stdcall* GlintFn)(float* state, const float* u, const float* v, float* out);
 EyeballFn eyeball_original = nullptr;
 GlintFn glint_original = nullptr;
+bool scaled_bones_seen = false; // true once any model scale != 1 has been built on this level
+
+// Fast check for whether eye hooks need to inspect bone matrices at all.
+bool eye_fix_needed();
 
 // The eye bone's scale (the mean length of its matrix's axes), or 0 if it cannot be read.
-float eye_scale(const void* sr, const void* eyeball) {
-    __try {
-        const int bone = *reinterpret_cast<const int*>(static_cast<const unsigned char*>(eyeball) + 4);
-        const float* m = *reinterpret_cast<const float* const*>(static_cast<const unsigned char*>(sr) + 0x5c);
-        if (!m || bone < 0 || bone >= max_studio_bones) return 0;
-        m += bone * 12;
-        float s = 0;
-        for (int c = 0; c < 3; ++c) s += std::sqrt(m[c] * m[c] + m[4 + c] * m[4 + c] + m[8 + c] * m[8 + c]);
-        s /= 3;
-        return std::isfinite(s) ? s : 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
+// Caller must be inside an SEH __try block. Avoids std::sqrt on unit-scale bones.
+float eye_scale_raw(const void* sr, const void* eyeball) {
+    const int bone = *reinterpret_cast<const int*>(static_cast<const unsigned char*>(eyeball) + 4);
+    const float* m = *reinterpret_cast<const float* const*>(static_cast<const unsigned char*>(sr) + 0x5c);
+    if (!m || bone < 0 || bone >= max_studio_bones) return 0;
+    m += bone * 12;
+    const float l0 = m[0] * m[0] + m[4] * m[4] + m[8] * m[8];
+    const float l1 = m[1] * m[1] + m[5] * m[5] + m[9] * m[9];
+    const float l2 = m[2] * m[2] + m[6] * m[6] + m[10] * m[10];
+    if (std::fabs(l0 - 1.0f) <= 0.015f && std::fabs(l1 - 1.0f) <= 0.015f && std::fabs(l2 - 1.0f) <= 0.015f)
+        return 1.0f;
+    const float s = (std::sqrt(l0) + std::sqrt(l1) + std::sqrt(l2)) / 3.0f;
+    return std::isfinite(s) ? s : 0;
 }
 bool scaled_eye(float s) { return s > 0.01f && s < 100.0f && std::fabs(s - 1.0f) > 0.01f; }
 // Rows of 4 (xyz, w): xyz / s, w again from the eye origin.
@@ -758,7 +762,7 @@ void unscale_rows(float* rows, int count, const float* origin, float s) {
 }
 void fix_eyeball(void* sr, const void* eyeball, float* state) {
     __try {
-        const float s = eye_scale(sr, eyeball);
+        const float s = eye_scale_raw(sr, eyeball);
         if (!scaled_eye(s)) return;
         unscale_rows(state + 1, 2, state + 13, s);
         float* lids = reinterpret_cast<float*>(static_cast<unsigned char*>(sr) + 0x84);
@@ -771,20 +775,20 @@ void fix_eyeball(void* sr, const void* eyeball, float* state) {
 }
 int __fastcall hook_eyeball(void* sr, void* edx, const void* eyeball, float* state) {
     const int r = eyeball_original(sr, edx, eyeball, state);
-    if (on_main()) fix_eyeball(sr, eyeball, state);
+    if (eye_fix_needed() && on_main()) fix_eyeball(sr, eyeball, state);
     return r;
 }
 void fix_glint(void* sr, float* state, float* out) {
     __try {
         const void* eyeball = *reinterpret_cast<void* const*>(state); // the state's first field (rva 0x502c0)
-        const float s = eye_scale(sr, eyeball);
+        const float s = eye_scale_raw(sr, eyeball);
         if (scaled_eye(s)) unscale_rows(out, 2, state + 13, s);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 float* __fastcall hook_glint(void* sr, void*, float* state, const float* u, const float* v, float* out) {
     float* r = glint_original(state, u, v, out);
-    if (on_main() && out) fix_glint(sr, state, out);
+    if (eye_fix_needed() && out && on_main()) fix_glint(sr, state, out);
     return r;
 }
 // True if the call can be redirected (or already is): the bytes before it (`site`, the call last).
@@ -1646,6 +1650,7 @@ void appearance_level_changed() {
     material_looks = 0;
     faded.clear();
     hitbox_looks = 0;
+    scaled_bones_seen = false;
     reapply_pending = store != nullptr;
     if (split_role() == split_world) flush_dirty_looks();
     else dirty_indices.clear();
@@ -1670,6 +1675,10 @@ namespace {
 struct ClientBoneEntry { Owner owner; ClientBoneCallback fn; void* user; bool dead; };
 std::vector<ClientBoneEntry> bone_callbacks;
 int bone_callbacks_running = 0;
+
+bool eye_fix_needed() {
+    return scaled_bones_seen || !looks.empty() || !bone_callbacks.empty();
+}
 
 void sweep_bone_callbacks() {
     if (bone_callbacks_running) return;
@@ -1735,8 +1744,11 @@ void run_client_bone_callbacks(const ClientBones& bones) {
     sweep_bone_callbacks();
 }
 
+bool appearance_has_client_bones() { return !looks.empty() || !bone_callbacks.empty(); }
+void appearance_note_scaled_bones() { scaled_bones_seen = true; }
+
 void appearance_client_bones(void* self, const void* computed) {
-    if (!self || !on_main()) return;
+    if (!self || (looks.empty() && bone_callbacks.empty()) || !on_main()) return;
     if (!looks.empty() && client_list && computed) {
         Look* l = nullptr;
         for (Look& x : looks) {

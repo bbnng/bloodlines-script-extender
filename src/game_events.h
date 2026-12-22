@@ -61,5 +61,7 @@ bool mentions_string(const void* code, std::size_t length, const char* text, HMO
 const char* install_world_paused_frames(HMODULE engine_dll, void (*work)());
 // The map of the running level ("" when none), for crash reports.
 const char* current_map();
+// 0.8: executes a ChangeLevel deferred by transition_defer_active(). Main thread only.
+bool commit_pending_change_level();
 }
 #endif

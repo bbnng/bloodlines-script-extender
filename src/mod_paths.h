@@ -87,10 +87,15 @@ int dlg_row_number(const std::string& line); // -1 if the line is no row
 //   description = ...
 //   requires_blse = b0.5.48               this BLSE or newer
 //   requires = blse_sample >= 1.0, other  other mod FOLDERS (and their mod.ini version)
+//   split_aware = 1 / 0 / both / world    0.8: whether Python scripts run in both processes of
+//                                         Memory Expansion's split mode (default: auto-detect)
+enum class SplitAware { auto_detect = 0, world_only = 1, both = 2 };
 struct ModManifest {
     bool present = false;
     std::string name, version, author, description, requires_blse, requires_text;
     std::vector<PluginDependency> requires;
+    SplitAware split_aware = SplitAware::auto_detect;
+    std::string split_aware_text; // "", "world", or "both"
 };
 // False with `error` for a malformed version or requires line (the mod is then switched off).
 bool parse_mod_manifest(const std::string& text, ModManifest& out, std::string& error);

@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.8 (2026-12-22)
+
+This version is about interface mods: a mod can now replace the game's HUD, menus and screens with its own. It also makes split mode work for Python mods without changes, and BLSE does less work per frame.
+
+### For interface mods
+
+- **A sharper, faster HUD overlay:** drawn anti-aliased with Direct3D 9, with up to 1024 elements (64 before) and texts up to 4095 bytes (255 before). New: circles and rings, layers, clipping for scrolling lists, rounded corners, gradients, wrapped text, text measuring, and image files (PNG, JPG and others) without a material. See [the HUD overlay](docs/python/interface.md).
+- **Hiding single parts of the game's HUD:** health, blood, ammunition, the dialogue box, subtitles, tutorial popups, quest notices, the shop and more can be hidden one by one, while the inventory, menus and first-person hands keep working. `blse.hide_game_hud(1, parts)`, plugins `hide_game_hud_parts`.
+- **What the game's own HUD shows, for your own:** the weapon list, the weapon in hand and its ammunition, the selected Discipline, the dialogue box and its replies (`blse.dialog_state`, `blse.dialog_pick`), whether the player is crouched (`blse.player_crouched`). Plugins also get the stealth meter, the ammunition of every carried weapon, subtitles, signs and popups, the shop and containers, feeding, and what the player is looking at.
+- **Main menu, Esc menu and loading screens:** your own picture behind them (`blse.menu_backdrop`), the loading progress in percent, and `blse.ui_frame`, which also arrives at the main menu and while loading. Clicks and hover on your own elements are reported over the game's screens too.
+- **Computer terminals:** read the screen, the commands and the input line of the game's computers and keypads, and change the input. See [Computer terminals](docs/python/screens.md#computer-terminals-08).
+- **For plugins:** a glow around the object the player can use, a mouse pointer of your own, a console drawn by a mod, a short delay before loads and level changes for fades, keys blocked only in menus, and music that goes on while the game is paused.
+- **3D scenes** reflect a neutral picture instead of the level around the player, so a model looks the same everywhere.
+
+### Split mode (Memory Limit Expansion)
+
+- **Python mods run once, in the world process,** and everything they use from the game window (HUD, menus, 3D scenes, keys, terminals, dialogue) is passed across. Most mods, including those that show world information on their own HUD, need no changes.
+- **Note for split-aware mods:** a mod whose scripts use `split_role`, `split_linked`, `split_send` or `blse.split_link` still runs in both processes. If only a module it imports uses them, set `split_aware = 1` in its `mod.ini`. See [Two game processes](docs/python/process-split.md).
+
+### Higher limits
+
+- **Particle effects:** 512 effects in the world and on characters (64 before).
+- **Inventory:** a plugin can raise the room to 256 items per inventory section (`set_inventory_cap`). Saves made with it also load without it.
+
+### Fixes
+
+- **Cursor mode:** clicks are no longer lost while the mouse stays still, double clicks count, and the pointer stays where the player left it after conversations, menus and loading screens.
+- **`menu_press`** works on the buttons of the main menu and the Esc menu.
+- **Blocked screens** no longer open when their key is pressed while a level is loading.
+- **Hiding the dialogue box** no longer looks like the conversation has ended.
+- **Engine restart (`_restart`):** more hooks and patches are applied again after the game reloads its files.
+
+### Other changes
+
+- **Less work per frame:** BLSE watches combat, stealth, the mouse and other things only while a mod uses them.
+- **`blse_screenshot` console command:** saves the next frame as a PNG in `Bin/loader/blse/screenshots`.
+- **Unofficial Patch:** its installer replaces the `Bin/loader` folder, so install BLSE again after updating the patch. See [Installing](docs/installing.md).
+
 ## 0.7.2 (2026-11-26)
 
 ### Split mode (Memory Limit Expansion)

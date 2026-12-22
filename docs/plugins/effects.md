@@ -1,6 +1,6 @@
 # Effects: particles and screen overlays (plugins)
 
-(0.7) Particle effects at a place, on an entity's bones or on the screen, and full-screen overlays drawn like the game's Discipline looks. The behaviour, places, options and limits are those of [the Python page](../python/effects.md); this page gives the C side. The header `include/blse_api.h` documents every parameter.
+(0.7) Particle effects at a place, on an entity's bones or on the screen, and full-screen overlays drawn like the game's Discipline looks. The behaviour, places, options and limits (512 world and entity effects with BLSE's expanded 640-slot client pool, falling back to 64 on builds where pool expansion cannot install; 16 screen effects; 16 screen overlays) are those of [the Python page](../python/effects.md); this page gives the C side. The header `include/blse_api.h` documents every parameter.
 
 Check that the host has the functions first: they were appended after `scene_available`.
 
@@ -43,6 +43,7 @@ static void burn(uint32_t npc) {
 | `screen_effect(ctx, id, material, alpha, blur, expand, rgb, frame, order)` | `screen_effect` | `material` NULL or `""` removes; `blur` a float radius 0-0.05; `rgb` 0xRRGGBB; `frame` `BLSE_FX_FRAME_FULL` (this frame, full size), `_DELAY` (the game's 512x512 delayed copy), `_NONE` |
 | `screen_effect_alpha(ctx, id, alpha)` | `screen_effect_alpha` | |
 | `fx_available(ctx, kind, buffer, capacity, &size)` | `fx_available`, `fx_status`, `screen_effect_status` | kind `BLSE_FX_WORLD`, `_ENTITY`, `_SCREEN`, or `BLSE_FX_OVERLAY` for overlays; 0 and the reason when unavailable |
+| `fx_prop_highlight(ctx, &options)` | — | (0.8) D3D9 Gaussian silhouette-outline aura for hovered interactable props (`loot_rgb`, `grab_rgb`, `intensity` `0..1`, `material` solid-white VMT path); `NULL` or `intensity <= 0` clears. Owner-tracked, window/client process only |
 
 `BLSE_FxPlace`:
 

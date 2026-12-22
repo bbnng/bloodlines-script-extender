@@ -110,12 +110,17 @@ author = Me
 description = A guard with a conversation and a quest.
 requires_blse = b0.5.48
 requires = blse_sample >= 1.0, other_mod
+split_aware = auto
 ```
 
 - `requires` names other mod **folders**, optionally with the lowest version of theirs (from their `mod.ini`).
+- `split_aware` (0.8, optional) controls whether the mod's Python scripts run in both processes of
+  Memory Expansion's split mode: `auto` (default: runs in the world process only unless a script uses
+  `split_role`/`split_linked`/`split_send`/`blse.split_link`), `1` / `both` (always run in both), or
+  `0` / `world` (always world process only). See [Two game processes](process-split.md).
 - A mod whose requirements are not met is **switched off** for that start, and the reason is logged and shown by the console command `blse`: BLSE older than `requires_blse`, a required folder missing or switched off, too old, or off itself, or a broken `mod.ini`. The game then runs as if the folder were not there.
 - A required mod that comes later in `loadorder.txt` only gets a warning: its files then win over yours. Normally a mod comes after the mods it builds on.
-- `blse.mod_info(folder)` returns it all (`name`, `version`, `author`, `description`, `requires`, `requires_blse`, `position` in the load order, `loaded`, `reason`), also for a mod that is off (its `mod.ini` fields are empty only when the file is missing or broken).
+- `blse.mod_info(folder)` returns it all (`name`, `version`, `author`, `description`, `requires`, `requires_blse`, `split_aware`, `position` in the load order, `loaded`, `reason`), also for a mod that is off (its `mod.ini` fields are empty only when the file is missing or broken).
 
 ## Adding to a data file: merges
 

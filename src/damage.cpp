@@ -106,18 +106,22 @@ void __fastcall hook_take_damage(void* self, void* edx, const void* info) {
         original(self, edx, info);
         return;
     }
+    const bool need_modify = active_rules->size() != 0 || active_filters->size() != 0;
+    const bool need_report = bus && bus->subscriber_count(BLSE_MSG_DAMAGE) != 0;
     // The game passes a const reference; change a copy, never the caller's structure.
     alignas(4) unsigned char copy[damage_info_size];
     std::string report;
     bool changed = false;
-    try {
-        std::memcpy(copy, info, sizeof(copy));
-        changed = process_damage(self, copy, *entity_layout, *active_rules, *active_filters, report);
-    } catch (...) {
-        if (!reported_failure && log_fn) log_fn("damage: a damage filter threw a C++ exception (further reports suppressed)");
-        reported_failure = true;
-        original(self, edx, info);
-        return;
+    if (need_modify || need_report) {
+        try {
+            std::memcpy(copy, info, sizeof(copy));
+            changed = process_damage(self, copy, *entity_layout, *active_rules, *active_filters, report, need_report);
+        } catch (...) {
+            if (!reported_failure && log_fn) log_fn("damage: a damage filter threw a C++ exception (further reports suppressed)");
+            reported_failure = true;
+            original(self, edx, info);
+            return;
+        }
     }
     const bool watch_kill = bus && bus->subscriber_count(BLSE_MSG_ENTITY_KILLED) && alive_before(self);
     original(self, edx, changed ? copy : info);
@@ -131,7 +135,7 @@ void __fastcall hook_take_damage(void* self, void* edx, const void* info) {
     if (bus && bus->subscriber_count(BLSE_MSG_HIT)) { // companions: the same hit with handles
         try { publish_hit(self, changed ? copy : static_cast<const unsigned char*>(info)); } catch (...) {}
     }
-    if (report.empty() || !bus || !bus->subscriber_count(BLSE_MSG_DAMAGE)) return;
+    if (report.empty() || !need_report) return;
     try {
         InternalsScope internals; // Python subscribers get this at the next safe point
         bus->publish(BLSE_MSG_DAMAGE, report.data(), report.size());
@@ -212,14 +216,18 @@ void DamageFilters::run(BLSE_Damage& d) const {
 }
 
 bool process_damage(void* victim, unsigned char* info, const EntityLayout& layout, const DamageRules& rules,
-                    const DamageFilters& filters, std::string& report) {
+                    const DamageFilters& filters, std::string& report, bool build_report) {
     char vc[128], vn[128], ac[128], an[128], ic[128], in[128];
     read_entity_string(victim, layout.classname_offset, vc);
     read_entity_string(victim, layout.name_offset, vn);
     read_entity_string(read_pointer(info + damage_attacker), layout.classname_offset, ac);
     read_entity_string(read_pointer(info + damage_attacker), layout.name_offset, an);
-    read_entity_string(read_pointer(info + damage_inflictor), layout.classname_offset, ic);
-    read_entity_string(read_pointer(info + damage_inflictor), layout.name_offset, in);
+    if (filters.size() || build_report) {
+        read_entity_string(read_pointer(info + damage_inflictor), layout.classname_offset, ic);
+        read_entity_string(read_pointer(info + damage_inflictor), layout.name_offset, in);
+    } else {
+        ic[0] = in[0] = 0;
+    }
     const float original = read_float(info + damage_amount);
     std::uint32_t type = 0;
     std::memcpy(&type, info + damage_type_bits, sizeof(type));
@@ -245,19 +253,21 @@ bool process_damage(void* victim, unsigned char* info, const EntityLayout& layou
         filters.run(d);
         damage = d.damage;
     }
-    // Report: victim class, victim name, attacker class, attacker name, inflictor class, inflictor
-    // name, damage applied, original damage, damage type bits (NUL-separated text).
-    char applied[32], before[32], bits[16];
-    std::snprintf(applied, sizeof(applied), "%g", damage);
-    std::snprintf(before, sizeof(before), "%g", original);
-    std::snprintf(bits, sizeof(bits), "%u", type);
     report.clear();
-    for (const char* field : {static_cast<const char*>(vc), static_cast<const char*>(vn), static_cast<const char*>(ac),
-                              static_cast<const char*>(an), static_cast<const char*>(ic), static_cast<const char*>(in),
-                              static_cast<const char*>(applied), static_cast<const char*>(before)}) {
-        report.append(field).push_back('\0');
+    if (build_report) {
+        // Report: victim class, victim name, attacker class, attacker name, inflictor class, inflictor
+        // name, damage applied, original damage, damage type bits (NUL-separated text).
+        char applied[32], before[32], bits[16];
+        std::snprintf(applied, sizeof(applied), "%g", damage);
+        std::snprintf(before, sizeof(before), "%g", original);
+        std::snprintf(bits, sizeof(bits), "%u", type);
+        for (const char* field : {static_cast<const char*>(vc), static_cast<const char*>(vn), static_cast<const char*>(ac),
+                                  static_cast<const char*>(an), static_cast<const char*>(ic), static_cast<const char*>(in),
+                                  static_cast<const char*>(applied), static_cast<const char*>(before)}) {
+            report.append(field).push_back('\0');
+        }
+        report.append(bits);
     }
-    report.append(bits);
     if (damage == original) return false;
     std::memcpy(info + damage_amount, &damage, sizeof(damage));
     return true;

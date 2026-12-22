@@ -48,12 +48,38 @@ struct ScreenOverlay {
     std::uint64_t made = 0;     // creation number, for equal orders
     void* handle = nullptr;     // the IMaterial (game side)
     void* handle_module = nullptr; // the MaterialSystem.dll it came from
+    bool pure_blur = false;     // VMT is a pure _rt_FullFrameFB $blur material (eligible for jitter-free D3D9 blur)
     bool from_link = false;     // 0.7.2: received from the world process over the split link
 };
 
 enum class OverlayResult { ok, invalid, full, unavailable, no_material, no_overlay };
 const char* describe(OverlayResult r);
 bool valid_overlay_material(const char* name); // 1-127 of [A-Za-z0-9_/.-], no "..", no drive or leading '/'
+// Pure VMT classifier for jitter-free D3D9 Kawase blur (ScreenFeedback + $blur + _rt_FullFrameFB,
+// without distortion/refract/tint/additive shader parameters). Exposed for offline tests.
+bool is_pure_blur_vmt_text(const std::string& vmt_text);
+
+// Per-owner stack of D3D9 prop highlight requests (pure; tested offline). Last active owner wins.
+struct PropHighlightConfig {
+    Owner owner = 0;
+    float intensity = 0.0f;
+    std::uint32_t loot_rgb = 0xFFFFFFu;
+    std::uint32_t grab_rgb = 0xFFFFFFu;
+    std::string material;
+    std::uint32_t flags = 0; // 0 = all, else BLSE_PROP_GLOW_* bitmask
+    float pickup_intensity = -1.0f; // < 0 falls back to intensity
+    std::uint32_t lock_rgb = 0xE0303Cu;
+};
+class PropHighlightStack {
+public:
+    bool set(Owner owner, float intensity, std::uint32_t loot_rgb, std::uint32_t grab_rgb, const char* material,
+             std::uint32_t flags = 0, float pickup_intensity = -1.0f, std::uint32_t lock_rgb = 0u);
+    void clear(Owner owner);
+    const PropHighlightConfig* active() const { return list_.empty() ? nullptr : &list_.back(); }
+    bool empty() const { return list_.empty(); }
+private:
+    std::vector<PropHighlightConfig> list_;
+};
 
 // The list (no game code; tested offline).
 class ScreenOverlayList {
@@ -89,6 +115,11 @@ bool screen_overlays_available(const char** reason = nullptr);
 void screen_overlays_engine_restart(Owner python); // client.dll is new; Python's overlays end
 void screen_overlays_tick();                       // installs the redirect again in a new client.dll
 void init_screen_overlays_split();                 // 0.7.2: split-mode bridge wiring
+void fx_screen_d3d9_release();                     // release cached D3D9 blur/glow render targets (device lost/reset/restart)
+// 0.8: owner-tracked D3D9 Gaussian prop silhouette highlight (intensity & pickup_intensity <= 0 or material null/"" clears).
+bool fx_prop_highlight_set(Owner owner, float intensity, std::uint32_t loot_rgb, std::uint32_t grab_rgb, const char* material,
+                           std::uint32_t flags = 0, float pickup_intensity = -1.0f, std::uint32_t lock_rgb = 0u);
+void fx_prop_highlight_remove_owner(Owner owner);
 
 // Split bridge codec (0.7.2, pure; tested in unit_tests).
 enum OverlayLinkOp : std::uint8_t { overlay_op_set = 0, overlay_op_alpha = 1, overlay_op_remove = 2, overlay_op_owner_gone = 3 };

@@ -251,6 +251,21 @@ bool parse_mod_manifest(const std::string& text, ModManifest& out, std::string& 
     if (ini_lookup(text, "mod", "description", v)) out.description = trim(v);
     if (ini_lookup(text, "mod", "requires_blse", v)) out.requires_blse = trim(v);
     if (ini_lookup(text, "mod", "requires", v)) out.requires_text = trim(v);
+    if (ini_lookup(text, "mod", "split_aware", v)) {
+        const std::string sa = lowered(trim(v));
+        if (sa.empty() || sa == "auto") {
+            out.split_aware = SplitAware::auto_detect;
+        } else if (sa == "1" || sa == "true" || sa == "yes" || sa == "both") {
+            out.split_aware = SplitAware::both;
+            out.split_aware_text = "both";
+        } else if (sa == "0" || sa == "false" || sa == "no" || sa == "world") {
+            out.split_aware = SplitAware::world_only;
+            out.split_aware_text = "world";
+        } else {
+            error = "split_aware '" + trim(v) + "' must be 0, 1, world, both or auto";
+            return false;
+        }
+    }
     if (!out.version.empty() && !valid_version(out.version.c_str())) { error = "version '" + out.version + "' is not a version (1.0, 2.3.1)"; return false; }
     if (!out.requires_blse.empty() && !valid_version(out.requires_blse.c_str())) { error = "requires_blse '" + out.requires_blse + "' is not a version (b0.5.48)"; return false; }
     return parse_dependencies(out.requires_text.c_str(), out.requires, error);

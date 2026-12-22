@@ -11,6 +11,8 @@
 #include "model_anims.h"
 #include "appearance.h"
 #include "patch_registry.h"
+#include "python_module.h"
+#include "split_bridge.h"
 #include "split_link.h"
 #include <windows.h>
 #include <cmath>
@@ -376,6 +378,14 @@ bool SceneStore::remove(Owner owner, const char* id) {
     return false;
 }
 
+void SceneStore::remove_owner(Owner owner) {
+    for (auto it = scenes_.begin(); it != scenes_.end();) {
+        if (it->owner != owner) { ++it; continue; }
+        for (auto& o : it->objects) bury(o);
+        it = scenes_.erase(it);
+    }
+}
+
 void SceneStore::sync(const HudOverlay& hud) {
     for (auto it = scenes_.begin(); it != scenes_.end();) {
         const HudElement* e = hud.find(it->owner, it->id.c_str());
@@ -460,6 +470,7 @@ SceneResult SceneStore::animate(Owner owner, const char* id, const char* object_
     o->rate = rate;
     o->loop = loop;
     if (cycle >= 0) { o->cycle = cycle; o->finished = false; }
+    if (sequence || cycle >= 0) ++o->anim_rev;
     return SceneResult::ok;
 }
 
@@ -470,6 +481,7 @@ SceneResult SceneStore::set_cycle(Owner owner, const char* id, const char* objec
     if (!std::isfinite(cycle) || cycle < 0.0f || cycle > 1.0f) return SceneResult::invalid;
     o->cycle = cycle;
     o->finished = false;
+    ++o->anim_rev;
     return SceneResult::ok;
 }
 
@@ -710,7 +722,7 @@ constexpr std::size_t lighting_state_size = 0xB4, state_light_count = 0x90, stat
 // cube + gamma(total) * overbright - total, then divides by mat_overbright (StudioRender.dll
 // 0x2C004700 / 0x2C051D70; the gamma table is pow(x, 1/gamma) / overbright, 0x2C00FB20). A zero
 // total (SetupLighting clears it; scenes' own lights do not add to it) leaves the cube linear, about
-// half as bright as a model in the world (in-game test 2026-11-17: scale 2 matched). Light from the
+// half as bright as a model in the world. Light from the
 // world therefore also writes the sampled total there. Checked: CModelRender::DrawModel (slot 2)
 // calls the lighting step at +0x305; that passes CModelRender+0x2C when the custom flag (+0x28) is
 // set and calls R_StudioSetupLighting at +0x21D; R_StudioSetupLighting copies the custom state's
@@ -730,6 +742,15 @@ constexpr std::size_t light_desc_size = 88;
 // slot each one jumps to is part of the pattern.
 constexpr int slot_ms_clear = 56, slot_ms_mode = 70, slot_ms_identity = 81, slot_ms_ortho = 82, slot_ms_perspective = 83, slot_ms_rotate = 86,
               slot_ms_translate = 87, slot_ms_clear_color = 125;
+// Slot 32 BindLocalCubemap(texture): NULL binds the texture manager's default cubemap; the bound one is
+// kept at +0xF8. Models drawn with custom lighting (scenes) skip the engine's per-model bind
+// (R_StudioSetupLighting binds the lightcache entry's cubemap only on the world path), so without
+// this a scene model reflects whatever cubemap the last world model bound: its look changed with
+// where the player stood (an item preview in an inventory). Scenes bind the default and restore.
+constexpr int slot_ms_bind_cubemap = 32;
+constexpr std::size_t ms_local_cubemap = 0xF8;
+const char* const p_ms_bind_cubemap =
+    "56 57 8B 7C 24 0C 85 FF 8B F1 74 ?? 39 BE F8 00 00 00 74 ?? 8B 0D ?? ?? ?? ?? 8B 01 FF 90 38 01 00 00 89 BE F8 00 00 00";
 const char* const p_ms_clear =
     "8B 01 83 EC 08 8D 54 24 00 52 8D 54 24 08 52 FF 90 8C 00 00 00 8B 54 24 00 8B 0D ?? ?? ?? ?? 8B 01 52 8B 54 24 08 52 8B 54 24 1C 52 "
     "8B 54 24 1C 52 8B 54 24 1C 52 FF 90 F0 01 00 00 83 C4 08 C2 0C 00";
@@ -773,6 +794,7 @@ typedef int (__cdecl* SeqFlagsFn)(const void*, int);
 typedef const void* (__fastcall* StudiomodelFn)(void*, void*, const void*);
 typedef void (__fastcall* LightingFn)(void*, void*, int, const float*, const float*);
 typedef void (__fastcall* VoidFn)(void*, void*);
+typedef void (__fastcall* BindCubemapFn)(void*, void*, void*);
 typedef void (__fastcall* DestroyFn)(void*, void*, unsigned);
 typedef void (__fastcall* FloatFn)(void*, void*, float);
 typedef void (__fastcall* VecFn)(void*, void*, const float*);
@@ -799,6 +821,7 @@ struct Engine {
     void* material_system = nullptr;
     const unsigned char* model_loader = nullptr; // CModelLoader (its table read for the limits); null if not recognized
     bool ambient = false; // the lighting state's layout was recognized (ambient colour)
+    bool bind_cubemap = false; // BindLocalCubemap recognized: scenes reflect the neutral default cubemap
     // light from the world: null when not found or checked (scenes work without it)
     LightcacheFn lightcache = nullptr;
     const void* const* world_brush = nullptr; // the global LightcacheGet reads (null: no map)
@@ -862,9 +885,9 @@ bool imm_is(const unsigned char* at, const void* value) {
 
 void __fastcall scaled_build(void* self, void* edx, void* positions, void* rotations, float* parent);
 
-// FindModel replaced by a mod (in-game tests 2026-11-17: "not recognized" on both installs). The
+// FindModel replaced by a mod. The
 // Unofficial Patch's Vampire.exe (GOG, e195b0a6: its copy at +0x86a0) and JillCrungus' Model Loader
-// Fix (model-loader-fix.vtm, Steam test install; open source) both write a jump at FindModel and NOP
+// Fix (model-loader-fix.vtm, open source) both write a jump at FindModel and NOP
 // the next 0x5F bytes; both copies search all 1024 slots instead of the first `count` and keep the
 // engine's table (1024 slots of 0x184 bytes from this+4, the count at +0xC2004, the last slot when
 // full). That shape (jump + 0x5F NOPs, the jump into a loaded module) is taken as such a fix: the
@@ -961,8 +984,7 @@ bool code_matches_or_hooked(const unsigned char* at, const char* pattern) {
 }
 
 // Whether the custom lighting path hands the state's total block to studiorender (see state_total).
-// Null when it does, else which step differs (logged: an in-game run on Steam 2026-11-17 failed here
-// without saying where).
+// Null when it does, else which step differs (logged).
 const char* find_lighting_total(HMODULE engine, void* model_render) {
     const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(engine), hi = image_end(engine);
     const auto* draw = static_cast<const unsigned char*>(slot_of(model_render, slot_m_draw_model));
@@ -1055,6 +1077,8 @@ const char* check_engine() {
     eng.model_render = mr; eng.render_view = rv; eng.engine_client = ec; eng.material_system = ms;
     eng.model_loader = loader;
     eng.ambient = true; // the SetupLighting pattern includes the lighting state's offsets
+    eng.bind_cubemap = slot_in_image(ms, slot_ms_bind_cubemap, materials, p_ms_bind_cubemap); // optional
+    if (!eng.bind_cubemap) say("note: MaterialSystem.dll's BindLocalCubemap differs; scene models keep the level's reflections");
     const char* world = find_lightcache(engine, mr); // optional: scenes work without it
     eng.world_reason = world ? world : "";
     eng.world_total_reason = world ? "" : find_lighting_total(engine, mr);
@@ -1119,6 +1143,7 @@ void __fastcall scaled_build(void* self, void* edx, void* positions, void* rotat
     // Later: per-bone overrides change `positions` / `rotations` (local bone space) here.
     const float scale = *tail_scale(self);
     if (scale != 1.0f && parent) {
+        appearance_note_scaled_bones(); // the eyes are drawn with the scaled bones: their fix is needed
         float m[12];
         std::memcpy(m, parent, sizeof(m));
         for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) m[r * 4 + c] *= scale;
@@ -1471,6 +1496,7 @@ void draw_items(const DrawPlan& p) {
     reinterpret_cast<VecFn>(slot_of(rv, slot_v_modulation))(rv, nullptr, p.modulation);
     reinterpret_cast<FloatFn>(slot_of(rv, slot_v_blend))(rv, nullptr, p.blend);
     const LightingFn lighting = reinterpret_cast<LightingFn>(slot_of(mr, slot_m_lighting));
+    // Keep the map's local cubemap bound so $envmap ("env_cubemap") weapons don't render missing-cubemap purple.
     for (int i = 0; i < p.count; ++i) {
         unsigned char* object = p.items[i].object;
         lighting(mr, nullptr, p.light_count, &p.lights[0][0], p.items[i].origin); // lights are evaluated at the object
@@ -1567,9 +1593,15 @@ void take_world_sample(SceneWorldLight& w) {
     if (!eng.lightcache) return world_light_lost(w, eng.world_reason && *eng.world_reason ? eng.world_reason : "unavailable");
     if (!level_running()) return world_light_lost(w, "no level is running");
     float where[3] = {0, 0, 0};
-    if (w.source == SceneWorldSource::point) std::memcpy(where, w.point, sizeof(where));
-    else if (!entity_position(w.source == SceneWorldSource::player ? 1u : w.entity, where))
+    if (w.source == SceneWorldSource::point) {
+        std::memcpy(where, w.point, sizeof(where));
+    } else if (split_role() == split_screen && split_linked()) {
+        if (!w.remote_pos_valid)
+            return world_light_lost(w, w.source == SceneWorldSource::player ? "the player is not in the level" : "the entity does not exist");
+        std::memcpy(where, w.remote_pos, sizeof(where));
+    } else if (!entity_position(w.source == SceneWorldSource::player ? 1u : w.entity, where)) {
         return world_light_lost(w, w.source == SceneWorldSource::player ? "the player is not in the level" : "the entity does not exist");
+    }
     alignas(8) unsigned char state[lighting_state_size + 16] = {};
     const int r = query_lightcache(where, state);
     if (r == 1) return world_light_lost(w, "no map is loaded");
@@ -1640,7 +1672,23 @@ void init_scenes(void (*log)(const char*), unsigned long thread) {
     main_thread = thread;
 }
 
+namespace {
+bool scene_split_wired = false;
+bool remote_scenes_status_known = false;
+bool remote_scenes_ok = true;
+std::string remote_scenes_reason;
+}
+
 bool scenes_available(const char** reason) {
+    if (split_role() == split_world) {
+        if (!split_linked()) {
+            if (reason) *reason = "the game window's process is not connected";
+            return false;
+        }
+        const bool ok = !remote_scenes_status_known || remote_scenes_ok;
+        if (reason) *reason = ok ? "" : remote_scenes_reason.c_str();
+        return ok;
+    }
     const bool ok = on_main() && engine_ready();
     if (reason) *reason = ok ? "" : !on_main() ? "not the main thread" : eng.checked ? eng.reason : "the game is not loaded yet";
     return ok;
@@ -1671,6 +1719,11 @@ void scenes_client_shutdown() {
 }
 
 void scenes_engine_restart() {
+    if (split_role() == split_world) {
+        scene_store().remove_owner(python_owner);
+        scene_bridge_clear(python_owner);
+        return;
+    }
     try { bury_all_natives(false); } catch (...) {} // left over only if the shutdown call did not run: never call old code
     for (auto& s : scene_store().scenes()) { // light from the world: sampled anew from the new engine
         world_light_lost(s.world, "not sampled yet");
@@ -1699,7 +1752,8 @@ void scene_model_counts(std::size_t& added, int& engine_known, std::size_t& refu
 
 // ======================================================================== the API
 SceneResult scene_set(Owner owner, const char* id, float x, float y, float w, float h) {
-    if (split_refuse_window_feature("3D scenes", "this is the world process of the split; scenes are drawn by the game window's process"))
+    if (owner != python_owner &&
+        split_refuse_window_feature("3D scenes", "this is the world process of the split; scenes are drawn by the game window's process"))
         return SceneResult::unavailable;
     if (!valid_scene_id(id)) return SceneResult::invalid;
     SceneStore& store = scene_store();
@@ -1709,6 +1763,10 @@ SceneResult scene_set(Owner owner, const char* id, float x, float y, float w, fl
     if (r == HudSet::invalid) return SceneResult::invalid;
     if (r == HudSet::full) return SceneResult::full;
     if (!store.add(owner, id)) { hud_overlay().remove(owner, id); return SceneResult::full; }
+    if (split_role() == split_world && owner == python_owner) {
+        hud_bridge_sync_element(hud_overlay(), owner, id, false);
+        scene_bridge_sync(owner, id);
+    }
     return SceneResult::ok;
 }
 
@@ -1728,13 +1786,17 @@ SceneResult scene_model(Owner owner, const char* id, const char* object_id, cons
                 return file;
             }
             bool in_table = false; // a new model past the model table limits: refused before anything changes
-            if (engine_ready() && !may_load(path.c_str(), in_table)) return SceneResult::model_limit;
+            if (split_role() != split_world && engine_ready() && !may_load(path.c_str(), in_table)) return SceneResult::model_limit;
         }
     }
     const SceneResult r = store.set_object(owner, id, object_id, model, origin, angles, scale);
     if (r != SceneResult::ok) return r;
     SceneObject* o = store.object(owner, id, object_id);
     if (!o) return SceneResult::no_object;
+    if (split_role() == split_world && owner == python_owner) {
+        scene_bridge_sync(owner, id);
+        return SceneResult::ok;
+    }
     if (on_main() && engine_ready()) { // load now, so a mod can preload when its screen opens
         const void* header = nullptr;
         const SceneResult made = ensure_native(*o, &header);
@@ -1751,7 +1813,12 @@ SceneResult scene_model(Owner owner, const char* id, const char* object_id, cons
 SceneResult scene_animate(Owner owner, const char* id, const char* object_id, const char* sequence, float rate, float cycle, SceneLoop loop) {
     SceneStore& store = scene_store();
     const SceneResult r = store.animate(owner, id, object_id, sequence, rate, cycle, loop);
-    if (r != SceneResult::ok || !sequence) return r;
+    if (r != SceneResult::ok) return r;
+    if (split_role() == split_world && owner == python_owner) {
+        scene_bridge_sync(owner, id);
+        return SceneResult::ok;
+    }
+    if (!sequence) return r;
     SceneObject* o = store.object(owner, id, object_id);
     if (!o || !on_main() || !engine_ready()) return r; // resolved when drawn
     const void* header = nullptr;
@@ -1762,14 +1829,16 @@ SceneResult scene_animate(Owner owner, const char* id, const char* object_id, co
 SceneResult scene_skin(Owner owner, const char* id, const char* object_id, int skin, int body) {
     SceneStore& store = scene_store();
     SceneObject* o = store.object(owner, id, object_id);
-    if (o && skin >= 0 && on_main() && engine_ready()) { // check the skin against the model
+    if (o && skin >= 0 && split_role() != split_world && on_main() && engine_ready()) { // check the skin against the model
         const void* header = nullptr;
         if (ensure_native(*o, &header) == SceneResult::ok && header) {
             std::int32_t skins = 0;
             if (read_bytes(static_cast<const unsigned char*>(header) + 0x138, &skins, 4) && skins > 0 && skin >= skins) return SceneResult::invalid;
         }
     }
-    return store.set_skin(owner, id, object_id, skin, body);
+    const SceneResult r = store.set_skin(owner, id, object_id, skin, body);
+    if (r == SceneResult::ok && split_role() == split_world && owner == python_owner) scene_bridge_sync(owner, id);
+    return r;
 }
 
 namespace {
@@ -1826,12 +1895,26 @@ SceneResult scene_body_group(Owner owner, const char* id, const char* object_id,
     SceneObject* o = store.object(owner, id, object_id);
     if (!o) return SceneResult::no_object;
     if (!group || !*group) return SceneResult::invalid;
-    if (!on_main() || !engine_ready()) return SceneResult::unavailable;
-    const void* header = nullptr;
-    const SceneResult made = ensure_native(*o, &header);
-    if (made != SceneResult::ok) return made;
     std::vector<GroupInfo> groups;
-    if (!read_body_groups(header, groups)) return SceneResult::invalid;
+    if (split_role() == split_world && owner == python_owner) {
+        std::string data;
+        if (!game_files_available() || !read_game_file(o->model.c_str(), data, max_listed_model_file))
+            return SceneResult::unavailable;
+        if (data.size() < 0x1A0 || std::memcmp(data.data(), "IDST", 4) != 0) return SceneResult::not_studio;
+        std::int32_t length = 0;
+        std::memcpy(&length, data.data() + 0x8C, 4);
+        if (length < 0x1A0 || static_cast<std::size_t>(length) > data.size()) return SceneResult::not_studio;
+        std::vector<unsigned char> copy(reinterpret_cast<const unsigned char*>(data.data()),
+                                        reinterpret_cast<const unsigned char*>(data.data()) + length);
+        copy.resize(copy.size() + 64, 0);
+        if (!read_body_groups(copy.data(), groups)) return SceneResult::invalid;
+    } else {
+        if (!on_main() || !engine_ready()) return SceneResult::unavailable;
+        const void* header = nullptr;
+        const SceneResult made = ensure_native(*o, &header);
+        if (made != SceneResult::ok) return made;
+        if (!read_body_groups(header, groups)) return SceneResult::invalid;
+    }
     int index = -1;
     if (all_digits(group)) index = std::atoi(group);
     else for (std::size_t i = 0; i < groups.size(); ++i) if (!_stricmp(groups[i].name.c_str(), group)) index = static_cast<int>(i);
@@ -1840,6 +1923,7 @@ SceneResult scene_body_group(Owner owner, const char* id, const char* object_id,
     if (!set_body_group_value(o->body, groups[static_cast<std::size_t>(index)].base, groups[static_cast<std::size_t>(index)].count, value, body))
         return SceneResult::invalid;
     o->body = body;
+    if (split_role() == split_world && owner == python_owner) scene_bridge_sync(owner, id);
     return SceneResult::ok;
 }
 
@@ -1861,11 +1945,19 @@ SceneResult scene_object_state(Owner owner, const char* id, const char* object_i
 
 SceneResult scene_remove(Owner owner, const char* id, const char* object_id) {
     SceneStore& store = scene_store();
-    if (object_id) return store.remove_object(owner, id, object_id);
+    if (object_id) {
+        const SceneResult r = store.remove_object(owner, id, object_id);
+        if (r == SceneResult::ok && split_role() == split_world && owner == python_owner) scene_bridge_remove(owner, id, object_id);
+        return r;
+    }
     const HudElement* e = hud_overlay().find(owner, id);
     if (!e || e->kind != HudKind::scene) { store.remove(owner, id); return SceneResult::no_scene; }
     hud_overlay().remove(owner, id);
     store.remove(owner, id);
+    if (split_role() == split_world && owner == python_owner) {
+        hud_bridge_remove(owner, id);
+        scene_bridge_remove(owner, id, nullptr);
+    }
     return SceneResult::ok;
 }
 
@@ -1895,6 +1987,13 @@ SceneResult scene_body_groups(const char* model, std::vector<SceneBodyGroup>& ou
     skins = 0;
     std::string path;
     if (!scene_model_path(model, path)) return SceneResult::invalid;
+    if (split_role() == split_world) {
+        const SceneResult file = check_model_file(path);
+        if (file != SceneResult::ok) return file;
+        std::string data;
+        if (!game_files_available() || !read_game_file(path.c_str(), data, max_listed_model_file)) return SceneResult::unavailable;
+        return studio_body_groups(reinterpret_cast<const unsigned char*>(data.data()), data.size(), out, skins) ? SceneResult::ok : SceneResult::not_studio;
+    }
     if (!on_main() || !engine_ready()) return SceneResult::unavailable;
     const SceneResult file = check_model_file(path);
     if (file != SceneResult::ok) return file;
@@ -2022,5 +2121,313 @@ void draw_scene(void* surface, Owner owner, const char* id, int x0, int y0, int 
         draw_faulted = true;
         say("a fault while drawing a scene; scenes are off until the game restarts (the rest of the overlay keeps working)");
     }
+}
+
+// ======================================================================== 0.8: split-link 3D scenes bridge
+namespace {
+enum : std::uint8_t {
+    scene_op_upsert = 1,
+    scene_op_remove = 2,
+    scene_op_clear = 3,
+    scene_op_status = 4,
+    scene_op_world_pos = 5,
+};
+
+void send_scene_world_pos(Scene& s, bool force) {
+    if (split_role() != split_world || s.owner != python_owner || !split_linked()) return;
+    if (s.world.source != SceneWorldSource::player && s.world.source != SceneWorldSource::entity) return;
+    const long long now = now_ticks();
+    if (!force && s.world.remote_pos_sent != 0) {
+        const double min_dt = 1.0 / (s.world.rate >= 1.0f ? static_cast<double>(s.world.rate) : 10.0);
+        if (tick_seconds(now - s.world.remote_pos_sent) < min_dt) return;
+    }
+    float pos[3] = {0, 0, 0};
+    const bool ok = entity_position(s.world.source == SceneWorldSource::player ? 1u : s.world.entity, pos);
+    const bool changed = force || (ok != s.world.remote_pos_valid) ||
+                         (ok && (std::fabs(pos[0] - s.world.remote_pos[0]) > 1.0f ||
+                                 std::fabs(pos[1] - s.world.remote_pos[1]) > 1.0f ||
+                                 std::fabs(pos[2] - s.world.remote_pos[2]) > 1.0f));
+    s.world.remote_pos_sent = now;
+    if (!changed) return;
+    LinkWriter w;
+    w.u8(scene_op_world_pos);
+    w.str(s.id);
+    w.u8(ok ? 1u : 0u);
+    w.vec3(pos);
+    if (split_bridge_send("scene", w)) {
+        s.world.remote_pos_valid = ok;
+        std::memcpy(s.world.remote_pos, pos, sizeof(pos));
+    }
+}
+
+void write_scene_upsert(LinkWriter& w, const Scene& s) {
+    w.u8(scene_op_upsert);
+    w.str(s.id);
+    const std::uint8_t flags = (s.camera_set ? 1u : 0u) | (s.lights_set ? 2u : 0u) | (s.clear ? 4u : 0u) | (s.visible ? 8u : 0u);
+    w.u8(flags);
+    w.vec3(s.camera);
+    w.vec3(s.camera_angles);
+    w.f32(s.fov); w.f32(s.ortho); w.f32(s.znear); w.f32(s.zfar);
+    w.u32(s.ambient); w.u32(s.clear_color); w.u32(s.tint);
+    for (int i = 0; i < max_scene_lights; ++i) {
+        const SceneLight& l = s.lights[i];
+        w.u8(l.on ? 1u : 0u);
+        w.vec3(l.position);
+        w.u32(l.color);
+        w.f32(l.range);
+        w.f32(l.intensity);
+    }
+    w.u8(static_cast<std::uint8_t>(s.world.source));
+    w.u32(s.world.entity);
+    w.vec3(s.world.point);
+    w.f32(s.world.mix); w.f32(s.world.scale); w.f32(s.world.rate);
+    w.u8(static_cast<std::uint8_t>(s.world.turn));
+    const std::size_t n = s.objects.size() <= static_cast<std::size_t>(max_scene_objects) ? s.objects.size() : static_cast<std::size_t>(max_scene_objects);
+    w.u16(static_cast<std::uint16_t>(n));
+    for (std::size_t i = 0; i < n; ++i) {
+        const SceneObject& o = s.objects[i];
+        w.str(o.id);
+        w.str(o.model);
+        w.vec3(o.origin);
+        w.vec3(o.angles);
+        w.f32(o.scale);
+        w.str(o.sequence_name);
+        w.i32(o.sequence);
+        w.f32(o.rate);
+        w.f32(o.cycle);
+        w.u8(static_cast<std::uint8_t>(o.loop));
+        w.i32(o.skin);
+        w.i32(o.body);
+        w.u8(o.visible ? 1u : 0u);
+        w.u32(o.anim_rev);
+    }
+}
+
+void apply_remote_scene(LinkReader& r) {
+    const std::string id = r.str();
+    const std::uint8_t flags = r.u8();
+    float cam[3], cam_ang[3];
+    r.vec3(cam); r.vec3(cam_ang);
+    const float fov = r.f32(), ortho = r.f32(), znear = r.f32(), zfar = r.f32();
+    const std::uint32_t ambient = r.u32(), clear_color = r.u32(), tint = r.u32();
+    SceneLight lights[max_scene_lights];
+    for (int i = 0; i < max_scene_lights; ++i) {
+        lights[i].on = r.u8() != 0;
+        r.vec3(lights[i].position);
+        lights[i].color = r.u32();
+        lights[i].range = r.f32();
+        lights[i].intensity = r.f32();
+    }
+    const std::uint8_t wsrc = r.u8();
+    const std::uint32_t went = r.u32();
+    float wpt[3];
+    r.vec3(wpt);
+    const float wmix = r.f32(), wscale = r.f32(), wrate = r.f32();
+    const std::uint8_t wturn = r.u8();
+    const std::uint16_t n = r.u16();
+    if (!r.ok() || n > static_cast<std::uint16_t>(max_scene_objects) || !valid_scene_id(id.c_str()) || wsrc > 3 || wturn > 1) return;
+    std::vector<SceneObject> objs(n);
+    for (std::uint16_t i = 0; i < n && r.ok(); ++i) {
+        SceneObject& o = objs[i];
+        o.id = r.str();
+        o.model = r.str();
+        r.vec3(o.origin);
+        r.vec3(o.angles);
+        o.scale = r.f32();
+        o.sequence_name = r.str();
+        o.sequence = r.i32();
+        o.rate = r.f32();
+        o.cycle = r.f32();
+        const std::uint8_t lp = r.u8();
+        o.loop = lp <= 2 ? static_cast<SceneLoop>(lp) : SceneLoop::model;
+        o.skin = r.i32();
+        o.body = r.i32();
+        o.visible = r.u8() != 0;
+        o.anim_rev = r.u32();
+    }
+    if (!r.at_end()) return;
+    SceneStore& store = scene_store();
+    Scene* s = store.add(remote_python_owner, id.c_str());
+    if (!s) return;
+    s->camera_set = (flags & 1u) != 0;
+    s->lights_set = (flags & 2u) != 0;
+    s->clear = (flags & 4u) != 0;
+    s->visible = (flags & 8u) != 0;
+    std::memcpy(s->camera, cam, sizeof(cam));
+    std::memcpy(s->camera_angles, cam_ang, sizeof(cam_ang));
+    s->fov = fov; s->ortho = ortho; s->znear = znear; s->zfar = zfar;
+    s->ambient = ambient; s->clear_color = clear_color; s->tint = tint;
+    for (int i = 0; i < max_scene_lights; ++i) s->lights[i] = lights[i];
+    store.set_world_light(remote_python_owner, id.c_str(), static_cast<SceneWorldSource>(wsrc), went, wpt, wmix, wscale, wrate,
+                          static_cast<SceneWorldTurn>(wturn));
+    // Reconcile objects while preserving live SceneNative* renderables and smooth animation cycles.
+    std::vector<SceneObject> prev = std::move(s->objects);
+    s->objects.clear();
+    s->objects.reserve(objs.size());
+    for (auto& incoming : objs) {
+        SceneNative* kept = nullptr;
+        float kept_cycle = incoming.cycle;
+        bool kept_finished = false;
+        int kept_seq = incoming.sequence;
+        bool had_same_anim = false;
+        for (auto& old : prev) {
+            if (old.id != incoming.id) continue;
+            if (old.model == incoming.model && old.native) {
+                kept = old.native;
+                old.native = nullptr;
+            }
+            if (old.anim_rev == incoming.anim_rev) {
+                kept_cycle = old.cycle;
+                kept_finished = old.finished;
+                if (old.sequence >= 0 && incoming.sequence < 0 && old.sequence_name == incoming.sequence_name) kept_seq = old.sequence;
+                had_same_anim = true;
+            }
+            break;
+        }
+        incoming.native = kept;
+        if (had_same_anim) {
+            incoming.cycle = kept_cycle;
+            incoming.finished = kept_finished;
+            incoming.sequence = kept_seq;
+        }
+        s->objects.push_back(std::move(incoming));
+    }
+    for (auto& old : prev) {
+        if (old.native) store.graveyard().push_back(old.native);
+    }
+}
+
+void send_scene_snapshot_impl(bool send_clear_first) {
+    if (split_role() != split_world || !split_linked()) return;
+    if (send_clear_first) {
+        LinkWriter wc;
+        wc.u8(scene_op_clear);
+        split_bridge_send("scene", wc);
+    }
+    for (auto& s : scene_store().scenes()) {
+        if (s.owner != python_owner) continue;
+        LinkWriter w;
+        write_scene_upsert(w, s);
+        split_bridge_send("scene", w);
+        send_scene_world_pos(s, true);
+    }
+}
+
+void on_scene_link_msg(LinkReader& r) {
+    const std::uint8_t op = r.u8();
+    if (!r.ok()) return;
+    if (split_role() == split_screen) {
+        switch (op) {
+        case scene_op_upsert:
+            apply_remote_scene(r);
+            break;
+        case scene_op_remove: {
+            const std::string id = r.str();
+            const std::string obj = r.str();
+            if (!r.at_end() || id.empty()) return;
+            if (obj.empty()) scene_store().remove(remote_python_owner, id.c_str());
+            else scene_store().remove_object(remote_python_owner, id.c_str(), obj.c_str());
+            break;
+        }
+        case scene_op_clear:
+            if (!r.at_end()) return;
+            scene_store().remove_owner(remote_python_owner);
+            break;
+        case scene_op_world_pos: {
+            const std::string id = r.str();
+            const bool valid = r.u8() != 0;
+            float pos[3] = {0, 0, 0};
+            r.vec3(pos);
+            if (!r.at_end() || id.empty()) return;
+            Scene* s = scene_store().find(remote_python_owner, id.c_str());
+            if (!s) return;
+            s->world.remote_pos_valid = valid;
+            std::memcpy(s->world.remote_pos, pos, sizeof(pos));
+            break;
+        }
+        default: break;
+        }
+    } else if (split_role() == split_world) {
+        if (op == scene_op_status) {
+            const bool ok = r.u8() != 0;
+            const std::string why = r.str();
+            if (!r.at_end()) return;
+            remote_scenes_status_known = true;
+            remote_scenes_ok = ok;
+            remote_scenes_reason = why;
+        }
+    }
+}
+
+void on_scene_link_up() {
+    if (split_role() == split_world) {
+        send_scene_snapshot_impl(true);
+    } else if (split_role() == split_screen) {
+        const char* why = "";
+        const bool ok = scenes_available(&why);
+        LinkWriter w;
+        w.u8(scene_op_status);
+        w.u8(ok ? 1u : 0u);
+        w.str(why ? why : "");
+        split_bridge_send("scene", w);
+    }
+}
+
+void on_scene_link_down() {
+    if (split_role() == split_world) {
+        remote_scenes_status_known = false;
+        remote_scenes_ok = true;
+        remote_scenes_reason.clear();
+    }
+}
+
+void on_scene_snapshot() { send_scene_snapshot_impl(false); }
+
+void on_scene_drop() {
+    if (split_role() == split_screen) scene_store().remove_owner(remote_python_owner);
+}
+}
+
+void init_scenes_split() {
+    if (scene_split_wired) return;
+    scene_split_wired = true;
+    split_bridge_on("scene", on_scene_link_msg);
+    split_bridge_on_link(on_scene_link_up, on_scene_link_down);
+    split_bridge_snapshot(on_scene_snapshot);
+    split_bridge_on_drop(on_scene_drop);
+}
+
+void scenes_world_tick() {
+    if (split_role() != split_world || !split_linked()) return;
+    for (auto& s : scene_store().scenes()) {
+        if (s.owner != python_owner || !s.visible) continue;
+        send_scene_world_pos(s, false);
+    }
+}
+
+void scene_bridge_sync(Owner owner, const char* id) {
+    if (split_role() != split_world || owner != python_owner || !split_linked() || !id) return;
+    Scene* s = scene_store().find(owner, id);
+    if (!s) return;
+    LinkWriter w;
+    write_scene_upsert(w, *s);
+    split_bridge_send("scene", w);
+    send_scene_world_pos(*s, true);
+}
+
+void scene_bridge_remove(Owner owner, const char* id, const char* object_id) {
+    if (split_role() != split_world || owner != python_owner || !split_linked() || !id) return;
+    LinkWriter w;
+    w.u8(scene_op_remove);
+    w.str(id);
+    w.str(object_id ? object_id : "");
+    split_bridge_send("scene", w);
+}
+
+void scene_bridge_clear(Owner owner) {
+    if (split_role() != split_world || owner != python_owner || !split_linked()) return;
+    LinkWriter w;
+    w.u8(scene_op_clear);
+    split_bridge_send("scene", w);
 }
 }

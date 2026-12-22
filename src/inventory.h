@@ -21,5 +21,22 @@ using InventorySource = bool (*)(const char* name, std::vector<std::string>& cla
 // The item classnames carried by the character named `name` (or the player when null/empty), in
 // slot order. False if inventories are unavailable or there is no such entity.
 bool inventory_of(const char* name, std::vector<std::string>& classnames);
+// 0.8: Expand CBaseCombatCharacter inventory capacity from 32/section (224 total) to 256/section
+// (1,792 total across 7 sections) with seamless vanilla-save migration and save/load recovery.
+// Returns active total slot count (1792 when expanded, 224 otherwise), or 0 if unavailable.
+int set_inventory_cap(int slots_per_section);
+void init_inventory_split();
+void inventory_level_init();
+void inventory_level_shutdown();
+// vampire.dll was loaded again: the expansion is forgotten and applied again by install_inventory.
+void inventory_engine_restart();
+void inventory_entity_removed(std::uint32_t handle);
+// Around the game writing its entities to a save (no subscriber runs in between): with the larger
+// capacity the items take the slots the game itself uses, so the save also loads without it.
+void inventory_save_begin();
+void inventory_save_end();
+// The game's own slots (0..223, -1 none left) for items in the slots of the larger inventory, given
+// in ascending order. Exposed for the tests.
+std::vector<int> game_inventory_layout(const std::vector<int>& expanded, bool player);
 }
 #endif

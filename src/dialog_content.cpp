@@ -258,7 +258,7 @@ DialogContent& dialog_content() {
 namespace {
 constexpr std::uintptr_t preferred_base = 0x10000000;
 const char* const supported_profile = "vtmb-x86-80d73e74-9d00b2c1-c546f4de-2ce854dd";
-// Profile vtmb-x86-80d73e74-9d00b2c1-c546f4de-2ce854dd (verified in IDA, 2026-11-10):
+// Profile vtmb-x86-80d73e74-9d00b2c1-c546f4de-2ce854dd:
 constexpr std::uint32_t rva_read_call = 0xe558b; // in CDialog::load: mov ecx,esi ; call thunk(read_dialog_data)
 constexpr std::uint32_t rva_read_thunk = 0xf1a5; // jmp CDialog::read_dialog_data (rva 0xe5f10)
 constexpr std::uint32_t rva_drealloc = 0xe76d0;  // void* __stdcall drealloc(void* old, int old_size, int new_size)

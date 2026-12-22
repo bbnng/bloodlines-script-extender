@@ -5,6 +5,7 @@
 // and loads vampire.dll again, so loaded_vampire runs once per engine start.
 #include "build_profile.h"
 #include "console.h"
+#include "console_ui.h"
 #include "crash_report.h"
 #include "damage.h"
 #include "dialog.h"
@@ -72,6 +73,15 @@
 #include "skill_python.h"
 #include "time_scale.h"
 #include "game_hud.h"
+#include "weapon_select.h"
+#include "dialog_hud.h"
+#include "subtitle_hud.h"
+#include "sign_hud.h"
+#include "barter_hud.h"
+#include "screen_backdrop.h"
+#include "screen_capture.h"
+#include "terminal.h"
+#include "terminal_python.h"
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -344,6 +354,16 @@ void builtin_item_classes(void*, const CommandArgs&) {
     item_classes_console([](const char* text) { if (state && state->console) state->console->print(text); });
 }
 
+// Built-in console command `blse_screenshot [name]` (0.8): the next finished frame as a PNG.
+void builtin_screenshot(void*, const CommandArgs& a) {
+    if (split_refuse_window_feature("blse_screenshot", "this is the world process of the split; the window lives in the game window's process")) {
+        if (state && state->console) state->console->print("screenshot: unavailable in the world process");
+        return;
+    }
+    const bool ok = request_screenshot(a.argc > 1 ? a.argv[1] : nullptr);
+    if (state && state->console) state->console->print(ok ? "screenshot: the next frame is saved in blse\\screenshots" : "screenshot: unavailable");
+}
+
 // Built-in console command `outfits`: registered player outfits and the worn one.
 void builtin_outfits(void*, const CommandArgs&) {
     outfits_console([](const char* text) { if (state && state->console) state->console->print(text); });
@@ -369,6 +389,8 @@ void frame_work() {
     entity_data_tick(); // b0.5.40: a new level's stored values are matched to its entities
     item_tick(state ? &state->bus : nullptr);
     if (state && state->plugins) state->plugins->run_tasks();
+    scenes_world_tick(); // 0.8: mirror player/entity world-light positions for bridged 3D scenes
+    terminal_world_tick();
     split_bridge_sync_interest(); // 0.7.2: send world event interest when bus subscriptions changed
 }
 void flush_python();
@@ -380,6 +402,8 @@ void split_game_frame() {
     camera_tick(); // 0.7.2: third-person restore in the window process
     fx_tick(); // 0.7.2: client emitters and screen overlays in the window process
     item_tick(nullptr); // 0.7.2: apply item changes to client records parsed later
+    dialog_hud_tick();  // 0.8: mirrored dialogue box state when watched by world
+    weapon_select_tick(); // 0.8: mirrored weapon selection / discipline when watched by world
     flush_python();
     if (state && state->plugins) state->plugins->run_tasks();
     if (state && state->bus.subscriber_count(BLSE_MSG_GAME_FRAME)) {
@@ -394,11 +418,19 @@ void paint_tick() {
     scenes_tick(); // removed scenes' engine objects are freed on this (the main) thread
     game_hud_tick(); // parts that switch themselves on are hidden again while a mod hides the HUD
     menu_tick();
+    music_tick(); // 0.8: music that goes on over the paused game
+    terminal_tick();
+    console_ui_tick();
+    try { screen_backdrop_tick(); } catch (...) {} // 0.8: hooks the menu / loading paints once they were open
     cvar_tick(state ? &state->bus : nullptr);
     if (split_client_level_shown()) split_game_frame();
     else {
         if (split_role() == split_screen) screen_overlays_tick();
         if (!level_running() && state && state->plugins) state->plugins->run_tasks(); // no game frames then
+    }
+    if (state && (state->bus.subscriber_count(BLSE_MSG_UI_FRAME) || split_wanted(BLSE_MSG_UI_FRAME))) { // 0.8: every painted frame (menus and loading screens have no game frames)
+        const char flag = level_running() ? '1' : '0';
+        try { state->bus.publish(BLSE_MSG_UI_FRAME, &flag, 1); } catch (...) {}
     }
 }
 
@@ -425,7 +457,9 @@ void run_python_scripts(State& s) {
     install_time_scale_python(s.python, plugin_log); // 0.7: blse.time_scale (game speed shared by mods)
     install_game_hud_python(s.python, plugin_log);   // 0.7: blse.hide_game_hud (shared by mods)
     install_split_python(s.python, plugin_log);      // 0.7.1: blse.split_role, split_linked, split_send (Memory Expansion's process split)
-    const ScriptRun r = run_scripts(s.python, dir, plugin_log);
+    install_terminal_python(s.python, plugin_log);   // 0.8: blse.terminal_* (in-game computer terminals)
+    const ScriptSplitPolicy loose_policy = split_role() == split_screen ? ScriptSplitPolicy::split_aware_only : ScriptSplitPolicy::run_all;
+    const ScriptRun r = run_scripts(s.python, dir, plugin_log, loose_policy);
     if (r.run || r.failed || r.skipped)
         log::writef("%u script(s) run, %u failed, %u skipped", r.run, r.failed, r.skipped);
     run_mod_scripts(s.python, plugin_log); // <mod>/blse/scripts, in load order
@@ -438,6 +472,13 @@ void attach_console(State& s, bool final) {
     EngineConsole* engine = EngineConsole::bind(GetModuleHandleW(L"engine.dll"), &reason); // never freed: tiny, once per start
     if (!init_cvars(GetModuleHandleW(L"engine.dll")) && (engine || final)) log::write("console variables unavailable (VEngineCvar001 not found)");
     init_time_scale(s.bus, s.main_thread, plugin_log); // 0.7: a new engine starts at normal speed
+    init_weapon_select(plugin_log);                    // 0.8: the weapon selection list, the selected Discipline
+    init_dialog_hud(plugin_log);                       // 0.8: the game's dialogue box
+    init_subtitle_hud(plugin_log);                     // 0.8: ambient NPC subtitles (CHudChatLine)
+    init_sign_hud(plugin_log);                         // 0.8: tutorial popups (CSignUI) & quest InfoBar notices
+    init_barter_hud(plugin_log);                       // 0.8: shop barter state, actions & VBarterUI suppression
+    init_terminal(plugin_log);                         // 0.8: in-game computer terminals
+    init_screen_backdrop(plugin_log);                  // 0.8: main menu / loading screen backdrops
     init_game_hud(s.bus, s.main_thread, plugin_log);   // 0.7: hiding the game's HUD, shared by mods
     if (engine || final) {
         const bool sounds = init_sound(GetModuleHandleW(L"engine.dll"));
@@ -553,7 +594,12 @@ void hook_game_events(State& s, bool final) {
 // b0.5.47: a character creation still open when the level ends is cancelled (or finished after Accept).
 void on_level_shutdown(const char*, const void*, std::size_t, void*) {
     chargen_level_shutdown();
+    inventory_level_shutdown();
     item_classes_level_shutdown(); // 0.7.2: drop window's remote item class map
+    terminal_level_shutdown();
+    dialog_hud_level_shutdown();
+    weapon_select_level_shutdown();
+    if (split_role() == split_world) reset_cursor_mode();
 }
 
 void on_entity_removed(const char*, const void* payload, std::size_t size, void*) {
@@ -564,6 +610,7 @@ void on_entity_removed(const char*, const void* payload, std::size_t size, void*
     const std::uint32_t handle = static_cast<std::uint32_t>(std::strtoul(data.c_str() + b + 1, nullptr, 10));
     const std::string cls = data.substr(0, a);
     entity_data_entity_removed(handle, cls.c_str(), data.substr(a + 1, b - a - 1).c_str());
+    inventory_entity_removed(handle);
     models_entity_removed(handle);     // b0.5.47: kept scales and looks end with their entity,
     appearance_entity_removed(handle); // not when a load replaces the level
     item_classes_entity_removed(handle, cls.c_str()); // 0.7.2: notify window of removed new-class item
@@ -575,9 +622,11 @@ void on_entity_removed(const char*, const void* payload, std::size_t size, void*
 void on_level_init(const char*, const void* payload, std::size_t size, void* user) {
     State& s = *static_cast<State*>(user);
     camera_level_changed(); // a camera a mod placed in the last level does not carry over
+    if (split_role() == split_screen) input_bridge_sync_bindings(); // 0.8: refresh mirrored bindings after Options changes
     models_level_changed(); // scaled eye heights, boxes and hit boxes end with the level
     appearance_level_changed(); // bone modifiers and flex holds end with the level (kept ones come back)
     outfits_level_changed();    // the outfit slot is read from the save again
+    inventory_level_init();     // 0.8: migrate vanilla saves & recover >224 expanded slots after load
     entity_data_level_changed(); // values on entities are looked up again for the new level
     const std::string data(static_cast<const char*>(payload), size);
     std::string fields[4];
@@ -601,6 +650,7 @@ void on_level_init(const char*, const void* payload, std::size_t size, void* use
 
 void on_game_loaded(const char*, const void*, std::size_t, void* user) {
     State& s = *static_cast<State*>(user);
+    inventory_level_init();
     std::string marker;
     if (s.saves && !s.saves->get_reserved(session_key, marker)) s.saves->set_reserved(session_key, "1", 1);
 }
@@ -621,6 +671,17 @@ void first_start(State& s) {
     log::open(s.root + (split_role() == split_world ? L"blse_server.log" : L"blse.log"));
     log::writef("BLSE %s starting (process %lu)", runtime_version, GetCurrentProcessId());
     split_link_start(s.bus, s.main_thread, plugin_log);
+    init_hud_overlay_split();
+    init_scenes_split();
+    init_input_split();
+    init_menus_split();
+    init_menu_contents_split();
+    init_menu_sounds_split();
+    init_screen_backdrop_split();
+    init_dialog_hud_split();
+    init_weapon_select_split();
+    init_inventory_split();
+    init_terminal(plugin_log);
     identify(s);
     s.engine_dll = GetModuleHandleW(L"engine.dll");
     s.filesystem_dll = GetModuleHandleW(L"filesystem_stdio.dll");
@@ -649,9 +710,13 @@ void first_start(State& s) {
                    builtin_file_trace, &s);
     s.console->add(0, "item_classes", "Lists the new item classes mods added (blse/items.txt, blse.add_item_class, plugins) and their templates.",
                    builtin_item_classes, &s);
+    init_screen_capture(s.root, plugin_log);
+    s.console->add(0, "blse_screenshot", "Saves the next frame as blse\\screenshots\\<name>.png (a time stamp without a name).",
+                   builtin_screenshot, &s);
     s.console->add(0, "outfits", "Lists the player outfits mods registered (blse/outfits.txt, blse.add_outfit, plugins), the worn one and the player's model.",
                    builtin_outfits, &s);
     set_outfits_bus(&s.bus); // blse.outfit_changed
+    init_console_ui(s.bus, s.main_thread, s.console, plugin_log); // 0.8: console overhaul capture/exec bridge
     if (s.python_bound) {
         s.module = new PythonModule(s.python, s.bus, s.info, plugin_log, s.console);
         if (entity_layout_for(s.info.build_profile)) {
@@ -697,6 +762,9 @@ void first_start(State& s) {
     for (const auto& d : mod_plugin_dirs()) plugin_folders.push_back({d.first, d.second});
     s.plugins->load_directories(plugin_folders);
     log::writef("%u plugin(s) loaded", static_cast<unsigned>(s.plugins->loaded_count()));
+    if (split_role() != split_none && s.plugins->loaded_count() > 0)
+        log::writef("split link: %u native DLL plugin(s) loaded in the %s process (native plugins run in both processes and use split_role/split_send for split mode)",
+                    static_cast<unsigned>(s.plugins->loaded_count()), split_role() == split_world ? "world" : "game window");
     run_python_scripts(s);
     s.bus.publish(BLSE_MSG_POST_LOAD, nullptr, 0);
     log::write("startup complete");
@@ -743,7 +811,7 @@ void restart(State& s) {
     s.filesystem_dll = filesystem_now;
     if (const std::size_t gone = patch_registry().forget_unloaded())
         log::writef("patches: %u record(s) of unloaded modules forgotten", static_cast<unsigned>(gone));
-    // Scripts and plugins below must not reach the old engine.dll (finding 7, 8). Key input is hooked
+    // Scripts and plugins below must not reach the old engine.dll. Key input is hooked
     // again at loaded_client. Console variables: the engine ran Cvar_Init before it loads vampire.dll
     // (Host_Init, engine.dll 0x2008ec20), so the new copy's ICvar works now. Sounds: S_Init runs only
     // after vampire.dll is loaded, so they stay off until attach_console binds them again.
@@ -753,6 +821,7 @@ void restart(State& s) {
         init_sound(nullptr);
     }
     items_engine_restart(); // before the Python cleanup below resets Python's item changes
+    inventory_engine_restart(); // vampire.dll is new: its inventory patches are made again with its hooks
     if (s.module) {
         s.module_installed = s.module->reinstall_after_restart();
         log::write(s.module_installed ? "Python: 'blse' module reinstalled" : "Python: 'blse' module not reinstalled");
@@ -764,6 +833,15 @@ void restart(State& s) {
     world_saveload_done = false;
     menus_done = false;   // menu events and the HUD overlay are checked again at the final callback
     reset_menu_state();
+    sign_hud_engine_restart();
+    barter_hud_engine_restart();
+    terminal_engine_restart();
+    dialog_hud_engine_restart();
+    weapon_select_engine_restart();
+    screen_backdrop_engine_restart();
+    split_bridge_engine_restart();
+    console_ui_engine_restart();
+    screen_capture_reset();
     draw_callbacks_engine_restart(); // device loss watched again (MaterialSystem.dll may be new)
     scenes_engine_restart();         // scene definitions stay; their engine objects are made again
     fx_engine_restart();             // particle effects: client.dll is new; Python's effects end (scripts make them again)
@@ -811,6 +889,7 @@ void install_menus(State& s) {
 
 void world_paused_work() {
     split_link_poll();
+    terminal_world_tick();
     split_bridge_sync_interest();
 }
 
@@ -819,6 +898,7 @@ void later_callback(bool final) {
         if (state && GetCurrentThreadId() == state->main_thread) {
             hook_game_events(*state, final);
             attach_console(*state, final);
+            attach_console_ui(GetModuleHandleW(L"engine.dll"), GetModuleHandleW(L"GameUI.dll"));
             // 0.7.2: in the world process of a split, loaded_client never arrives, so install
             // save/load hooks and player targets here once game events are installed.
             if (!final && split_role() == split_world && state->hooks_done && !world_saveload_done) {

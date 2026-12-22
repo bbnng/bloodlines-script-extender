@@ -216,7 +216,7 @@ bool find_game_files(const char* wildcard, std::vector<std::string>& out) {
     bool any = name[0] != 0;
     std::set<std::string> seen; // lower-cased names already listed
     for (int i = 0; any && i < 65536 && out.size() < 8192; ++i) {
-        // The game's FindNext also returns leftover names that do not match (seen in game: a .txt
+        // The game's FindNext also returns leftover names that do not match (such as a .txt
         // and a control character after the .mdl asked for), so each name is checked here.
         if (std::strcmp(name, ".") && std::strcmp(name, "..") && plain_name(name) && wildcard_match(pattern, name)) {
             std::string key = name;

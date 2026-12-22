@@ -9,8 +9,10 @@ using MessageCallback = void (*)(const char*, const void*, std::size_t, void*);
 using Subscription = std::uint64_t;
 using Owner = std::uintptr_t;
 // The owner of BLSE's own subscriptions (never a plugin: those count up from 1 and stop below it;
-// Python is ~0). Owner 0 is not accepted by subscribe.
+// Python is ~0; remote world-process Python bridged into the screen process is internal_owner - 1).
+// Owner 0 is not accepted by subscribe.
 constexpr Owner internal_owner = ~static_cast<Owner>(0) - 1;
+constexpr Owner remote_python_owner = ~static_cast<Owner>(0) - 2;
 
 constexpr std::size_t max_topic_length = 128;
 constexpr unsigned max_publish_depth = 16;
@@ -75,7 +77,11 @@ public:
     void set_publish_tap(PublishTap tap) { tap_ = tap; }
 private:
     struct Entry { Owner owner; Subscription id; std::string topic; MessageCallback callback; void* user; };
+    struct TopicSlot { std::uint32_t hash = 0; std::string topic; std::size_t total = 0; std::size_t external = 0; };
+    void rebuild_counts();
+    const TopicSlot* find_slot(const char* topic) const;
     std::vector<Entry> entries_;
+    std::vector<TopicSlot> counts_;
     Subscription next_ = 1;
     unsigned depth_ = 0;
     std::uint64_t revision_ = 0;

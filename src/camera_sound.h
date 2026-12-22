@@ -51,6 +51,17 @@ void camera_tick();
 bool camera_view_overridden();
 
 bool init_sound(HMODULE engine_dll);
+// Music (files below sound/music/) goes on while a menu pauses the game, as long as an owner asks for it.
+// The mixer (engine.dll 0x134530) leaves out channels without the flag that StartSound sets for SND flag
+// 0x2000 (+0x9d) while the game is paused; music_tick, once per painted frame, sets it for the music.
+bool music_while_paused(Owner owner, bool on); // false: this engine.dll is another one
+void music_while_paused_remove_owner(Owner owner);
+void music_tick();
+// Exposed for tests: "music/..." after the sound prefix characters and an optional "sound/".
+bool is_music_file(const char* name);
+// Exposed for tests: sets the flag of music channels (`on`) or takes it from those in `marked` again.
+constexpr int sound_channels = 128, sound_channel_size = 0xa0;
+void mark_music_channels(unsigned char* channels, int count, bool on, const void* (&marked)[sound_channels]);
 // Heard by the player without position (also while the game is paused by a menu or the console).
 bool play_sound(const char* file, float volume, int pitch, Owner owner = 0);
 // an interface sound, the way the game's main menu plays its own (IEngineSoundClient003 slot 10

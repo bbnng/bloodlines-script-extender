@@ -61,6 +61,8 @@ On builds with the analyzed `vgui2.dll` (b0.5.17):
 | `character` | Character screen, the C key (`CharEditPanel`) |
 | `journal` | The journal tab of the character screen (`QuestLogPanel`) |
 | `load_game`, `save_game`, `options`, `new_game`, `help` | The game menu's dialogs |
+| `confirm`, `notice` (0.8) | "Are you sure?" questions and message boxes over the game menu |
+| `terminal` (0.8) | In-game computer terminals and keypads (`C_BaseTerminal`) |
 | `map`, `hotkeys`, `character_creation`, `dialog`, `console`, `loading` | Other screens |
 
 Delivered immediately (menus run outside game logic).
@@ -91,6 +93,7 @@ Every game screen is a tree of panels (VGUI). Mods can read it, change texts, im
 | `blse.menu_set_visible(screen, path, visible)` | Shows (1) or hides (0) a panel; 1 or 0 |
 | `blse.menu_move(screen, path, x, y[, w, h])` | Moves a panel (and resizes it); 1 or 0 |
 | `blse.menu_press(screen, path)` | Presses a button as a mouse click does: it does whatever the button does (b0.5.31); 1 or 0 |
+| `blse.menu_hover(screen, path[, entered])` | Tells a panel the mouse came over it (`entered` 1, the default) or left it (0). Some game controls act on hover: the character sheet's dots buy a point only after it (0.8); 1 or 0 |
 | `blse.menu_command(screen, path, command)` | Gives a panel a command, the way its buttons do (`Panel::OnCommand`). Source's standard dialogs take `'Close'` (Options, Load, Save, ...); Bloodlines' own screens (Esc menu, inventory, character) do not use commands: press their buttons instead (b0.5.31); 1 or 0 |
 | `blse.menu_set_image(screen, path, image)` | Shows another image in an image panel (`kind == 'image'`): a name below `materials/vgui/`, as in the game's `.res` files (b0.5.31). The game's own image names look like `'hud/signs/ventrue'` |
 | `blse.menu_add_label(screen, parent_path, name, text, x, y, w, h)` | Adds a label below the panel at `parent_path` (`''`: the screen), or updates the one added before with that name (b0.5.31); 1 or 0. It stays as long as the screen does; labels from Python go when Python restarts |
@@ -551,3 +554,39 @@ blse.hud_in_menus(id[, on])   # -> 1 or 0
 ```
 
 Lets one of Python's [HUD overlay](interface.md#hud-overlay) elements also be drawn, and clicked, while game screens are open, in the game's menu and in the main menu (`on` 1, the default), or not (`0`). Returns `1` if Python has an element with this `id`, else `0`.
+
+## Computer terminals (0.8)
+
+In-game computers and keypads (`C_BaseTerminal`) are 3D world entities rendered to a monitor texture rather than VGUI panels. They appear as `'terminal'` in `blse.open_menus()`, `blse.menu_opened` and `blse.menu_closed` (`menu_panels('terminal')` returns `None` because they have no VGUI panel tree); use the functions below to inspect and edit them:
+
+| Function | |
+|---|---|
+| `blse.terminal_state()` | Dict with `'open'`, `'awaiting_input'`, `'input'`, `'caret'`, `'max_input'`, `'columns'`, `'rows'`, `'cursor_col'`, `'cursor_row'`, `'prompt_col'`, `'hack_flags'`, `'allow_dir_keys'`, `'mode'` (`'menu'`, `'subdir'`, `'email_list'`, `'email_read'`, `'password'`, `'hacking'`, `'continue'`, `'keypad'`, or `''`), `'subdir'`, `'entity'`, `'entity_name'`; or `None` if unavailable |
+| `blse.terminal_input()` | Current input line text (`str`, UTF-8), or `None` if no terminal is open |
+| `blse.terminal_set_input(text[, caret])` | Replaces the current input line (clamped to `max_input`, control characters stripped, digits enforced on keypads) and places the caret (`-1` = end); redraws immediately. Returns `1` or `0` |
+| `blse.terminal_screen()` | Visible screen rows (`[str, ...]`, trailing spaces trimmed), or `None` if no terminal is open |
+| `blse.terminal_commands()` | `[(command, kind, label), ...]` currently accepted by the open terminal (`kind`: `'builtin'`, `'subdir'`, `'function'`, `'email'`; passwords are never exposed), or `None` if no terminal is open |
+| `blse.terminal_block_key(key[, blocked])` | Blocks `key` only while a computer terminal is open (`blse.key_down` still fires with `where == 'menu'`); does not affect gameplay, the console, or other menus. `blocked=0` unblocks. Cleared by `blse.clear_blocked_keys()` |
+
+In Memory Limit Expansion's **split mode**, all of these functions work from the world process, where your script runs: BLSE passes the terminal's screen and input between the two processes. A terminal mod needs no code of its own for split mode.
+
+```python
+import blse
+
+blse.terminal_block_key('TAB')
+
+def on_key(topic, data):
+    key, where = data.split('\0')
+    if key != 'TAB' or where != 'menu':
+        return
+    st = blse.terminal_state()
+    if not st or not st['open'] or not st['awaiting_input']:
+        return
+    prefix = st['input'].lower()
+    matches = [cmd for cmd, kind, label in (blse.terminal_commands() or [])
+               if cmd.lower().startswith(prefix)]
+    if matches:
+        blse.terminal_set_input(matches[0])
+
+blse.subscribe('blse.key_down', on_key)
+```

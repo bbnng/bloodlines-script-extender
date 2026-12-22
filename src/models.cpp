@@ -106,13 +106,14 @@ void __fastcall hook_build(void* self, void*, void* pos, void* q, const float* m
     if (s <= 0.0f || std::fabs(s - 1.0f) < 0.02f) {
         original(self, nullptr, pos, q, matrix, computed);
     } else {
+        appearance_note_scaled_bones();
         float scaled[12];
         std::memcpy(scaled, matrix, sizeof(scaled));
         for (int row = 0; row < 3; ++row)
             for (int col = 0; col < 3; ++col) scaled[row * 4 + col] *= s;
         original(self, nullptr, pos, q, scaled, computed);
     }
-    appearance_client_bones(self, computed); // b0.5.47: the bone modifiers
+    if (appearance_has_client_bones()) appearance_client_bones(self, computed); // b0.5.47: the bone modifiers
 }
 
 // ---- scaling more than the picture (b0.5.38 options; the picture alone stays the default)
@@ -355,6 +356,7 @@ void scale_bones(void* self, float* bones) {
 
 void __fastcall hook_server_bones(void* self, void*, float* bone_to_world, int mask) {
     server_bones(self, nullptr, bone_to_world, mask);
+    if (scaled.empty() && !appearance_has_server_bones()) return;
     if (GetCurrentThreadId() != model_thread) return;
     // b0.5.47: the bone modifiers (with `hitboxes`) first, then the whole skeleton's scale.
     if (appearance_has_server_bones()) appearance_server_bones(self, bone_to_world, mask);

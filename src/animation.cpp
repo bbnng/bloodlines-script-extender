@@ -477,8 +477,8 @@ int pick_sequence(void* self, int kind, int activity, int translated, int game_c
             }
         }
         if (first_person && chosen < 0) return game_choice; // nothing is sent: nothing to report
-        // The player's setter asks for the same choice many times in a row (in-game test: 38 equal
-        // lines in 10 ms when starting to walk): reported only when it changes.
+        // The player's setter asks for the same choice many times in a row (dozens
+        // within 10 ms when starting to walk): reported only when it changes.
         static int last_player[4] = {-1, -1, -1, -1};
         bool repeat = false;
         if (tell && kind == pick_player) {
@@ -611,8 +611,8 @@ template <int I> int __fastcall hook_link(void* self) {
 bool __fastcall hook_melee(void* self, void* edx, void* weapon, void* target, int activity, int* sequence) {
     const bool found = reinterpret_cast<MeleeFn>(melee_hook.original())(self, edx, weapon, target, activity, sequence);
     // NPCs attack only with an attack that can hit (false: they change activity instead). The
-    // player's melee weapon swings whatever `*sequence` holds, hit or not (in-game test: swings at
-    // the air were never offered to rules), so the player's choice is offered either way.
+    // player's melee weapon swings whatever `*sequence` holds, hit or not (also swings at
+    // the air), so the player's choice is offered either way.
     if ((!found && !is_player(self)) || (rules.empty() && filters.empty() && !wanted(BLSE_MSG_ANIM_CHOSEN))) return found;
     const int game = read_int(sequence, 0);
     if (game < 0) return found;
@@ -804,7 +804,7 @@ void log_pick_unavailable(int kind, const char* why) {
     log_fn(line);
 }
 // The jump thunk BLSE's detours call through, as the game's own calls do: the game's jump to
-// `function`, or a jump another mod put there (in-game test: Protean Frenzy Improved's loader mod
+// `function`, or a jump another mod put there (Protean Frenzy Improved's loader mod
 // hooks SelectWeightedSequence's and the knockback link's thunks). A call through it then reaches
 // that mod's hook and the game's function exactly as the game's own call would.
 bool thunk_usable(std::uint32_t thunk, std::uint32_t function, const char* what) {
@@ -823,7 +823,7 @@ bool thunk_usable(std::uint32_t thunk, std::uint32_t function, const char* what)
 }
 // A selector the patched call reaches: its thunk (see thunk_usable) and the function's first bytes and name.
 bool selector_ok(std::uint32_t thunk, std::uint32_t function, const unsigned char* code, std::size_t size, const char* scope) {
-    // Another mod's inline hook at the start (in-game test: Protean Frenzy Improved jumps from
+    // Another mod's inline hook at the start (Protean Frenzy Improved jumps from
     // SelectWeightedSequence's first 5 bytes, `mov eax,4000h`): the rest must be the game's. BLSE
     // only calls the selector, as the game does, so the call reaches that hook either way.
     bool hooked = false;
@@ -1184,8 +1184,8 @@ bool viewmodel_who_matches(const std::string& who, int channel, const char* clas
     if (!*text) return false;
     auto contains = [text](const char* path) { return path && *path && lower_path(path).find(lower_path(text)) != std::string::npos; };
     if (channel == 0) return (classname && !_stricmp(text, classname)) || contains(model);
-    // hands: their own model, or the weapon they hold (in-game test: a plain 'hands' rule also
-    // changed the shotgun's, the flamethrower's and a Discipline cast's hands)
+    // hands: their own model, or the weapon they hold (a plain 'hands' rule also
+    // changes the shotgun's, the flamethrower's and a Discipline cast's hands)
     return contains(model) || (weapon_class && !_stricmp(text, weapon_class)) || contains(weapon_model);
 }
 
@@ -1580,8 +1580,7 @@ bool has_kept_rule(const char* who) {
         if (!_stricmp(e.who.c_str(), who)) return true;
     return false;
 }
-// The game registers its activity names when the first level starts (in-game test: a rule naming
-// ACT_IDLE at startup was dropped as unknown); until then only numbers resolve.
+// The game registers its activity names when the first level starts; until then only numbers resolve.
 bool activities_known() { return activity_id("ACT_IDLE") >= 0; }
 // Applies kept rules, in order, as if made now; those still waiting for activity names are kept again.
 void apply_kept_rules() {

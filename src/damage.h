@@ -68,6 +68,6 @@ constexpr std::size_t damage_info_size = 0x4c, damage_force = 0x10, damage_posit
 // Applies rules and filters to a copy of `info` (damage_info_size bytes) for `victim`, fills `report`
 // (the blse.damage payload) and returns false if nothing needed to change.
 bool process_damage(void* victim, unsigned char* info, const EntityLayout& layout, const DamageRules& rules,
-                    const DamageFilters& filters, std::string& report);
+                    const DamageFilters& filters, std::string& report, bool build_report = true);
 }
 #endif

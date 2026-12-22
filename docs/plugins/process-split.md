@@ -9,8 +9,10 @@ game has its own memory:
 - the **game window's process**: `client.dll` with the drawing, the HUD overlay, 3D scenes, keys, the
   mouse, sounds and the camera. It plays on the world process through the engine's network code, on this PC.
 
-Each process loads BLSE, **every plugin** and **every Python script**. BLSE connects the two copies (the
-split link). In single player (one process) none of this applies and nothing changes.
+Each process loads BLSE and **every native C++ plugin**; BLSE connects the two copies (the split link).
+Starting in **0.8**, non-split-aware **Python scripts** run only in the world process with automatic
+UI/HUD/menu/scene/input bridging (see [the Python page](../python/process-split.md)). In single player
+(one process) none of this applies and nothing changes.
 
 ## Does my plugin need changes? (0.7.2)
 
@@ -45,8 +47,11 @@ Things to keep in mind for every plugin (0.7.2):
   updates do not run twice.
 - **Model animations, file filters and map filters**: register at load in both processes.
 - **Console variables** are per process (each engine has its own copy).
-- **Camera queries (`camera_view`, `camera_get` third-person)** and `hud_input_text` stay window-only.
-- Python scripts follow the same rules: [the Python page](../python/process-split.md).
+- **Camera queries (`camera_view`, `camera_get` third-person)** stay window-only.
+- **Python mods (0.8):** non-split-aware Python scripts run only in the world process with automatic
+  HUD, menu, 3D scene, backdrop, input and terminal bridging; set `split_aware = 1` in `mod.ini` (or call
+  `blse.split_role()` / `blse.split_send()`) to run a Python mod in both processes. See
+  [the Python page](../python/process-split.md).
 
 ## split_role, split_linked, split_send
 
@@ -76,11 +81,11 @@ What each process gets from BLSE (0.7.2):
 | `blse.game_frame` | every world frame | every painted frame while a level is shown |
 | `blse.game_loaded`, `blse.new_game`, `blse.before_save`, `blse.game_saved`, `blse.before_load`, `blse.after_load`, `blse.level_change`, damage, dialogue, skill attempts, entity/gameplay events, targets | yes | no: send what the other side needs |
 | `blse.chargen_*` | yes (all events; clan rules/filters) | yes (all events) |
-| keys, HUD clicks, menu events (except `mouse_move`) | yes (forwarded when subscribed) | yes |
+| keys, HUD clicks, menu events, `blse.ui_frame` (except `mouse_move`) | yes (forwarded when subscribed) | yes |
 | entities, items, `skill_*`, `show_text`, saved data | yes | no (refused; item changes & new classes sync to client) |
 | bone mods, materials, fades, player scale, particles, screen overlays, camera overrides, sounds, `hide_game_hud`, `time_scale` | yes (bridged to window) | yes |
-| HUD overlay, menus/windows, 3D scenes, draw callbacks, client bone callbacks | no (refused) | yes |
-| Python scripts | run | run |
+| HUD overlay, menus/windows, 3D scenes, draw callbacks, client bone callbacks (native plugins) | no (refused; use `split_send`) | yes |
+| Python scripts (0.8) | run (HUD/menus/scenes/input bridged) | skipped unless split-aware (`split_aware = 1` or `split_role`/`split_send`) |
 
 ## Example: a lock screen
 

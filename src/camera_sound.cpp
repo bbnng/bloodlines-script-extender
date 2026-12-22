@@ -6,9 +6,11 @@
 #include "game_files.h"
 #include "split_bridge.h"
 #include "split_link.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 namespace blse {
 namespace {
 // ---------------------------------------------------------------- camera
@@ -444,7 +446,93 @@ bool set_player_fov(int degrees) {
     return player && write_int_at(player, player_fov_field, degrees);
 }
 
+namespace {
+constexpr std::uint32_t rva_channels = 0x1310b08, rva_channel_count = 0x13107d4;
+constexpr int channel_plays_paused = 0x9d;
+unsigned char* channel_table = nullptr; // channel_t[128]
+const int* channel_count = nullptr;     // how many of them are in use
+const void* music_marked[sound_channels] = {}; // the sound whose flag BLSE set, per channel
+std::vector<Owner> music_owners;
+
+bool starts_with_folder(const char* p, const char* folder) { // "music/" also matches "Music\\"
+    for (; *folder; ++p, ++folder) {
+        const char c = *p == '\\' ? '/' : *p >= 'A' && *p <= 'Z' ? static_cast<char>(*p + 32) : *p;
+        if (c != *folder) return false;
+    }
+    return true;
+}
+bool is_abs(const unsigned char* at, const void* address) {
+    std::uint32_t v = 0;
+    std::memcpy(&v, at, 4);
+    return v == reinterpret_cast<std::uintptr_t>(address);
+}
+// The channels, if the mixer and StartSound use them the way analyzed.
+void find_channels(HMODULE engine) {
+    channel_table = nullptr;
+    channel_count = nullptr;
+    for (const void*& m : music_marked) m = nullptr;
+    auto* base = reinterpret_cast<unsigned char*>(engine);
+    if (!module_contains(engine, base + rva_channels + sound_channels * sound_channel_size - 1)) return;
+    static const unsigned char reads_flag[6] = {0x38, 0x9e, 0x91, 0, 0, 0};           // cmp [esi+91h], bl (esi: the channel + 0ch)
+    static const unsigned char sets_flag[7] = {0xc6, 0x86, 0x9d, 0, 0, 0, 1};         // mov byte [esi+9dh], 1
+    static const unsigned char count_read[2] = {0x39, 0x1d}, first_channel[1] = {0xbe}; // cmp [count], ebx; mov esi, channels + 0ch
+    if (!matches(base + 0x1346b4, reads_flag, nullptr, sizeof(reads_flag)) || !matches(base + 0x11f232, sets_flag, nullptr, sizeof(sets_flag)) ||
+        !matches(base + 0x13455e, count_read, nullptr, sizeof(count_read)) || !matches(base + 0x13456f, first_channel, nullptr, sizeof(first_channel)) ||
+        !is_abs(base + 0x134560, base + rva_channel_count) || !is_abs(base + 0x134570, base + rva_channels + 0xc)) return;
+    channel_table = base + rva_channels;
+    channel_count = reinterpret_cast<const int*>(base + rva_channel_count);
+}
+}
+
+bool is_music_file(const char* name) {
+    if (!name) return false;
+    for (int i = 0; i < 2 && *name && std::strchr("*?!#@><^)", *name); ++i) ++name;
+    while (*name == '/' || *name == '\\') ++name;
+    if (starts_with_folder(name, "sound/")) name += 6;
+    return starts_with_folder(name, "music/") && name[6];
+}
+
+void mark_music_channels(unsigned char* channels, int count, bool on, const void* (&marked)[sound_channels]) {
+    if (count > sound_channels) count = sound_channels;
+    __try {
+        for (int i = 0; i < count; ++i) {
+            unsigned char* ch = channels + i * sound_channel_size;
+            const void* sound = *reinterpret_cast<const void* const*>(ch); // CSfxTable: starts with the file's name
+            unsigned char& flag = ch[channel_plays_paused];
+            if (marked[i] && (marked[i] != sound || !flag)) marked[i] = nullptr; // ended; the channel plays something else
+            if (!sound) continue;
+            if (on && !flag && is_music_file(static_cast<const char*>(sound))) {
+                flag = 1;
+                marked[i] = sound;
+            } else if (!on && marked[i]) {
+                flag = 0;
+                marked[i] = nullptr;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+bool music_while_paused(Owner owner, bool on) {
+    const auto at = std::find(music_owners.begin(), music_owners.end(), owner);
+    if (on && at == music_owners.end()) music_owners.push_back(owner);
+    if (!on && at != music_owners.end()) music_owners.erase(at);
+    if (!on && music_owners.empty()) music_tick(); // the flags go back right away
+    return channel_table != nullptr;
+}
+
+void music_while_paused_remove_owner(Owner owner) { music_while_paused(owner, false); }
+
+void music_tick() {
+    static bool was_on = false;
+    const bool on = !music_owners.empty();
+    if (!channel_table || GetCurrentThreadId() != sound_thread || (!on && !was_on)) return;
+    was_on = on;
+    mark_music_channels(channel_table, on ? *channel_count : sound_channels, on, music_marked);
+}
+
 bool init_sound(HMODULE engine) {
+    channel_table = nullptr;
+    if (engine) find_channels(engine);
     sound_iface = nullptr;
     emit_fn = nullptr;
     ambient_fn = nullptr;

@@ -256,6 +256,51 @@ bool same(const std::string& a, const char* b) { return b && _stricmp(a.c_str(),
 std::string last_combat; // this level's state ("" before the first check)
 std::string announced;   // what subscribers last heard (survives level changes)
 bool subscribed = false;
+bool combat_watching = false; // true while gameplay_tick is actively tracking combat for subscribers
+DWORD last_combat_tick = 0;
+// A mod that asks (combat_state(), combat_npcs()) instead of subscribing keeps the watch going too, so it
+// also gets the calm-down times. Only its first question, before the watch runs, is answered from one scan.
+bool combat_queried = false;
+DWORD combat_query_tick = 0;
+bool on_demand_known = false;
+DWORD on_demand_tick = 0;
+std::string on_demand_combat;
+std::vector<NpcCombat> on_demand_fights;
+
+// Cached RTTI check per entity vtable (cleared on vampire.dll load/reload): avoids walking the
+// MSVC RTTI hierarchy and running strcmp on every entity in the level 10 times a second.
+constexpr int npc_vtable_cache_cap = 256;
+struct NpcVtableEntry { const void* vtable; bool is_npc; };
+NpcVtableEntry npc_vtable_cache[npc_vtable_cache_cap] = {};
+int npc_vtable_cache_count = 0;
+
+void clear_npc_vtable_cache() { npc_vtable_cache_count = 0; }
+
+const void* read_vtable(const void* e) {
+    __try { return *static_cast<const void* const*>(e); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+bool is_npc_entity(const void* e) {
+    const void* vt = read_vtable(e);
+    if (!vt) return false;
+    for (int i = 0; i < npc_vtable_cache_count; ++i)
+        if (npc_vtable_cache[i].vtable == vt) return npc_vtable_cache[i].is_npc;
+    const bool yes = rtti_derives_from(e, ".?AVCAI_BaseNPC@@");
+    if (npc_vtable_cache_count < npc_vtable_cache_cap) npc_vtable_cache[npc_vtable_cache_count++] = {vt, yes};
+    return yes;
+}
+
+bool combat_wanted() {
+    if (bus && (bus->subscriber_count(BLSE_MSG_COMBAT_STATE) || bus->subscriber_count(BLSE_MSG_NPC_COMBAT))) return true;
+    if (combat_queried && !combat_query_recent(GetTickCount(), combat_query_tick)) combat_queried = false;
+    return combat_queried;
+}
+void note_combat_query() {
+    if (GetCurrentThreadId() != main_thread) return;
+    combat_queried = true;
+    combat_query_tick = GetTickCount();
+}
 
 // Combat state from the NPCs themselves (CAI_BaseNPC m_NPCState +0x5cc0, m_hEnemy +0x5ce0):
 // "combat" while a living NPC has the player as its enemy and hates it (in game, fighters stay in
@@ -333,24 +378,35 @@ void on_level(const char*, const void*, std::size_t, void*) {
     downgrade_since = 0;
     fights.clear();
     fights_lost.clear();
+    combat_watching = false;
+    on_demand_known = false;
+    on_demand_combat.clear();
+    on_demand_fights.clear();
 }
 // The level ends (quit, load, level change) while a fight or alert was announced: it is over.
 void on_level_end(const char*, const void*, std::size_t, void*) {
     if (!announced.empty() && announced != "normal") publish_combat("normal");
     last_combat.clear();
     downgrade_since = 0;
+    combat_watching = false;
+    on_demand_known = false;
+    on_demand_combat.clear();
+    on_demand_fights.clear();
     end_fights();
 }
 
-// Updates the fights from what the NPCs do now; true if one of them fights the player.
-bool update_fights(const void* player, DWORD tick) {
+struct SeenFight { std::uint32_t npc, target; };
+
+// Scans all active NPCs in a single guarded pass over the entity list + vtable RTTI cache.
+bool scan_active_fights(const void* player, std::vector<SeenFight>& now) {
+    now.clear();
     const std::uint32_t player_handle = entity_handle(player);
-    struct Seen { std::uint32_t npc, target; };
-    std::vector<Seen> now;
+    static const void* entities[max_entities];
+    const int count = list_non_null_entities(2, max_entities, entities, max_entities);
     bool fighting_player = false;
-    for (int i = 2; i < max_entities; ++i) {
-        const void* e = entity_by_index(i);
-        if (!e || !rtti_derives_from(e, ".?AVCAI_BaseNPC@@")) continue; // NPC fields follow (not a container)
+    for (int i = 0; i < count; ++i) {
+        const void* e = entities[i];
+        if (!is_npc_entity(e)) continue; // NPC fields follow (not a container)
         const int s = read_int(e, npc_state);
         if (s == npc_state_dead || s == npc_state_none || s == npc_state_idle) continue;
         const std::uint32_t enemy = static_cast<std::uint32_t>(read_int(e, npc_enemy));
@@ -361,6 +417,48 @@ bool update_fights(const void* player, DWORD tick) {
         now.push_back({entity_handle(e), enemy});
         if (enemy == player_handle) fighting_player = true;
     }
+    return fighting_player;
+}
+
+void refresh_on_demand_combat() {
+    if (GetCurrentThreadId() != main_thread) return;
+    const DWORD tick = GetTickCount();
+    if (on_demand_known && tick - on_demand_tick < 100) return;
+    on_demand_known = true;
+    on_demand_tick = tick;
+    on_demand_fights.clear();
+    const void* player = entity_by_index(1);
+    if (!player) { on_demand_combat.clear(); return; }
+    std::vector<SeenFight> now;
+    bool fighting = false;
+    try { fighting = scan_active_fights(player, now); } catch (...) { return; }
+    char cls[128], name[128];
+    for (const auto& n : now) {
+        const void* npc_now = entity_from_handle(n.npc);
+        const void* target_now = entity_from_handle(n.target);
+        if (!npc_now || !target_now) continue;
+        NpcCombat f;
+        f.npc = n.npc;
+        f.target = n.target;
+        read_entity_string(npc_now, classname_offset, cls);
+        read_entity_string(npc_now, name_offset, name);
+        f.npc_class = cls;
+        f.npc_name = name;
+        read_entity_string(target_now, classname_offset, cls);
+        read_entity_string(target_now, name_offset, name);
+        f.target_class = cls;
+        f.target_name = name;
+        on_demand_fights.push_back(std::move(f));
+    }
+    const int stealth = player_stealth();
+    const bool hunted = !fighting && stealth >= 256;
+    on_demand_combat = fighting ? "combat" : hunted ? "alert" : "normal";
+}
+
+// Updates the fights from what the NPCs do now; true if one of them fights the player.
+bool update_fights(const void* player, DWORD tick) {
+    std::vector<SeenFight> now;
+    const bool fighting_player = scan_active_fights(player, now);
     for (const auto& n : now) {
         std::size_t k = 0;
         while (k < fights.size() && fights[k].npc != n.npc) ++k;
@@ -416,14 +514,32 @@ bool update_fights(const void* player, DWORD tick) {
 }
 }
 
-std::vector<NpcCombat> combat_npcs() { return fights; }
+bool combat_query_recent(std::uint32_t now, std::uint32_t asked) { return now - asked < 5000; }
+
+std::vector<NpcCombat> combat_npcs() {
+    note_combat_query();
+    if (combat_watching) return fights;
+    if (!world_level_running()) return {};
+    try { refresh_on_demand_combat(); } catch (...) {}
+    return on_demand_fights;
+}
 
 void gameplay_tick() {
     if (!bus || GetCurrentThreadId() != main_thread || !world_level_running()) return;
-    static DWORD last_check = 0;
+    if (!combat_wanted()) {
+        if (combat_watching) {
+            combat_watching = false;
+            last_combat.clear();
+            downgrade_since = 0;
+            fights.clear();
+            fights_lost.clear();
+        }
+        return;
+    }
     const DWORD tick = GetTickCount();
-    if (tick - last_check < 100) return; // ten times a second is enough
-    last_check = tick;
+    if (combat_watching && tick - last_combat_tick < 100) return; // ten times a second is enough
+    combat_watching = true;
+    last_combat_tick = tick;
     const void* player = entity_by_index(1);
     if (!player) return;
     bool fighting = false, hunted = false;
@@ -542,7 +658,13 @@ InputControl& input_control() {
     static InputControl c;
     return c;
 }
-const char* combat_state() { return last_combat.c_str(); }
+const char* combat_state() {
+    note_combat_query();
+    if (combat_watching || !last_combat.empty()) return last_combat.c_str();
+    if (!world_level_running()) return "";
+    try { refresh_on_demand_combat(); } catch (...) {}
+    return on_demand_combat.c_str();
+}
 
 namespace {
 void* accept_entry = nullptr; // AcceptInput (its hooked entry: rules, filters and events apply)
@@ -587,6 +709,7 @@ bool fire_input(std::uint32_t entity, const char* input, const char* value, std:
 
 GameplayResult install_gameplay_events(HMODULE vampire, const char* profile, MessageBus& message_bus, DWORD thread, void (*log)(const char*)) {
     log_fn = log;
+    clear_npc_vtable_cache();
     if (!profile || std::strcmp(profile, supported_profile)) return {false, "not available for this game build (needs a recognized build profile)"};
     if (!vampire) return {false, "vampire.dll is not loaded"};
     auto* base = reinterpret_cast<unsigned char*>(vampire);

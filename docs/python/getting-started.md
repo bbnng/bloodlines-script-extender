@@ -298,4 +298,4 @@ A plugin a Python mod depends on is usually reached through its [`blse_native`](
 
 ### Console commands in split mode (0.7.2)
 
-In Memory Limit Expansion's split mode, commands you type in the game console run in both the game window's copy and the world copy. Anything the world copy prints with `blse.console_print` appears in the game console with a `[world] ` prefix (including built-in commands such as `blse_debug`). See [Two game processes](process-split.md).
+In Memory Limit Expansion's split mode, commands you type in the game console also run in the world process, where your scripts run. Anything printed there with `blse.console_print` appears in the game console with a `[world] ` prefix (including built-in commands such as `blse_debug`). See [Two game processes](process-split.md).

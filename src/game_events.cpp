@@ -1,6 +1,8 @@
 #include "patch_registry.h"
 #include "mod_files.h"
 #include "game_events.h"
+#include "inventory.h"
+#include "screen_backdrop.h"
 #include "blse_api.h"
 #include "message_bus.h"
 #include "module_check.h"
@@ -36,8 +38,19 @@ bool level_active = false; // a level_init was published and its level_shutdown 
 void (*safe_point)() = nullptr;
 void (*frame_work)() = nullptr; // runs first at every safe point (e.g. publishing spawned entities)
 bool inside_level_call = false; // inside the game's LevelInit or LevelShutdown
+bool pending_change_level = false;
+bool committing_change_level = false;
+void* pending_cl_self = nullptr;
+std::string pending_cl_map;
+std::string pending_cl_landmark;
+bool pending_cl_has_landmark = false;
+ULONGLONG pending_cl_since = 0;
+
+void check_pending_change_level_timeout();
+
 void run_safe_point() {
     if (GetCurrentThreadId() != main_thread) return;
+    check_pending_change_level_timeout();
     if (frame_work) { try { frame_work(); } catch (...) {} }
     if (safe_point) { try { safe_point(); } catch (...) {} }
 }
@@ -108,6 +121,10 @@ void __fastcall hook_game_frame(void* self, void* edx, bool simulating) {
 void __fastcall hook_save(void* self, void* edx, void* data) {
     run_safe_point(); // queued Python messages first, so what their handlers change is saved too
     publish(BLSE_MSG_BEFORE_SAVE, map_now, std::strlen(map_now));
+    struct GameInventoryLayout { // after the subscribers: they see the inventories as they are
+        GameInventoryLayout() { inventory_save_begin(); }
+        ~GameInventoryLayout() { inventory_save_end(); }
+    } layout;
     original_save(self, edx, data);
 }
 
@@ -115,6 +132,8 @@ void __fastcall hook_level_shutdown(void* self, void* edx) {
     // The engine also calls LevelShutdown when no level is loaded (before loading a save, at
     // exit), so it is only published as the counterpart of a level_init.
     load_pending = false;
+    pending_change_level = false;
+    pending_cl_self = nullptr;
     run_safe_point();
     if (level_active) {
         level_active = false;
@@ -143,6 +162,29 @@ const volatile LONG* change_level_last = nullptr;  // the frame of its last leve
 bool reported_off_thread = false;
 void __fastcall hook_change_level(void* self, void* edx, const char* map, const char* landmark) {
     const bool runs = *change_level_frame != *change_level_last; // read before the game sets it
+    if (runs && map && *map && !committing_change_level && transition_defer_active() &&
+        GetCurrentThreadId() == main_thread && bus && bus->subscriber_count(BLSE_MSG_TRANSITION_REQUEST)) {
+        if (pending_change_level) return; // debounce repeated trigger_changelevel touches while fading in
+        try {
+            pending_cl_self = self;
+            pending_cl_map = map;
+            pending_cl_landmark = landmark ? landmark : "";
+            pending_cl_has_landmark = (landmark != nullptr);
+            pending_cl_since = GetTickCount64();
+            pending_change_level = true;
+            std::string p = "changelevel";
+            p.push_back('\0');
+            p += map;
+            p.push_back('\0');
+            p += landmark ? landmark : "";
+            InternalsScope internals;
+            publish(BLSE_MSG_TRANSITION_REQUEST, p.data(), p.size());
+            return;
+        } catch (...) {
+            pending_change_level = false;
+            pending_cl_self = nullptr;
+        }
+    }
     if (runs && map && bus && bus->subscriber_count(BLSE_MSG_LEVEL_CHANGE)) {
         if (GetCurrentThreadId() == main_thread) {
             try {
@@ -158,6 +200,13 @@ void __fastcall hook_change_level(void* self, void* edx, const char* map, const 
         }
     }
     reinterpret_cast<ChangeLevelFn>(change_level_hook.original())(self, edx, map, landmark);
+}
+
+void check_pending_change_level_timeout() {
+    if (!pending_change_level) return;
+    if (GetTickCount64() - pending_cl_since >= 2500) {
+        commit_pending_change_level();
+    }
 }
 
 // The bytes of engine.dll's ChangeLevel that do not depend on where it is loaded.
@@ -372,6 +421,7 @@ GameEventsResult install_game_events(HMODULE vampire, MessageBus& message_bus, D
     }
 
     bus = &message_bus; main_thread = thread; log_fn = log; level_active = false; load_pending = false;
+    pending_change_level = false; pending_cl_self = nullptr; committing_change_level = false;
     void* a = nullptr; void* b = nullptr; void* c = nullptr;
     // Originals must be set before the slot points at the hook.
     original_level_init = reinterpret_cast<LevelInitFn>(vtable[slot_level_init]);
@@ -410,8 +460,11 @@ constexpr int slot_run_frame = 2;
 bool __fastcall hook_run_frame(void* self, void* edx) {
     const LONG before = game_frames;
     const bool result = original_run_frame(self, edx);
-    if (game_frames == before && paused_work && !inside_level_call && GetCurrentThreadId() == main_thread) {
-        try { paused_work(); } catch (...) {}
+    if (game_frames == before && !inside_level_call && GetCurrentThreadId() == main_thread) {
+        check_pending_change_level_timeout();
+        if (paused_work) {
+            try { paused_work(); } catch (...) {}
+        }
     }
     return result;
 }
@@ -434,5 +487,25 @@ const char* install_world_paused_frames(HMODULE engine, void (*work)()) {
     void* old = nullptr;
     if (!swap_slot(&vtable[slot_run_frame], reinterpret_cast<void*>(hook_run_frame), &old)) return "could not write the dedicated server's table";
     return nullptr;
+}
+
+bool commit_pending_change_level() {
+    if (!pending_change_level || !pending_cl_self || !change_level_hook.in_place()) {
+        pending_change_level = false;
+        pending_cl_self = nullptr;
+        return false;
+    }
+    void* self = pending_cl_self;
+    std::string map = std::move(pending_cl_map);
+    std::string landmark = std::move(pending_cl_landmark);
+    const bool has_landmark = pending_cl_has_landmark;
+    pending_change_level = false;
+    pending_cl_self = nullptr;
+    committing_change_level = true;
+    try {
+        hook_change_level(self, nullptr, map.c_str(), has_landmark ? landmark.c_str() : nullptr);
+    } catch (...) {}
+    committing_change_level = false;
+    return true;
 }
 }

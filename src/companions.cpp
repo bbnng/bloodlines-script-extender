@@ -102,10 +102,6 @@ bool read_text(const void* p, char (&out)[64]) {
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { out[0] = 0; return false; }
 }
-bool read_handles(const void* character, std::uint32_t (&handles)[inventory_slots]) {
-    __try { std::memcpy(handles, static_cast<const unsigned char*>(character) + inventory_offset, sizeof(handles)); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
 bool code_is(const void* code, const unsigned char* expected, std::size_t n) {
     __try { return std::memcmp(code, expected, n) == 0; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
@@ -156,8 +152,8 @@ void rebuild_candidates() {
         const void* npc = entity_from_handle(active[k].handle);
         if (!npc) continue;
         candidates.push_back({npc, k, true});
-        std::uint32_t handles[inventory_slots];
-        if (!read_handles(npc, handles)) continue;
+        std::vector<std::uint32_t> handles;
+        if (!read_inventory_handles(npc, handles)) continue;
         for (std::uint32_t h : handles)
             if (h != no_entity)
                 if (const void* item = entity_from_handle(h)) candidates.push_back({item, k, false});

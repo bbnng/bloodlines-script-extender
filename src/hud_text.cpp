@@ -57,7 +57,7 @@ std::string escape_text(const char* text, TextKind kind) {
     // On screen the game formats the shown text once more, with no arguments: vguimatsurface
     // converts the panel's text to ANSI and passes it to its variadic text function as a format
     // (vguimatsurface.dll+0x10740 calls +0x10cd0, Q_vsnprintf). A shown "%s" read a junk argument
-    // there and crashed the game in vstdlib.dll (found in game 2026-11-13). Only the directives
+    // there and crashed the game in vstdlib.dll. Only the directives
     // that read memory through that argument can crash: %s %S %Z and %n (also with flags, width or
     // size, "% s", "%5ls"). Those get a byte 0xA0 right after the '%', which printf copies as text
     // (the game's font shows it as a dot; a space after the '%' becomes it). Every other '%' is

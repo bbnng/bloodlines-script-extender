@@ -1,14 +1,25 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "patch_registry.h"
 #include "translations.h"
 #include "hud_overlay.h"
+#include "screen_capture.h"
 #include "build_profile.h"
 #include "game_events.h"
 #include "input.h"
 #include "menus.h"
+#include "menu_contents.h"
 #include "frame_stats.h"
 #include "draw_callbacks.h"
+#include "hud_d3d9.h"
+#include "barter_hud.h"
 #include "scene_view.h"
+#include "python_module.h"
+#include "split_bridge.h"
+#include "split_link.h"
 #include <windows.h>
+#include <intrin.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -38,12 +49,21 @@ constexpr int slot_add_glyph_set = 62;  // bool AddGlyphSetToFont(font, name, ta
 constexpr int slot_text_size = 67;      // GetTextSize(HFont, const wchar_t* text, int& wide, int& tall)
 // Both paint paths end with `mov ecx,esi; call FinishDrawing (rva 0xd120)`: PaintTraverse(VPANEL)
 // (vtable slot 81, the one the engine uses) and PaintTraverseEx (IMatSystemSurface).
+// PaintTraverse is re-entrant: vgui2::ListPanel::Paint calls ISurface::PaintTraverse(cell) once
+// per visible cell (about 40 times a frame in the Save/Load list). Its matching
+// `mov ecx,esi; call StartDrawing (rva 0xcfc0)` at rva 0x10354 is hooked too, to track nesting depth and run the
+// overlay and per-frame tick only when the outermost PaintTraverse finishes.
+constexpr std::uint32_t rva_start_drawing_call = 0x10354;
+constexpr std::uint32_t rva_start_drawing = 0xcfc0;
 constexpr std::uint32_t call_sites[2] = {0x103ff, 0xce79};
 constexpr std::uint32_t rva_finish_drawing = 0xd120;
 const char* const surface_sha256 = "2ac31c4c6485fa2e11d9f88321ff7d5befaf5988825f5d1751bb31ef6e73ab7c";
 
 typedef void (__fastcall* FinishFn)(void*, void*);
+FinishFn start_drawing = nullptr;
 FinishFn finish_drawing = nullptr;
+int paint_depth = 0;
+const void* paint_outermost = nullptr; // the outermost StartDrawing call's place on the stack
 unsigned long draw_thread = 0;
 void (*log_fn)(const char*) = nullptr;
 void (*tick_fn)() = nullptr;
@@ -113,6 +133,7 @@ unsigned scaled_alpha(std::uint32_t c) { return ((c & 0xFF) * static_cast<unsign
 bool covers_hud(const char* screen) {
     if (!std::strcmp(screen, "console")) return false;
     if (!std::strcmp(screen, "loading") && loading_fading()) return false; // fading out: the HUD is back
+    if (!std::strcmp(screen, "inventory") && (barter_overlay_active() || barter_suppresses_inventory_cover())) return false; // 0.8: mod replaces Shop/Loot UI
     return true;
 }
 bool failed_font[97] = {};
@@ -278,7 +299,7 @@ void draw_multiline(void** vt, void* surface, HudElement& e, int x0, int y0, int
 void draw_input(void** vt, void* surface, HudElement& e, int x0, int y0, int x1, int y1) {
     const bool focused = hud_overlay().focused() == &e;
     if (e.color & 0xFF) { set_color(vt, surface, e.color); rect(vt, surface, slot_filled_rect, x0, y0, x1, y1); }
-    const std::uint32_t border = focused ? 0xFFFFFFFFu : e.border;
+    const std::uint32_t border = e.border;
     if (border & 0xFF) { set_color(vt, surface, border); rect(vt, surface, slot_outlined_rect, x0, y0, x1, y1); }
     const std::uint32_t font = element_font(surface, e);
     if (!font) return;
@@ -449,6 +470,278 @@ void draw_turned(void** vt, void* surface, const HudElement& e, int wide, int ta
     if (e.border & 0xFF) { set_color(vt, surface, e.border); outline(vt, surface, c, 4); }
 }
 
+// VGUI fallbacks for circle and ring when Direct3D 9 is unavailable.
+void draw_circle_vgui(void** vt, void* surface, const HudElement& e, int wide, int tall) {
+    const float cx = e.x * wide, cy = e.y * tall, r = e.radius * tall;
+    if (!(r > 0.0f)) return;
+    constexpr int segs = 48;
+    constexpr float two_pi = 6.28318530717958647692f;
+    if (e.color & 0xFF) {
+        set_color(vt, surface, e.color);
+        std::vector<Vertex> v(segs);
+        for (int i = 0; i < segs; ++i) {
+            const float a = two_pi * i / segs;
+            v[static_cast<std::size_t>(i)] = {cx + r * std::cos(a), cy + r * std::sin(a), 0.5f, 0.5f};
+        }
+        polygon(vt, surface, white_id(vt, surface), v.data(), segs);
+    }
+    if (e.border & 0xFF) {
+        set_color(vt, surface, e.border);
+        std::vector<float> p(segs * 2);
+        for (int i = 0; i < segs; ++i) {
+            const float a = two_pi * i / segs;
+            p[static_cast<std::size_t>(2 * i)] = cx + r * std::cos(a);
+            p[static_cast<std::size_t>(2 * i + 1)] = cy + r * std::sin(a);
+        }
+        outline(vt, surface, p.data(), segs);
+    }
+}
+
+void draw_ring_vgui(void** vt, void* surface, const HudElement& e, int wide, int tall) {
+    const float cx = e.x * wide, cy = e.y * tall;
+    const float r_out = e.radius * tall, r_in = e.inner_radius * tall;
+    const float span = e.end_angle - e.start_angle;
+    const float abs_span = std::fabs(span);
+    if (!(r_out > r_in) || !(r_in > 0.0f) || abs_span < 1e-4f) return;
+    const bool full = abs_span >= 360.0f - 1e-3f;
+    const int segs = full ? 48 : (static_cast<int>(std::ceil(48.0f * abs_span / 360.0f)) > 4 ? static_cast<int>(std::ceil(48.0f * abs_span / 360.0f)) : 4);
+    constexpr float deg_to_rad = 3.14159265358979323846f / 180.0f;
+    std::vector<float> outer_pts, inner_pts;
+    outer_pts.reserve(static_cast<std::size_t>(segs + 1) * 2);
+    inner_pts.reserve(static_cast<std::size_t>(segs + 1) * 2);
+    for (int i = 0; i <= segs; ++i) {
+        const float a = (full ? (360.0f * i / segs) : (e.start_angle + span * i / segs)) * deg_to_rad;
+        const float sa = std::sin(a), ca = std::cos(a);
+        outer_pts.push_back(cx + r_out * sa);
+        outer_pts.push_back(cy - r_out * ca);
+        inner_pts.push_back(cx + r_in * sa);
+        inner_pts.push_back(cy - r_in * ca);
+    }
+    if (e.color & 0xFF) {
+        set_color(vt, surface, e.color);
+        for (int i = 0; i < segs; ++i) {
+            const float c[8] = {outer_pts[2 * i], outer_pts[2 * i + 1], inner_pts[2 * i], inner_pts[2 * i + 1],
+                                inner_pts[2 * (i + 1)], inner_pts[2 * (i + 1) + 1], outer_pts[2 * (i + 1)], outer_pts[2 * (i + 1) + 1]};
+            quad(vt, surface, c);
+        }
+    }
+    if (e.border & 0xFF) {
+        set_color(vt, surface, e.border);
+        if (full) {
+            outline(vt, surface, outer_pts.data(), segs);
+            outline(vt, surface, inner_pts.data(), segs);
+        } else {
+            std::vector<float> p;
+            p.reserve(static_cast<std::size_t>(segs + 1) * 4);
+            for (int i = 0; i <= segs; ++i) { p.push_back(outer_pts[2 * i]); p.push_back(outer_pts[2 * i + 1]); }
+            for (int i = segs; i >= 0; --i) { p.push_back(inner_pts[2 * i]); p.push_back(inner_pts[2 * i + 1]); }
+            outline(vt, surface, p.data(), static_cast<int>(p.size() / 2));
+        }
+    }
+}
+
+// The element's clip rectangle in pixels: floor of the start, ceiling of the end.
+void clip_pixels(const HudElement& e, int wide, int tall, int& x0, int& y0, int& x1, int& y1) {
+    x0 = static_cast<int>(std::floor(e.clip_x * wide));
+    y0 = static_cast<int>(std::floor(e.clip_y * tall));
+    x1 = static_cast<int>(std::ceil((e.clip_x + e.clip_w) * wide));
+    y1 = static_cast<int>(std::ceil((e.clip_y + e.clip_h) * tall));
+}
+
+// A rounded box through the surface (no Direct3D 9): its outline as one convex polygon, no gradient.
+void draw_rounded_vgui(void** vt, void* surface, const HudElement& e, int wide, int tall) {
+    const int x0 = static_cast<int>(e.x * wide), y0 = static_cast<int>(e.y * tall);
+    const int x1 = static_cast<int>((e.x + e.w) * wide), y1 = static_cast<int>((e.y + e.h) * tall);
+    static std::vector<float> outline_points;
+    hud_rounded_rect_outline(static_cast<float>(x1 - x0), static_cast<float>(y1 - y0), e.corner_radius * tall, outline_points);
+    const int n = static_cast<int>(outline_points.size() / 2);
+    if (n < 3) return;
+    const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+    for (int i = 0; i < n; ++i) { outline_points[2 * i] += cx; outline_points[2 * i + 1] += cy; }
+    if (e.color & 0xFF) {
+        set_color(vt, surface, e.color);
+        std::vector<Vertex> v(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) v[static_cast<std::size_t>(i)] = {outline_points[2 * i], outline_points[2 * i + 1], 0.5f, 0.5f};
+        polygon(vt, surface, white_id(vt, surface), v.data(), n);
+    }
+    if (e.border & 0xFF) { set_color(vt, surface, e.border); outline(vt, surface, outline_points.data(), n); }
+}
+
+// A text's measured size (used by hit tests): a change bumps the layout version so the idle hover
+// cache in input.cpp tests again even while the cursor stays still.
+void set_measured_size(HudElement& e, int w, int h) {
+    if (e.text_wide == w && e.text_tall == h) return;
+    e.text_wide = w;
+    e.text_tall = h;
+    hud_overlay().note_layout_changed();
+    hud_bridge_sync_text_size(e.owner, e.id.c_str(), w, h);
+}
+
+// Text with line breaks or wrapping through the surface: lines from the surface's own character widths.
+void draw_text_lines_vgui(void** vt, void* surface, HudElement& e, std::uint32_t font, int x0, int y0, int wide) {
+    const int n = static_cast<int>(e.text.size());
+    if (e.measured != e.text || e.measured_font != font || e.prefix.size() != static_cast<std::size_t>(n + 1)) {
+        e.prefix.assign(static_cast<std::size_t>(n + 1), 0);
+        for (int i = 0; i < n; ++i) {
+            const wchar_t c = e.text[static_cast<std::size_t>(i)];
+            const wchar_t one[2] = {c, 0};
+            int w = 0, h = 0;
+            if (c != L'\n') text_size(vt, surface, font, one, w, h);
+            e.prefix[static_cast<std::size_t>(i + 1)] = e.prefix[static_cast<std::size_t>(i)] + w;
+        }
+        e.measured = e.text;
+        e.measured_font = font;
+    }
+    int th = 0;
+    { int ignored = 0; text_size(vt, surface, font, L"X", ignored, th); }
+    if (th <= 0) th = e.size;
+    const int room = e.wrap_width > 0 ? static_cast<int>(e.wrap_width * wide) : (1 << 29);
+    const auto lines = wrap_lines(e.text, e.prefix, room);
+    const int advance = static_cast<int>(th * (e.line_spacing > 0 ? e.line_spacing : 1.0f) + 0.5f);
+    const int count = static_cast<int>(lines.size());
+    int widest = 0;
+    std::vector<std::pair<int, int>> shown(lines.size()); // without trailing spaces and line breaks
+    for (int k = 0; k < count; ++k) {
+        int a = lines[static_cast<std::size_t>(k)].first, b = lines[static_cast<std::size_t>(k)].second;
+        while (b > a && (e.text[static_cast<std::size_t>(b - 1)] == L' ' || e.text[static_cast<std::size_t>(b - 1)] == L'\n')) --b;
+        shown[static_cast<std::size_t>(k)] = {a, b};
+        widest = std::max(widest, e.prefix[static_cast<std::size_t>(b)] - e.prefix[static_cast<std::size_t>(a)]);
+    }
+    const int block_h = count > 0 ? th + (count - 1) * advance : 0;
+    set_measured_size(e, widest, block_h);
+    const int top = e.valign == HudVAlign::middle ? y0 - block_h / 2 : e.valign == HudVAlign::bottom ? y0 - block_h : y0;
+    const int bar = th >= 28 ? th / 14 : 1;
+    for (int k = 0; k < count; ++k) {
+        const auto& l = shown[static_cast<std::size_t>(k)];
+        if (l.second <= l.first) continue;
+        const int lw = e.prefix[static_cast<std::size_t>(l.second)] - e.prefix[static_cast<std::size_t>(l.first)];
+        const int left = e.align == HudAlign::center ? x0 - lw / 2 : e.align == HudAlign::right ? x0 - lw : x0;
+        const int ly = top + k * advance;
+        print(vt, surface, font, e.color, left, ly, e.text.c_str() + l.first, l.second - l.first);
+        if (e.font_flags & (hud_font_underline | hud_font_strikeout)) {
+            set_color(vt, surface, e.color);
+            if (e.font_flags & hud_font_underline)
+                rect(vt, surface, slot_filled_rect, left, ly + th * 17 / 20, left + lw, ly + th * 17 / 20 + bar);
+            if (e.font_flags & hud_font_strikeout)
+                rect(vt, surface, slot_filled_rect, left, ly + th * 11 / 20, left + lw, ly + th * 11 / 20 + bar);
+        }
+    }
+}
+
+void draw_element_vgui(void** vt, void* surface, HudElement& e, int wide, int tall) {
+    const int x0 = static_cast<int>(e.x * wide), y0 = static_cast<int>(e.y * tall);
+    // The surface cannot clip to a rectangle of its own: elements wholly outside the clip are skipped,
+    // upright boxes and images are cut to it, the rest is drawn whole.
+    int cx0 = 0, cy0 = 0, cx1 = wide, cy1 = tall;
+    if (e.has_clip) {
+        clip_pixels(e, wide, tall, cx0, cy0, cx1, cy1);
+        float bx0 = e.x * wide, by0 = e.y * tall, bx1 = (e.x + e.w) * wide, by1 = (e.y + e.h) * tall;
+        if (e.kind == HudKind::text) {
+            bx0 = hud_overlay().left_of(e) * wide; by0 = hud_overlay().top_of(e) * tall;
+            bx1 = bx0 + e.text_wide; by1 = by0 + e.text_tall;
+        } else if (e.kind == HudKind::circle || e.kind == HudKind::ring) {
+            const float r = e.radius * tall;
+            bx0 = e.x * wide - r; by0 = e.y * tall - r; bx1 = e.x * wide + r; by1 = e.y * tall + r;
+        }
+        const bool sized = !(e.kind == HudKind::text && e.text_tall == 0); // a text not measured yet is drawn once
+        if (sized && e.angle == 0 && (bx1 <= cx0 || by1 <= cy0 || bx0 >= cx1 || by0 >= cy1)) return;
+    }
+    if (e.angle != 0 && (e.kind == HudKind::box || e.kind == HudKind::image)) { draw_turned(vt, surface, e, wide, tall); return; }
+    if (e.kind == HudKind::box) {
+        if (e.corner_radius > 0) { draw_rounded_vgui(vt, surface, e, wide, tall); return; }
+        int x1 = static_cast<int>((e.x + e.w) * wide), y1 = static_cast<int>((e.y + e.h) * tall);
+        int bx0 = x0, by0 = y0;
+        const bool cut = e.has_clip && (bx0 < cx0 || by0 < cy0 || x1 > cx1 || y1 > cy1);
+        if (cut) { bx0 = std::max(bx0, cx0); by0 = std::max(by0, cy0); x1 = std::min(x1, cx1); y1 = std::min(y1, cy1); }
+        if (x1 <= bx0 || y1 <= by0) return;
+        if (e.color & 0xFF) { set_color(vt, surface, e.color); rect(vt, surface, slot_filled_rect, bx0, by0, x1, y1); }
+        if ((e.border & 0xFF) && !cut) { set_color(vt, surface, e.border); rect(vt, surface, slot_outlined_rect, bx0, by0, x1, y1); }
+        return;
+    }
+    if (e.kind == HudKind::image) {
+        const int id = texture_for(vt, surface, e.material);
+        if (id < 0) return;
+        const int x1 = static_cast<int>((e.x + e.w) * wide), y1 = static_cast<int>((e.y + e.h) * tall);
+        if (e.has_clip && (x0 < cx0 || y0 < cy0 || x1 > cx1 || y1 > cy1)) {
+            // The visible part with matching texture coordinates, as a textured polygon.
+            const int ax0 = std::max(x0, cx0), ay0 = std::max(y0, cy0), ax1 = std::min(x1, cx1), ay1 = std::min(y1, cy1);
+            if (ax1 <= ax0 || ay1 <= ay0 || x1 <= x0 || y1 <= y0) return;
+            const float u0 = static_cast<float>(ax0 - x0) / (x1 - x0), u1 = static_cast<float>(ax1 - x0) / (x1 - x0);
+            const float v0 = static_cast<float>(ay0 - y0) / (y1 - y0), v1 = static_cast<float>(ay1 - y0) / (y1 - y0);
+            set_color(vt, surface, e.color);
+            Vertex v[4] = {{static_cast<float>(ax0), static_cast<float>(ay0), u0, v0}, {static_cast<float>(ax1), static_cast<float>(ay0), u1, v0},
+                           {static_cast<float>(ax1), static_cast<float>(ay1), u1, v1}, {static_cast<float>(ax0), static_cast<float>(ay1), u0, v1}};
+            polygon(vt, surface, id, v, 4);
+            return;
+        }
+        reinterpret_cast<SetIntFn>(vt[slot_set_texture])(surface, nullptr, static_cast<std::uint32_t>(id));
+        set_color(vt, surface, e.color);
+        rect(vt, surface, slot_textured_rect, x0, y0, x1, y1);
+        return;
+    }
+    if (e.kind == HudKind::sprite) return; // image files need Direct3D 9
+    if (e.kind == HudKind::input) {
+        draw_input(vt, surface, e, x0, y0, static_cast<int>((e.x + e.w) * wide), static_cast<int>((e.y + e.h) * tall));
+        return;
+    }
+    if (e.kind == HudKind::line || e.kind == HudKind::polygon) { draw_shape(vt, surface, e, wide, tall); return; }
+    if (e.kind == HudKind::circle) { draw_circle_vgui(vt, surface, e, wide, tall); return; }
+    if (e.kind == HudKind::ring) { draw_ring_vgui(vt, surface, e, wide, tall); return; }
+    if (e.kind == HudKind::scene) { // models with their own camera; guarded by scene_view itself
+        draw_scene(surface, e.owner, e.id.c_str(), x0, y0, static_cast<int>((e.x + e.w) * wide), static_cast<int>((e.y + e.h) * tall), wide, tall);
+        return;
+    }
+    if (e.text.empty()) { set_measured_size(e, 0, 0); return; }
+    const std::uint32_t font = element_font(surface, e);
+    if (!font) return;
+    if (e.wrap_width > 0 || e.text.find(L'\n') != std::wstring::npos) { draw_text_lines_vgui(vt, surface, e, font, x0, y0, wide); return; }
+    int tw = 0, th = 0;
+    text_size(vt, surface, font, e.text.c_str(), tw, th); // for alignment, clicks and hud_size
+    set_measured_size(e, tw, th);
+    const int left = e.align == HudAlign::center ? x0 - tw / 2 : e.align == HudAlign::right ? x0 - tw : x0;
+    const int top = e.valign == HudVAlign::middle ? y0 - th / 2 : e.valign == HudVAlign::bottom ? y0 - th : y0;
+    print(vt, surface, font, e.color, left, top, e.text.c_str(), static_cast<int>(e.text.size()));
+    if (e.font_flags & (hud_font_underline | hud_font_strikeout)) {
+        const int bar = th >= 28 ? th / 14 : 1;
+        set_color(vt, surface, e.color);
+        if (e.font_flags & hud_font_underline)
+            rect(vt, surface, slot_filled_rect, left, top + th * 17 / 20, left + tw, top + th * 17 / 20 + bar);
+        if (e.font_flags & hud_font_strikeout)
+            rect(vt, surface, slot_filled_rect, left, top + th * 11 / 20, left + tw, top + th * 11 / 20 + bar);
+    }
+}
+
+bool d3d9_eligible(HudKind kind) {
+    return kind != HudKind::image && kind != HudKind::scene;
+}
+// Elements only the Direct3D 9 renderer can draw (no surface fallback).
+bool d3d9_only(HudKind kind) { return kind == HudKind::sprite; }
+
+HudD3D9Pass* active_d3d9_pass = nullptr;
+bool cursor_drawn_this_frame = false;
+void end_active_d3d9_pass() {
+    if (active_d3d9_pass && active_d3d9_pass->active) hud_d3d9_end(*active_d3d9_pass);
+    active_d3d9_pass = nullptr;
+}
+
+bool want_blse_cursor_now(float& fx, float& fy) {
+    if (!cursor_mode() || !cursor_pointer_shown()) return false;
+    CURSORINFO info = {};
+    info.cbSize = sizeof(info);
+    if (GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING) && info.hCursor) return false;
+    return cursor_position(fx, fy);
+}
+
+// 0.8: the screens that show the game's own mouse pointer. A conversation ("dialog") and an
+// in-game computer terminal ("terminal", 0.8) are listed as screens for menu events, but have no
+// pointer: cursor mode's pointer is drawn over them.
+bool shows_own_pointer(const char* screen) {
+    return std::strcmp(screen, "dialog") != 0 && std::strcmp(screen, "terminal") != 0 && covers_hud(screen);
+}
+bool game_pointer_up() {
+    return !level_running() || screen_open(shows_own_pointer) || (game_ui_active() && !screen_open(is_console_screen));
+}
+
 // Why the overlay is hidden (null: it shows).
 const char* hidden_reason() {
     return !level_running() ? "no level running" : screen_open(covers_hud) ? "a game screen is open"
@@ -459,7 +752,7 @@ void draw_elements(void* surface) {
     if (GetCurrentThreadId() != draw_thread) return;
     auto& elements = hud_overlay().elements_for_drawing();
     const bool cursor = cursor_mode();
-    if (elements.empty() && !cursor) return;
+    if (elements.empty() && !cursor && !hud_overlay().menus_only()) return;
     // Why the overlay is hidden; transitions are logged (the first 40) to compare with the game's HUD.
     const char* hidden = hidden_reason();
     if (hidden != last_hidden_reason) {
@@ -473,71 +766,97 @@ void draw_elements(void* surface) {
     }
     // b0.5.46: while hidden, the elements shown in menus are still drawn (fully opaque).
     hud_overlay().set_menus_only(hidden != nullptr);
+    if (elements.empty() && !cursor) return;
+    int hud_opacity = 255;
     if (hidden) {
-        bool any = false;
-        for (const auto& e : elements) any = any || e.in_menus;
-        if (!any) return;
-        overlay_opacity = 255;
+        if (!hud_overlay().has_in_menus()) return;
+        hud_opacity = 0;
     } else {
         // Only while the loading screen is still up (fading): otherwise its stored opacity is stale.
-        overlay_opacity = screen_open(is_loading_screen) ? loading_reveal() : 255;
-        if (overlay_opacity <= 0) return;
+        // Elements marked in_menus (front-end overlays and screen transitions) stay fully opaque (255).
+        hud_opacity = screen_open(is_loading_screen) ? loading_reveal() : 255;
+        if (hud_opacity <= 0 && !hud_overlay().has_in_menus()) return;
     }
+    overlay_opacity = hud_opacity > 0 ? hud_opacity : 255;
     void** vt = vtable_of(surface);
     int wide = 0, tall = 0;
     reinterpret_cast<void (__fastcall*)(void*, void*, int&, int&)>(vt[slot_screen_size])(surface, nullptr, wide, tall);
     if (wide <= 0 || tall <= 0) return;
     hud_overlay().set_screen_size(wide, tall);
-    for (auto& e : elements) {
-        if (hidden && !e.in_menus) continue;
-        const int x0 = static_cast<int>(e.x * wide), y0 = static_cast<int>(e.y * tall);
-        if (e.angle != 0 && (e.kind == HudKind::box || e.kind == HudKind::image)) { draw_turned(vt, surface, e, wide, tall); continue; }
-        if (e.kind == HudKind::box) {
-            const int x1 = static_cast<int>((e.x + e.w) * wide), y1 = static_cast<int>((e.y + e.h) * tall);
-            if (e.color & 0xFF) { set_color(vt, surface, e.color); rect(vt, surface, slot_filled_rect, x0, y0, x1, y1); }
-            if (e.border & 0xFF) { set_color(vt, surface, e.border); rect(vt, surface, slot_outlined_rect, x0, y0, x1, y1); }
-            continue;
+    hud_bridge_sync_screen_size(wide, tall);
+    const bool any_visible = (hidden || hud_opacity <= 0) ? hud_overlay().has_in_menus() : !elements.empty();
+    // When no BLSE_DRAW_AFTER_OVERLAY callbacks exist, coalesce the cursor into the same D3D9 pass
+    // (one CreateStateBlock instead of two per frame).
+    float cfx = 0, cfy = 0;
+    const bool coalesce_cursor = !hidden && hud_opacity > 0 && !draw_callbacks_active_phase(draw_after_overlay) && want_blse_cursor_now(cfx, cfy);
+    if (!any_visible && !coalesce_cursor) return;
+    // Use Direct3D 9 for anti-aliased shapes and 2x supersampled text when available; VGUI images
+    // and 3D scenes close the D3D9 pass so exact back-to-front element order is preserved.
+    void* d3d = d3d9_device();
+    static HudD3D9Pass pass;
+    active_d3d9_pass = &pass;
+    // By layer (z), then creation order.
+    const std::vector<std::size_t>& order = hud_overlay().draw_order();
+    for (const std::size_t index : order) {
+        if (index >= elements.size()) continue;
+        HudElement& e = elements[index];
+        if ((hidden || hud_opacity <= 0) && !e.in_menus) continue;
+        const int elem_opacity = e.in_menus ? 255 : hud_opacity;
+        overlay_opacity = elem_opacity;
+        if (d3d && d3d9_eligible(e.kind)) {
+            if (!pass.active && !hud_d3d9_begin(d3d, wide, tall, pass)) d3d = nullptr;
+            if (pass.active) {
+                int cx0 = 0, cy0 = 0, cx1 = 0, cy1 = 0;
+                if (e.has_clip) clip_pixels(e, wide, tall, cx0, cy0, cx1, cy1);
+                hud_d3d9_set_clip(pass, e.has_clip, cx0, cy0, cx1, cy1);
+                if (hud_d3d9_draw_element(pass, e, elem_opacity)) continue;
+                hud_d3d9_end(pass);
+            }
+        } else if (pass.active) {
+            hud_d3d9_end(pass);
         }
-        if (e.kind == HudKind::image) {
-            const int id = texture_for(vt, surface, e.material);
-            if (id < 0) continue;
-            reinterpret_cast<SetIntFn>(vt[slot_set_texture])(surface, nullptr, static_cast<std::uint32_t>(id));
-            set_color(vt, surface, e.color);
-            rect(vt, surface, slot_textured_rect, x0, y0, static_cast<int>((e.x + e.w) * wide), static_cast<int>((e.y + e.h) * tall));
-            continue;
+        if (d3d9_only(e.kind)) continue;
+        draw_element_vgui(vt, surface, e, wide, tall);
+    }
+    overlay_opacity = hud_opacity;
+    if (coalesce_cursor) {
+        if (d3d) {
+            if (!pass.active && !hud_d3d9_begin(d3d, wide, tall, pass)) d3d = nullptr;
+            if (pass.active && hud_d3d9_draw_cursor_in_pass(pass, cfx * wide, cfy * tall, overlay_opacity))
+                cursor_drawn_this_frame = true;
         }
-        if (e.kind == HudKind::input) {
-            draw_input(vt, surface, e, x0, y0, static_cast<int>((e.x + e.w) * wide), static_cast<int>((e.y + e.h) * tall));
-            continue;
-        }
-        if (e.kind == HudKind::line || e.kind == HudKind::polygon) { draw_shape(vt, surface, e, wide, tall); continue; }
-        if (e.kind == HudKind::scene) { // models with their own camera; guarded by scene_view itself
-            draw_scene(surface, e.owner, e.id.c_str(), x0, y0, static_cast<int>((e.x + e.w) * wide), static_cast<int>((e.y + e.h) * tall), wide, tall);
-            continue;
-        }
-        if (e.text.empty()) { e.text_wide = e.text_tall = 0; continue; }
-        const std::uint32_t font = element_font(surface, e);
-        if (!font) continue;
-        int tw = 0, th = 0;
-        text_size(vt, surface, font, e.text.c_str(), tw, th); // for alignment, clicks and hud_size
-        e.text_wide = tw;
-        e.text_tall = th;
-        const int left = e.align == HudAlign::center ? x0 - tw / 2 : e.align == HudAlign::right ? x0 - tw : x0;
-        const int top = e.valign == HudVAlign::middle ? y0 - th / 2 : e.valign == HudVAlign::bottom ? y0 - th : y0;
-        print(vt, surface, font, e.color, left, top, e.text.c_str(), static_cast<int>(e.text.size()));
-        if (e.font_flags & (hud_font_underline | hud_font_strikeout)) {
-            const int bar = th >= 28 ? th / 14 : 1;
-            set_color(vt, surface, e.color);
-            if (e.font_flags & hud_font_underline)
-                rect(vt, surface, slot_filled_rect, left, top + th * 17 / 20, left + tw, top + th * 17 / 20 + bar);
-            if (e.font_flags & hud_font_strikeout)
-                rect(vt, surface, slot_filled_rect, left, top + th * 11 / 20, left + tw, top + th * 11 / 20 + bar);
+        if (!cursor_drawn_this_frame) {
+            if (pass.active) hud_d3d9_end(pass);
+            draw_cursor(vt, surface, wide, tall);
+            cursor_drawn_this_frame = true;
         }
     }
-    if (cursor && !hidden && cursor_pointer_shown()) draw_cursor(vt, surface, wide, tall); // game screens show their own pointer
+    end_active_d3d9_pass();
 }
 
 bool draw_guarded(void* surface) {
+    if (GetCurrentThreadId() != draw_thread) return true;
+    auto& elements = hud_overlay().elements_for_drawing();
+    const bool cursor = cursor_mode();
+    if (elements.empty() && !cursor) {
+        if (hud_overlay().menus_only()) hud_overlay().set_menus_only(hidden_reason() != nullptr);
+        return true;
+    }
+    if (const char* hidden = hidden_reason()) {
+        if (!hud_overlay().has_in_menus()) {
+            if (hidden != last_hidden_reason) {
+                if (log_fn && visibility_logs < 40) {
+                    ++visibility_logs;
+                    char line[120];
+                    sprintf_s(line, "HUD overlay: hidden: %s", hidden);
+                    log_fn(line);
+                }
+                last_hidden_reason = hidden;
+            }
+            hud_overlay().set_menus_only(true);
+            return true;
+        }
+    }
     __try {
         // The game paints its popups (mod windows among them) last, and PopMakeCurrent of the last one
         // leaves that popup's offset and clip on the surface (b0.5.43): the overlay is drawn from the
@@ -548,8 +867,47 @@ bool draw_guarded(void* surface) {
         __try {
             draw_elements(surface);
         } __finally {
+            end_active_d3d9_pass();
             if (root) reinterpret_cast<void (__fastcall*)(void*, void*, std::uint32_t)>(vt[slot_pop_current])(surface, nullptr, root);
         }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Top-layer cursor pointer drawn after BLSE_DRAW_AFTER_OVERLAY so it always sits above both BLSE
+// HUD elements and plugins' D3D9 panels (unless hidden with hud_cursor_pointer).
+void draw_top_cursor(void* surface) {
+    if (cursor_drawn_this_frame || GetCurrentThreadId() != draw_thread) return;
+    float fx = 0, fy = 0;
+    if (!want_blse_cursor_now(fx, fy)) return;
+    if (hidden_reason() && game_pointer_up()) return; // game screens and the Esc menu show their own pointer
+    const int opacity = screen_open(is_loading_screen) ? loading_reveal() : 255;
+    if (opacity <= 0) return;
+    void** vt = vtable_of(surface);
+    int wide = 0, tall = 0;
+    reinterpret_cast<void (__fastcall*)(void*, void*, int&, int&)>(vt[slot_screen_size])(surface, nullptr, wide, tall);
+    if (wide <= 0 || tall <= 0) return;
+    hud_overlay().set_screen_size(wide, tall);
+    hud_bridge_sync_screen_size(wide, tall);
+    if (void* d3d = d3d9_device()) {
+        if (hud_d3d9_draw_cursor(d3d, wide, tall, fx * wide, fy * tall, opacity)) return;
+    }
+    overlay_opacity = opacity;
+    const std::uint32_t root = reinterpret_cast<std::uint32_t (__fastcall*)(void*, void*)>(vt[slot_embedded_panel])(surface, nullptr);
+    if (root) reinterpret_cast<void (__fastcall*)(void*, void*, std::uint32_t, bool)>(vt[slot_push_current])(surface, nullptr, root, false);
+    __try {
+        draw_cursor(vt, surface, wide, tall);
+    } __finally {
+        if (root) reinterpret_cast<void (__fastcall*)(void*, void*, std::uint32_t)>(vt[slot_pop_current])(surface, nullptr, root);
+    }
+}
+
+bool draw_top_cursor_guarded(void* surface) {
+    if (cursor_drawn_this_frame || GetCurrentThreadId() != draw_thread || !cursor_mode() || !cursor_pointer_shown()) return true;
+    __try {
+        draw_top_cursor(surface);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -580,7 +938,19 @@ bool run_plugin_draws(const DrawFrame& f) {
 bool plugin_draws_failed = false;
 
 bool disabled = false;
-void __fastcall hook_finish_drawing(void* surface, void* edx) {
+void __fastcall hook_start_drawing(void* surface, void* edx) {
+    if (GetCurrentThreadId() == draw_thread) {
+        // Nested calls are deeper on the stack (lower addresses). A call that is not means an exception
+        // left the outer PaintTraverse without its FinishDrawing: this one is the outermost again, else
+        // the overlay and the per-frame work would never run any more.
+        const void* here = _AddressOfReturnAddress();
+        if (paint_depth > 0 && here >= paint_outermost) paint_depth = 0;
+        if (paint_depth++ == 0) paint_outermost = here;
+    }
+    start_drawing(surface, edx);
+}
+
+void run_finish_drawing_overlay(void* surface, void* edx) {
     current_surface = surface;
     if (GetCurrentThreadId() == draw_thread) frame_mark_now(); // frame-rate figures (b0.5.38)
     // Per painted frame, separate from drawing so a problem in one does not stop the other.
@@ -598,6 +968,7 @@ void __fastcall hook_finish_drawing(void* surface, void* edx) {
         }
     }
     // Everything else is painted; the surface is still in drawing mode.
+    cursor_drawn_this_frame = false;
     if (!disabled) {
         try {
             if (!draw_guarded(surface)) { // a fault while drawing: stop drawing for good
@@ -616,7 +987,38 @@ void __fastcall hook_finish_drawing(void* surface, void* edx) {
             if (log_fn) log_fn("HUD overlay: a fault while running plugins' draw callbacks; they are stopped until the game restarts");
         }
     }
+    if (!disabled) {
+        try {
+            if (!draw_top_cursor_guarded(surface)) {
+                disabled = true;
+                if (log_fn) log_fn("HUD overlay: a fault while drawing the cursor; the overlay is disabled until the game restarts");
+            }
+        } catch (...) {
+            disabled = true;
+            if (log_fn) log_fn("HUD overlay: a C++ exception while drawing the cursor; the overlay is disabled until the game restarts");
+        }
+    }
     finish_drawing(surface, edx);
+    if (GetCurrentThreadId() == draw_thread) { try { screen_capture_frame_end(); } catch (...) {} } // blse_screenshot
+}
+
+void __fastcall hook_finish_drawing_traverse(void* surface, void* edx) {
+    if (GetCurrentThreadId() == draw_thread) {
+        if (paint_depth > 0) --paint_depth;
+        if (paint_depth > 0) {
+            finish_drawing(surface, edx);
+            return;
+        }
+    }
+    run_finish_drawing_overlay(surface, edx);
+}
+
+void __fastcall hook_finish_drawing_ex(void* surface, void* edx) {
+    if (GetCurrentThreadId() == draw_thread && paint_depth > 0) {
+        finish_drawing(surface, edx);
+        return;
+    }
+    run_finish_drawing_overlay(surface, edx);
 }
 
 bool valid_id(const char* id) {
@@ -626,14 +1028,55 @@ bool valid_id(const char* id) {
     return true;
 }
 
-std::wstring widen(const char* utf8) {
-    if (!utf8 || !*utf8) return std::wstring();
+void widen_into(const char* utf8, std::wstring& out) {
+    if (!utf8 || !*utf8) { out.clear(); return; }
+    // Fast ASCII path: zero Win32 calls and reuses `out`'s existing buffer.
+    std::size_t len = 0;
+    bool ascii = true;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(utf8); *p; ++p, ++len) {
+        if (*p >= 0x80u) { ascii = false; break; }
+    }
+    if (ascii) {
+        out.resize(len);
+        for (std::size_t i = 0; i < len; ++i) out[i] = static_cast<wchar_t>(static_cast<unsigned char>(utf8[i]));
+        return;
+    }
     const int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
-    if (n <= 1) return std::wstring();
-    std::wstring w(static_cast<std::size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, &w[0], n);
-    w.resize(static_cast<std::size_t>(n - 1));
+    if (n <= 1) { out.clear(); return; }
+    out.resize(static_cast<std::size_t>(n));
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, &out[0], n);
+    out.resize(static_cast<std::size_t>(n - 1));
+}
+
+std::wstring widen(const char* utf8) {
+    std::wstring w;
+    widen_into(utf8, w);
     return w;
+}
+
+bool ascii_equals_wide(const std::wstring& cur, const char* utf8) {
+    const std::size_t n = cur.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(utf8[i]);
+        if (!c || c >= 0x80u || static_cast<wchar_t>(c) != cur[i]) return false;
+    }
+    return utf8[n] == '\0';
+}
+
+// 32-bit FNV-1a (BLSE is an x86 DLL: size_t is 32 bits, so 64-bit FNV constants would be truncated).
+std::size_t hash_owner_id(Owner owner, const char* id) {
+    std::uint32_t h = 2166136261u;
+    const std::uint32_t o = static_cast<std::uint32_t>(owner);
+    for (int k = 0; k < 4; ++k) {
+        h ^= (o >> (8 * k)) & 0xFFu;
+        h *= 16777619u;
+    }
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(id); *p; ++p) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    h ^= h >> 15; // the index uses the low 11 bits: fold the better-mixed high bits in
+    return static_cast<std::size_t>(h);
 }
 }
 
@@ -655,8 +1098,8 @@ bool parse_color(const char* text, std::uint32_t& color) {
 const char* describe(HudSet result) {
     switch (result) {
     case HudSet::ok: return "ok";
-    case HudSet::invalid: return "invalid element (id 1-63 characters, text up to 255 characters, x, y, width and height 0..1, size 8..96, material 1-127 characters from A-Z a-z 0-9 _ / . -)";
-    case HudSet::full: return "too many HUD elements (64)";
+    case HudSet::invalid: return "invalid element (id 1-63 characters, text up to 4095 bytes, x, y, width and height 0..1, size 8..96, material 1-127 characters from A-Z a-z 0-9 _ / . -)";
+    case HudSet::full: return "too many HUD elements (1024)";
     }
     return "unknown result";
 }
@@ -682,28 +1125,222 @@ bool fraction(float v) { return v >= 0.0f && v <= 1.0f; }
 bool extent(float v) { return v > 0.0f && v <= 1.0f; }
 }
 
+HudOverlay::HudOverlay() {
+    std::memset(index_slots_, -1, sizeof(index_slots_));
+}
+
+std::size_t HudOverlay::find_index(Owner owner, const char* id) const {
+    if (!id || elements_.empty()) return npos_index;
+    const std::size_t mask = index_buckets - 1;
+    std::size_t slot = hash_owner_id(owner, id) & mask;
+    for (std::size_t probe = 0; probe < index_buckets; ++probe) {
+        const std::int16_t idx = index_slots_[slot];
+        if (idx < 0) return npos_index;
+        const HudElement& e = elements_[static_cast<std::size_t>(idx)];
+        if (e.owner == owner && e.id == id) return static_cast<std::size_t>(idx);
+        slot = (slot + 1) & mask;
+    }
+    return npos_index;
+}
+
+void HudOverlay::index_insert(std::size_t idx) {
+    const HudElement& e = elements_[idx];
+    const std::size_t mask = index_buckets - 1;
+    std::size_t slot = hash_owner_id(e.owner, e.id.c_str()) & mask;
+    while (index_slots_[slot] >= 0) slot = (slot + 1) & mask;
+    index_slots_[slot] = static_cast<std::int16_t>(idx);
+}
+
+void HudOverlay::rebuild_index() {
+    std::memset(index_slots_, -1, sizeof(index_slots_));
+    nonzero_z_count_ = 0;
+    in_menus_count_ = 0;
+    for (std::size_t i = 0; i < elements_.size(); ++i) {
+        index_insert(i);
+        if (elements_[i].z != 0) ++nonzero_z_count_;
+        if (elements_[i].in_menus) ++in_menus_count_;
+    }
+}
+
 HudElement* HudOverlay::find_or_add(Owner owner, const char* id, HudSet& result) {
-    for (auto& e : elements_) if (e.owner == owner && e.id == id) { result = HudSet::ok; return &e; }
+    const std::size_t existing = find_index(owner, id);
+    if (existing != npos_index) { result = HudSet::ok; return &elements_[existing]; }
     if (elements_.size() >= max_hud_elements) { result = HudSet::full; return nullptr; }
+    if (elements_.capacity() < 64) elements_.reserve(64);
     HudElement e;
     e.owner = owner;
     e.id = id;
     elements_.push_back(std::move(e));
+    index_insert(elements_.size() - 1);
+    order_dirty_ = true;
+    clickable_dirty_ = true;
+    ++layout_version_;
     result = HudSet::ok;
     return &elements_.back();
 }
 
-HudSet HudOverlay::set(Owner owner, const char* id, const char* text_utf8, float x, float y, std::uint32_t color, int size) {
-    std::string shown; // "$KEY" translated (b0.5.43); null stays invalid
-    if (text_utf8) { shown = ui_text(text_utf8); text_utf8 = shown.c_str(); }
-    if (!valid_id(id) || !text_utf8 || std::strlen(text_utf8) > 255 || !fraction(x) || !fraction(y) || size < 8 || size > 96)
-        return HudSet::invalid;
-    std::wstring text = widen(text_utf8);
+HudElement* HudOverlay::find_mutable(Owner owner, const char* id) {
+    const std::size_t idx = find_index(owner, id);
+    return idx != npos_index ? &elements_[idx] : nullptr;
+}
+
+const std::vector<std::size_t>& HudOverlay::draw_order() const {
+    if (order_dirty_ || order_.size() != elements_.size()) {
+        order_.resize(elements_.size());
+        for (std::size_t i = 0; i < order_.size(); ++i) order_[i] = i;
+        // Skip stable_sort (and its heap temp buffer) completely when all elements are on layer 0.
+        if (nonzero_z_count_ > 0) {
+            std::stable_sort(order_.begin(), order_.end(), [this](std::size_t a, std::size_t b) { return elements_[a].z < elements_[b].z; });
+        }
+        order_dirty_ = false;
+        clickable_dirty_ = true;
+    }
+    return order_;
+}
+
+void HudOverlay::ensure_clickable_order() const {
+    const std::vector<std::size_t>& order = draw_order();
+    if (!clickable_dirty_) return;
+    clickable_order_.clear();
+    for (const std::size_t idx : order) {
+        const HudElement& e = elements_[idx];
+        if (e.clickable || e.kind == HudKind::input) clickable_order_.push_back(idx);
+    }
+    clickable_dirty_ = false;
+}
+
+bool HudOverlay::inside_clip(const HudElement& e, float x, float y) {
+    return !e.has_clip || (x >= e.clip_x && x < e.clip_x + e.clip_w && y >= e.clip_y && y < e.clip_y + e.clip_h);
+}
+
+bool HudOverlay::set_z(Owner owner, const char* id, int z) {
+    if (z < min_hud_z || z > max_hud_z) return false;
+    HudElement* e = find_mutable(owner, id);
+    if (!e) return false;
+    if (e->z != z) {
+        if (e->z == 0 && z != 0) ++nonzero_z_count_;
+        else if (e->z != 0 && z == 0 && nonzero_z_count_ > 0) --nonzero_z_count_;
+        e->z = z;
+        order_dirty_ = true;
+        clickable_dirty_ = true;
+        ++layout_version_;
+    }
+    return true;
+}
+
+bool HudOverlay::set_clip(Owner owner, const char* id, float x, float y, float w, float h) {
+    if (!(x >= -1.0f && x <= 2.0f) || !(y >= -1.0f && y <= 2.0f) || !(w > 0.0f && w <= 3.0f) || !(h > 0.0f && h <= 3.0f)) return false;
+    HudElement* e = find_mutable(owner, id);
+    if (!e) return false;
+    if (!e->has_clip || e->clip_x != x || e->clip_y != y || e->clip_w != w || e->clip_h != h) ++layout_version_;
+    e->has_clip = true;
+    e->clip_x = x; e->clip_y = y; e->clip_w = w; e->clip_h = h;
+    return true;
+}
+
+bool HudOverlay::clear_clip(Owner owner, const char* id) {
+    HudElement* e = find_mutable(owner, id);
+    if (!e) return false;
+    if (e->has_clip) ++layout_version_;
+    e->has_clip = false;
+    e->clip_x = e->clip_y = e->clip_w = e->clip_h = 0;
+    return true;
+}
+
+bool HudOverlay::set_corner_radius(Owner owner, const char* id, float radius) {
+    if (!(radius >= 0.0f && radius <= 0.5f)) return false;
+    HudElement* e = find_mutable(owner, id);
+    if (!e || (e->kind != HudKind::box && e->kind != HudKind::input)) return false;
+    if (e->corner_radius != radius) ++layout_version_;
+    e->corner_radius = radius;
+    return true;
+}
+
+bool HudOverlay::set_gradient(Owner owner, const char* id, HudGradient gradient, std::uint32_t color2) {
+    if (gradient != HudGradient::none && gradient != HudGradient::horizontal && gradient != HudGradient::vertical) return false;
+    HudElement* e = find_mutable(owner, id);
+    if (!e || e->kind != HudKind::box) return false;
+    e->gradient = gradient;
+    e->color2 = gradient == HudGradient::none ? 0 : color2;
+    return true;
+}
+
+bool HudOverlay::set_wrap(Owner owner, const char* id, float max_width, float line_spacing) {
+    if (!(max_width >= 0.0f && max_width <= 1.0f) || !(line_spacing >= 0.5f && line_spacing <= 4.0f)) return false;
+    HudElement* e = find_mutable(owner, id);
+    if (!e || e->kind != HudKind::text) return false;
+    if (e->wrap_width != max_width || e->line_spacing != line_spacing) {
+        e->text_wide = e->text_tall = 0; // measured again when drawn
+        e->layout_font = 0;
+        ++layout_version_;
+    }
+    e->wrap_width = max_width;
+    e->line_spacing = line_spacing;
+    return true;
+}
+
+HudSet HudOverlay::set_sprite(Owner owner, const char* id, const char* path, float x, float y, float w, float h, std::uint32_t color) {
+    if (!valid_id(id) || !valid_sprite_path(path) || !fraction(x) || !fraction(y) || !extent(w) || !extent(h)) return HudSet::invalid;
     HudSet r;
     HudElement* e = find_or_add(owner, id, r);
     if (!e) return r;
-    if (e->kind != HudKind::text || e->text != text || e->size != size) e->text_wide = e->text_tall = 0; // measured again when drawn
-    e->kind = HudKind::text; e->text = std::move(text); e->material.clear(); e->points.clear();
+    const bool kind_changed = e->kind != HudKind::sprite;
+    if (kind_changed && e->kind == HudKind::input) clickable_dirty_ = true;
+    if (kind_changed || e->path != path) {
+        e->u0 = e->v0 = 0; e->u1 = e->v1 = 1; // a new image: all of it
+        e->path = path;
+        e->cached_sprite_gen = 0;
+    }
+    if (kind_changed) { e->text.clear(); e->material.clear(); e->points.clear(); e->layout_font = 0; }
+    if (kind_changed || e->x != x || e->y != y || e->w != w || e->h != h) ++layout_version_;
+    e->kind = HudKind::sprite;
+    e->x = x; e->y = y; e->w = w; e->h = h; e->color = color; e->border = 0;
+    return HudSet::ok;
+}
+
+bool HudOverlay::set_sprite_uv(Owner owner, const char* id, float u0, float v0, float u1, float v1) {
+    for (const float v : {u0, v0, u1, v1}) if (!(v >= -4.0f && v <= 4.0f)) return false;
+    HudElement* e = find_mutable(owner, id);
+    if (!e || e->kind != HudKind::sprite) return false;
+    e->u0 = u0; e->v0 = v0; e->u1 = u1; e->v1 = v1;
+    return true;
+}
+
+HudSet HudOverlay::set(Owner owner, const char* id, const char* text_utf8, float x, float y, std::uint32_t color, int size) {
+    std::string shown; // "$KEY" translated (b0.5.43); null stays invalid
+    if (text_utf8 && text_utf8[0] == '$') { shown = ui_text(text_utf8); text_utf8 = shown.c_str(); }
+    if (!valid_id(id) || !text_utf8 || std::strlen(text_utf8) > max_hud_text_bytes || !fraction(x) || !fraction(y) || size < 8 || size > 96)
+        return HudSet::invalid;
+    HudSet r;
+    HudElement* e = find_or_add(owner, id, r);
+    if (!e) return r;
+    const bool kind_changed = e->kind != HudKind::text;
+    if (kind_changed && e->kind == HudKind::input) clickable_dirty_ = true;
+    bool text_changed = true;
+    if (!kind_changed && ascii_equals_wide(e->text, text_utf8)) {
+        text_changed = false;
+    } else {
+        std::wstring next;
+        if (!kind_changed && !e->text.empty()) {
+            // Widen into a temporary only when non-ASCII or checking equality; for pure ASCII widen directly if changed.
+            widen_into(text_utf8, next);
+            text_changed = (next != e->text);
+            if (text_changed) e->text = std::move(next);
+        } else {
+            widen_into(text_utf8, e->text);
+        }
+    }
+    const bool size_changed = e->size != size;
+    if (kind_changed || text_changed || size_changed) {
+        e->text_wide = e->text_tall = 0; // measured again when drawn
+        e->layout_font = 0;
+        if (size_changed) e->cached_font_id = 0;
+        ++layout_version_;
+    } else if (e->x != x || e->y != y) {
+        ++layout_version_;
+    }
+    if (kind_changed) { e->material.clear(); e->points.clear(); }
+    e->kind = HudKind::text;
     e->x = x; e->y = y; e->w = e->h = 0; e->color = color; e->border = 0; e->size = size;
     return HudSet::ok;
 }
@@ -713,7 +1350,11 @@ HudSet HudOverlay::set_box(Owner owner, const char* id, float x, float y, float 
     HudSet r;
     HudElement* e = find_or_add(owner, id, r);
     if (!e) return r;
-    e->kind = HudKind::box; e->text.clear(); e->material.clear(); e->points.clear();
+    const bool kind_changed = e->kind != HudKind::box;
+    if (kind_changed && e->kind == HudKind::input) clickable_dirty_ = true;
+    if (kind_changed) { e->text.clear(); e->material.clear(); e->points.clear(); e->layout_font = 0; }
+    if (kind_changed || e->x != x || e->y != y || e->w != w || e->h != h) ++layout_version_;
+    e->kind = HudKind::box;
     e->x = x; e->y = y; e->w = w; e->h = h; e->color = color; e->border = border;
     return HudSet::ok;
 }
@@ -723,7 +1364,11 @@ HudSet HudOverlay::set_image(Owner owner, const char* id, const char* material, 
     HudSet r;
     HudElement* e = find_or_add(owner, id, r);
     if (!e) return r;
-    e->kind = HudKind::image; e->text.clear(); e->material = material; e->points.clear();
+    const bool kind_changed = e->kind != HudKind::image;
+    if (kind_changed && e->kind == HudKind::input) clickable_dirty_ = true;
+    if (kind_changed) { e->text.clear(); e->points.clear(); e->layout_font = 0; }
+    if (kind_changed || e->x != x || e->y != y || e->w != w || e->h != h) ++layout_version_;
+    e->kind = HudKind::image; e->material = material;
     e->x = x; e->y = y; e->w = w; e->h = h; e->color = color; e->border = 0;
     return HudSet::ok;
 }
@@ -733,7 +1378,11 @@ HudSet HudOverlay::set_scene(Owner owner, const char* id, float x, float y, floa
     HudSet r;
     HudElement* e = find_or_add(owner, id, r);
     if (!e) return r;
-    e->kind = HudKind::scene; e->text.clear(); e->material.clear(); e->points.clear(); e->angle = 0;
+    const bool kind_changed = e->kind != HudKind::scene;
+    if (kind_changed && e->kind == HudKind::input) clickable_dirty_ = true;
+    if (kind_changed) { e->text.clear(); e->material.clear(); e->points.clear(); e->layout_font = 0; }
+    if (kind_changed || e->x != x || e->y != y || e->w != w || e->h != h) ++layout_version_;
+    e->kind = HudKind::scene; e->angle = 0;
     e->x = x; e->y = y; e->w = w; e->h = h; e->color = 0; e->border = 0;
     return HudSet::ok;
 }
@@ -756,6 +1405,7 @@ void bound(HudElement& e) {
 void make_shape(HudElement& e, HudKind kind) {
     e.kind = kind; e.text.clear(); e.material.clear(); e.angle = 0;
     e.text_wide = e.text_tall = 0;
+    e.layout_font = 0;
 }
 }
 
@@ -765,10 +1415,12 @@ HudSet HudOverlay::set_line(Owner owner, const char* id, float x0, float y0, flo
     HudSet r;
     HudElement* e = find_or_add(owner, id, r);
     if (!e) return r;
+    if (e->kind == HudKind::input) clickable_dirty_ = true;
     make_shape(*e, HudKind::line);
     e->points.assign({x0, y0, x1, y1});
     e->strip = false; e->color = color; e->border = 0; e->thickness = width;
     bound(*e);
+    ++layout_version_;
     return HudSet::ok;
 }
 
@@ -778,37 +1430,75 @@ HudSet HudOverlay::set_polygon(Owner owner, const char* id, const float* xy, int
     HudSet r;
     HudElement* e = find_or_add(owner, id, r);
     if (!e) return r;
+    if (e->kind == HudKind::input) clickable_dirty_ = true;
     make_shape(*e, HudKind::polygon);
     e->points.assign(xy, xy + 2 * count);
     e->strip = strip; e->color = color; e->border = border; e->thickness = 1;
     bound(*e);
+    ++layout_version_;
+    return HudSet::ok;
+}
+
+HudSet HudOverlay::set_circle(Owner owner, const char* id, float cx, float cy, float radius, std::uint32_t color, std::uint32_t border) {
+    if (!valid_id(id) || !coordinate(cx) || !coordinate(cy) || !(radius > 0.0f && radius <= 2.0f)) return HudSet::invalid;
+    HudSet r;
+    HudElement* e = find_or_add(owner, id, r);
+    if (!e) return r;
+    if (e->kind == HudKind::input) clickable_dirty_ = true;
+    make_shape(*e, HudKind::circle);
+    e->points.clear();
+    e->x = cx; e->y = cy; e->w = 2.0f * radius; e->h = 2.0f * radius;
+    e->radius = radius; e->inner_radius = 0.0f; e->start_angle = 0.0f; e->end_angle = 360.0f;
+    e->strip = false; e->color = color; e->border = border; e->thickness = 1;
+    ++layout_version_;
+    return HudSet::ok;
+}
+
+HudSet HudOverlay::set_ring(Owner owner, const char* id, float cx, float cy, float radius, float inner_radius, std::uint32_t color,
+                            std::uint32_t border, float start_angle, float end_angle) {
+    if (!valid_id(id) || !coordinate(cx) || !coordinate(cy) || !(inner_radius > 0.0f && radius > inner_radius && radius <= 2.0f) ||
+        !(start_angle > -1e6f && start_angle < 1e6f) || !(end_angle > -1e6f && end_angle < 1e6f))
+        return HudSet::invalid;
+    HudSet r;
+    HudElement* e = find_or_add(owner, id, r);
+    if (!e) return r;
+    if (e->kind == HudKind::input) clickable_dirty_ = true;
+    make_shape(*e, HudKind::ring);
+    e->points.clear();
+    e->x = cx; e->y = cy; e->w = 2.0f * radius; e->h = 2.0f * radius;
+    e->radius = radius; e->inner_radius = inner_radius; e->start_angle = start_angle; e->end_angle = end_angle;
+    e->strip = false; e->color = color; e->border = border; e->thickness = 1;
+    ++layout_version_;
     return HudSet::ok;
 }
 
 bool HudOverlay::set_rotation(Owner owner, const char* id, float degrees) {
     if (!(degrees > -1e6f && degrees < 1e6f)) return false; // also NaN
-    for (auto& e : elements_) {
-        if (e.owner != owner || !id || e.id != id) continue;
-        if (e.kind != HudKind::box && e.kind != HudKind::image) return false;
-        e.angle = std::fmod(degrees, 360.0f);
-        return true;
-    }
-    return false;
+    HudElement* e = find_mutable(owner, id);
+    if (!e || (e->kind != HudKind::box && e->kind != HudKind::image && e->kind != HudKind::sprite)) return false;
+    const float a = std::fmod(degrees, 360.0f);
+    if (e->angle != a) { e->angle = a; ++layout_version_; }
+    return true;
 }
 
 bool HudOverlay::set_font(Owner owner, const char* id, const char* face, int weight, int flags) {
     const bool reset = !face || !*face;
     if ((!reset && !valid_font_face(face)) || weight < 100 || weight > 900 || (flags & ~7)) return false;
-    for (auto& e : elements_) {
-        if (e.owner != owner || !id || e.id != id) continue;
-        if (e.kind != HudKind::text && e.kind != HudKind::input) return false;
-        e.font_face = reset ? std::string() : std::string(face);
-        e.font_weight = reset ? 700 : weight;
-        e.font_flags = reset ? 0 : flags;
-        e.text_wide = e.text_tall = 0; // measured again when drawn
-        return true;
+    HudElement* e = find_mutable(owner, id);
+    if (!e || (e->kind != HudKind::text && e->kind != HudKind::input)) return false;
+    const int new_w = reset ? 700 : weight;
+    const int new_f = reset ? 0 : flags;
+    const bool same = (reset ? e->font_face.empty() : e->font_face == face) && e->font_weight == new_w && e->font_flags == new_f;
+    if (!same) {
+        e->font_face = reset ? std::string() : std::string(face);
+        e->font_weight = new_w;
+        e->font_flags = new_f;
+        e->text_wide = e->text_tall = 0; // measured again when drawn
+        e->cached_font_id = 0;
+        e->layout_font = 0;
+        ++layout_version_;
     }
-    return false;
+    return true;
 }
 
 void rotated_corners(float cx, float cy, float w, float h, float degrees, float out[8]) {
@@ -853,6 +1543,72 @@ float segment_distance(float x0, float y0, float x1, float y1, float px, float p
     return std::sqrt(ex * ex + ey * ey);
 }
 
+bool valid_sprite_path(const char* p) {
+    if (!p || !*p || p[0] == '/' || p[0] == '\\' || std::strstr(p, "..") || std::strchr(p, ':')) return false;
+    std::size_t n = 0;
+    for (; p[n]; ++n) {
+        const char c = p[n];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '/' || c == '\\' ||
+                        c == '.' || c == '-' || c == ' ';
+        if (!ok || n >= 259) return false;
+    }
+    const char* dot = std::strrchr(p, '.');
+    if (!dot) return false;
+    for (const char* ext : {".png", ".bmp", ".jpg", ".jpeg", ".gif", ".tif", ".tiff", ".tga"})
+        if (!_stricmp(dot, ext)) return true;
+    return false;
+}
+
+bool point_in_rounded_rect(float cx, float cy, float w, float h, float r, float degrees, float px, float py) {
+    if (!(w > 0) || !(h > 0)) return false;
+    const float dx = px - cx, dy = py - cy;
+    float lx, ly;
+    if (degrees == 0.0f) {
+        lx = std::fabs(dx);
+        ly = std::fabs(dy);
+    } else {
+        // Into the box's own frame (turned back).
+        const float a = -degrees * 3.14159265358979f / 180.0f, c = std::cos(a), s = std::sin(a);
+        lx = std::fabs(dx * c - dy * s);
+        ly = std::fabs(dx * s + dy * c);
+    }
+    const float hw = w / 2, hh = h / 2;
+    if (lx > hw || ly > hh) return false;
+    if (r > hw) r = hw;
+    if (r > hh) r = hh;
+    if (!(r > 0) || lx <= hw - r || ly <= hh - r) return true;
+    const float ex = lx - (hw - r), ey = ly - (hh - r);
+    return ex * ex + ey * ey <= r * r;
+}
+
+bool parse_gradient(const char* text, HudGradient& gradient) {
+    if (!text) return false;
+    if (!_stricmp(text, "horizontal")) gradient = HudGradient::horizontal;
+    else if (!_stricmp(text, "vertical")) gradient = HudGradient::vertical;
+    else if (!_stricmp(text, "none") || !*text) gradient = HudGradient::none;
+    else return false;
+    return true;
+}
+
+bool hud_measure_text(const char* text_utf8, int size, const char* face, int weight, int flags, int max_width_px, float line_spacing,
+                      int& w, int& h, int* lines) {
+    w = h = 0;
+    if (lines) *lines = 0;
+    const bool named = face && *face;
+    if (!text_utf8 || std::strlen(text_utf8) > max_hud_text_bytes || size < 8 || size > 96 || (named && !valid_font_face(face)) ||
+        weight < 0 || weight > 900 || (weight > 0 && weight < 100) || (flags & ~7) || max_width_px < 0 ||
+        !(line_spacing >= 0.5f && line_spacing <= 4.0f))
+        return false;
+    std::string shown;
+    if (text_utf8[0] == '$') { shown = ui_text(text_utf8); text_utf8 = shown.c_str(); } // "$KEY" translated, as hud_set does
+    static std::wstring scratch_text;
+    widen_into(text_utf8, scratch_text);
+    const int w8 = weight > 0 ? weight : named ? 400 : 700;
+    // As drawn: the default font is Tahoma bold whatever the weight asked (hud_font gives it back).
+    return hud_measure_text_px(scratch_text, named ? std::string(face) : std::string(), size, named ? w8 : 700, (flags & hud_font_italic) != 0,
+                               max_width_px, line_spacing, w, h, lines);
+}
+
 bool parse_font_options(const char* text, int& flags) {
     flags = 0;
     if (!text) return true;
@@ -879,38 +1635,68 @@ bool shape_hit(const HudElement& e, float x, float y, int wide, int tall) {
         return segment_distance(e.points[0] * wide, e.points[1] * tall, e.points[2] * wide, e.points[3] * tall, px, py) <= reach;
     }
     if (e.kind == HudKind::polygon) {
+        if (x < e.x || x > e.x + e.w || y < e.y || y > e.y + e.h) return false; // fast AABB rejection
         const int n = static_cast<int>(e.points.size() / 2);
-        std::vector<float> p(e.points.size());
+        if (n > max_shape_points) return false;
+        float p[2 * max_shape_points]; // hit-tested every frame for hover: no allocation
         for (int i = 0; i < n; ++i) { p[2 * i] = e.points[2 * i] * wide; p[2 * i + 1] = e.points[2 * i + 1] * tall; }
-        if (!e.strip) return point_in_polygon(p.data(), n, px, py);
+        if (!e.strip) return point_in_polygon(p, n, px, py);
         for (int i = 0; i + 3 < n; i += 2) {
             const float c[8] = {p[2 * i], p[2 * i + 1], p[2 * i + 2], p[2 * i + 3], p[2 * i + 6], p[2 * i + 7], p[2 * i + 4], p[2 * i + 5]};
             if (point_in_polygon(c, 4, px, py)) return true;
         }
         return false;
     }
-    float c[8]; // a turned box or image
+    if (e.kind == HudKind::circle) {
+        const float dx = px - e.x * wide, dy = py - e.y * tall, r = e.radius * tall;
+        return dx * dx + dy * dy <= r * r;
+    }
+    if (e.kind == HudKind::ring) {
+        const float dx = px - e.x * wide, dy = py - e.y * tall;
+        const float r_out = e.radius * tall, r_in = e.inner_radius * tall;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 < r_in * r_in || d2 > r_out * r_out) return false;
+        const float span = e.end_angle - e.start_angle;
+        const float abs_span = std::fabs(span);
+        if (abs_span < 1e-4f) return false;
+        if (abs_span >= 360.0f - 1e-3f) return true;
+        constexpr float rad_to_deg = 180.0f / 3.14159265358979323846f;
+        float ang = std::atan2(dx, -dy) * rad_to_deg; // 0 = up, clockwise
+        if (ang < 0.0f) ang += 360.0f;
+        float delta = std::fmod(span > 0.0f ? (ang - e.start_angle) : (e.start_angle - ang), 360.0f);
+        if (delta < 0.0f) delta += 360.0f;
+        return delta <= abs_span;
+    }
+    if ((e.kind == HudKind::box || e.kind == HudKind::input) && e.corner_radius > 0) // rounded corners
+        return point_in_rounded_rect((e.x + e.w / 2) * wide, (e.y + e.h / 2) * tall, e.w * wide, e.h * tall, e.corner_radius * tall,
+                                     e.kind == HudKind::box ? e.angle : 0.0f, px, py);
+    float c[8]; // a turned box, image or sprite
     rotated_corners((e.x + e.w / 2) * wide, (e.y + e.h / 2) * tall, e.w * wide, e.h * tall, e.angle, c);
     return point_in_polygon(c, 4, px, py);
 }
 }
 
 bool HudOverlay::set_in_menus(Owner owner, const char* id, bool in_menus) {
-    for (auto& e : elements_) {
-        if (e.owner != owner || !id || e.id != id) continue;
-        e.in_menus = in_menus;
-        return true;
+    HudElement* e = find_mutable(owner, id);
+    if (!e) return false;
+    if (e->in_menus != in_menus) {
+        if (in_menus) ++in_menus_count_;
+        else if (in_menus_count_ > 0) --in_menus_count_;
+        e->in_menus = in_menus;
+        ++layout_version_;
     }
-    return false;
+    return true;
 }
 
 bool HudOverlay::set_clickable(Owner owner, const char* id, bool clickable) {
-    for (auto& e : elements_) {
-        if (e.owner != owner || !id || e.id != id) continue;
-        e.clickable = clickable;
-        return true;
+    HudElement* e = find_mutable(owner, id);
+    if (!e) return false;
+    if (e->clickable != clickable) {
+        e->clickable = clickable;
+        clickable_dirty_ = true;
+        ++layout_version_;
     }
-    return false;
+    return true;
 }
 
 HudSet HudOverlay::set_input(Owner owner, const char* id, float x, float y, float w, float h, const char* text, int size, int max_chars,
@@ -918,32 +1704,32 @@ HudSet HudOverlay::set_input(Owner owner, const char* id, float x, float y, floa
     if (!valid_id(id) || !fraction(x) || !fraction(y) || !extent(w) || !extent(h) || size < 8 || size > 96 || max_chars < 1 ||
         max_chars > max_input_chars || (text && std::strlen(text) > 4 * static_cast<std::size_t>(max_input_chars)))
         return HudSet::invalid;
-    std::wstring value = text ? widen(text) : std::wstring();
     HudSet r;
     HudElement* e = find_or_add(owner, id, r);
     if (!e) return r;
-    const bool fresh = text || e->kind != HudKind::input;
-    if (fresh) e->text = std::move(value);
+    const bool kind_changed = e->kind != HudKind::input;
+    const bool fresh = text || kind_changed;
+    if (fresh) widen_into(text, e->text);
     if (e->text.size() > static_cast<std::size_t>(max_chars)) {
         e->text.resize(static_cast<std::size_t>(max_chars));
         if (!e->text.empty() && e->text.back() >= 0xD800 && e->text.back() <= 0xDBFF) e->text.pop_back(); // never half a pair
     }
     if (fresh) { e->caret = e->anchor = static_cast<int>(e->text.size()); e->scroll = 0; } // caret at the end of new text
     clamp_caret(*e);
-    e->kind = HudKind::input; e->material.clear(); e->points.clear();
+    if (kind_changed) { clickable_dirty_ = true; e->material.clear(); e->points.clear(); e->layout_font = 0; }
+    if (e->size != size) e->cached_font_id = 0;
+    if (kind_changed || e->x != x || e->y != y || e->w != w || e->h != h) ++layout_version_;
+    e->kind = HudKind::input;
     e->x = x; e->y = y; e->w = w; e->h = h; e->size = size; e->max_chars = max_chars;
     e->color = background; e->border = border; e->text_color = text_color; e->align = HudAlign::left;
     return HudSet::ok;
 }
 
 bool HudOverlay::set_align(Owner owner, const char* id, HudAlign align) {
-    for (auto& e : elements_) {
-        if (e.owner != owner || !id || e.id != id) continue;
-        if (e.kind != HudKind::text) return false;
-        e.align = align;
-        return true;
-    }
-    return false;
+    HudElement* e = find_mutable(owner, id);
+    if (!e || (e->kind != HudKind::text && e->kind != HudKind::input)) return false;
+    if (e->align != align) { e->align = align; ++layout_version_; }
+    return true;
 }
 
 float HudOverlay::left_of(const HudElement& e) const {
@@ -955,7 +1741,12 @@ float HudOverlay::left_of(const HudElement& e) const {
 bool HudOverlay::size_of(Owner owner, const char* id, float& w, float& h) const {
     const HudElement* e = find(owner, id);
     if (!e) return false;
-    if (e->kind != HudKind::text) { w = e->w; h = e->h; return true; }
+    if (e->kind == HudKind::circle || e->kind == HudKind::ring) {
+        h = 2.0f * e->radius;
+        w = (wide_ > 0 && tall_ > 0) ? h * static_cast<float>(tall_) / static_cast<float>(wide_) : h;
+        return true;
+    }
+    if (e->kind != HudKind::text) { w = e->w; h = e->h; return true; } // boxes, images, sprites, inputs, scenes, shapes
     if (wide_ <= 0 || tall_ <= 0 || (!e->text_tall && !e->text.empty())) return false; // not drawn yet
     w = static_cast<float>(e->text_wide) / static_cast<float>(wide_);
     h = static_cast<float>(e->text_tall) / static_cast<float>(tall_);
@@ -965,12 +1756,18 @@ bool HudOverlay::size_of(Owner owner, const char* id, float& w, float& h) const 
 bool HudOverlay::hit_test(float x, float y, std::string& id, Owner& owner) const {
     id.clear();
     owner = 0;
-    for (auto it = elements_.rbegin(); it != elements_.rend(); ++it) {
-        if (!it->clickable && it->kind != HudKind::input) continue;
+    ensure_clickable_order();
+    if (clickable_order_.empty()) return false;
+    // Topmost first: only clickable elements and inputs, in reverse drawing order.
+    for (auto index = clickable_order_.rbegin(); index != clickable_order_.rend(); ++index) {
+        const HudElement* it = &elements_[*index];
         if (menus_only_ && !it->in_menus) continue; // hidden now
+        if (!inside_clip(*it, x, y)) continue;      // clipped away: the click goes to what is below
         // b0.5.49: shapes and turned boxes/images by their outline (needs the drawn screen size).
         const bool shaped = it->kind == HudKind::line || it->kind == HudKind::polygon ||
-                            (it->angle != 0 && (it->kind == HudKind::box || it->kind == HudKind::image));
+                            it->kind == HudKind::circle || it->kind == HudKind::ring ||
+                            (it->angle != 0 && (it->kind == HudKind::box || it->kind == HudKind::image || it->kind == HudKind::sprite)) ||
+                            ((it->kind == HudKind::box || it->kind == HudKind::input) && it->corner_radius > 0);
         if (shaped) {
             if (wide_ <= 0 || tall_ <= 0 || !shape_hit(*it, x, y, wide_, tall_)) continue;
             id = it->id;
@@ -994,9 +1791,8 @@ bool HudOverlay::hit_test(float x, float y, std::string& id, Owner& owner) const
 }
 
 const HudElement* HudOverlay::find(Owner owner, const char* id) const {
-    if (!id) return nullptr;
-    for (const auto& e : elements_) if (e.owner == owner && e.id == id) return &e;
-    return nullptr;
+    const std::size_t idx = find_index(owner, id);
+    return idx != npos_index ? &elements_[idx] : nullptr;
 }
 
 bool HudOverlay::focus(Owner owner, const char* id) {
@@ -1009,8 +1805,8 @@ bool HudOverlay::focus(Owner owner, const char* id) {
 
 HudElement* HudOverlay::focused() {
     if (focus_id_.empty()) return nullptr;
-    for (auto& e : elements_) if (e.owner == focus_owner_ && e.id == focus_id_) return e.kind == HudKind::input ? &e : nullptr;
-    return nullptr;
+    HudElement* e = find_mutable(focus_owner_, focus_id_.c_str());
+    return e && e->kind == HudKind::input ? e : nullptr;
 }
 
 namespace {
@@ -1180,30 +1976,24 @@ void HudOverlay::click_at(float x, float y, bool extend) {
 
 bool HudOverlay::set_hint(Owner owner, const char* id, const char* text) {
     std::string shown;
-    if (text) { shown = ui_text(text); text = shown.c_str(); }
+    if (text && text[0] == '$') { shown = ui_text(text); text = shown.c_str(); }
     if (text && std::strlen(text) > 1020) return false;
-    for (auto& e : elements_) {
-        if (e.owner != owner || !id || e.id != id) continue;
-        if (e.kind != HudKind::input) return false;
-        e.hint = text ? widen(text) : std::wstring();
-        return true;
-    }
-    return false;
+    HudElement* e = find_mutable(owner, id);
+    if (!e || e->kind != HudKind::input) return false;
+    widen_into(text, e->hint);
+    return true;
 }
 
 bool HudOverlay::set_multiline(Owner owner, const char* id, bool multiline) {
-    for (auto& e : elements_) {
-        if (e.owner != owner || !id || e.id != id) continue;
-        if (e.kind != HudKind::input) return false;
-        e.multiline = multiline;
-        e.top_line = 0;
-        if (!multiline) { // one line again: line breaks become spaces
-            for (auto& c : e.text) if (c == L'\n') c = L' ';
-            e.lines.clear();
-        }
-        return true;
+    HudElement* e = find_mutable(owner, id);
+    if (!e || e->kind != HudKind::input) return false;
+    e->multiline = multiline;
+    e->top_line = 0;
+    if (!multiline) { // one line again: line breaks become spaces
+        for (auto& c : e->text) if (c == L'\n') c = L' ';
+        e->lines.clear();
     }
-    return false;
+    return true;
 }
 
 std::vector<std::pair<int, int>> wrap_lines(const std::wstring& text, const std::vector<int>& prefix, int room) {
@@ -1257,13 +2047,10 @@ bool parse_valign(const char* text, HudVAlign& valign) {
 }
 
 bool HudOverlay::set_valign(Owner owner, const char* id, HudVAlign valign) {
-    for (auto& e : elements_) {
-        if (e.owner != owner || !id || e.id != id) continue;
-        if (e.kind != HudKind::text) return false;
-        e.valign = valign;
-        return true;
-    }
-    return false;
+    HudElement* e = find_mutable(owner, id);
+    if (!e || e->kind != HudKind::text) return false;
+    if (e->valign != valign) { e->valign = valign; ++layout_version_; }
+    return true;
 }
 
 float HudOverlay::top_of(const HudElement& e) const {
@@ -1291,18 +2078,27 @@ std::string narrow(const std::wstring& w) {
 }
 
 bool HudOverlay::remove(Owner owner, const char* id) {
-    for (auto it = elements_.begin(); it != elements_.end(); ++it) {
-        if (it->owner != owner || !id || it->id != id) continue;
-        if (focus_owner_ == owner && focus_id_ == id) clear_focus();
-        elements_.erase(it);
-        return true;
-    }
-    return false;
+    const std::size_t idx = find_index(owner, id);
+    if (idx == npos_index) return false;
+    if (focus_owner_ == owner && focus_id_ == id) clear_focus();
+    elements_.erase(elements_.begin() + static_cast<std::ptrdiff_t>(idx));
+    rebuild_index();
+    order_dirty_ = true;
+    clickable_dirty_ = true;
+    ++layout_version_;
+    return true;
 }
 
 void HudOverlay::remove_owner(Owner owner) {
     if (focus_owner_ == owner) clear_focus();
-    for (auto it = elements_.begin(); it != elements_.end();) it = it->owner == owner ? elements_.erase(it) : it + 1;
+    const std::size_t before = elements_.size();
+    elements_.erase(std::remove_if(elements_.begin(), elements_.end(), [owner](const HudElement& e) { return e.owner == owner; }), elements_.end());
+    if (elements_.size() != before) {
+        rebuild_index();
+        order_dirty_ = true;
+        clickable_dirty_ = true;
+        ++layout_version_;
+    }
 }
 
 bool install_hud_overlay(unsigned long main_thread, const char** reason, void (*log)(const char*), void (*frame_tick)()) {
@@ -1314,21 +2110,34 @@ bool install_hud_overlay(unsigned long main_thread, const char** reason, void (*
     HMODULE surface = GetModuleHandleW(L"vguimatsurface.dll");
     if (!surface) { if (reason) *reason = "vguimatsurface.dll is not loaded"; return false; }
     auto* base = reinterpret_cast<unsigned char*>(surface);
-    auto points_to_hook = [&](std::uint32_t rva) {
+    auto points_to = [&](std::uint32_t rva, void* target) {
         std::int32_t rel = 0;
         std::memcpy(&rel, base + rva + 1, 4);
-        return base[rva] == 0xE8 && base + rva + 5 + rel == reinterpret_cast<unsigned char*>(&hook_finish_drawing);
+        return base[rva] == 0xE8 && base + rva + 5 + rel == reinterpret_cast<unsigned char*>(target);
     };
     // Called at every engine start: nothing to do while the patch is in place.
     static unsigned char* patched_base = nullptr;
-    if (patched_base == base && points_to_hook(call_sites[0]) && points_to_hook(call_sites[1])) return true;
+    if (patched_base == base && points_to(rva_start_drawing_call, reinterpret_cast<void*>(&hook_start_drawing)) &&
+        points_to(call_sites[0], reinterpret_cast<void*>(&hook_finish_drawing_traverse)) &&
+        points_to(call_sites[1], reinterpret_cast<void*>(&hook_finish_drawing_ex)))
+        return true;
     wchar_t path[MAX_PATH] = {};
     Sha256 hash = {};
     if (!GetModuleFileNameW(surface, path, MAX_PATH) || !sha256_file(path, hash) || to_hex(hash) != surface_sha256) {
         if (reason) *reason = "vguimatsurface.dll is not the analyzed version";
         return false;
     }
-    // Check both call sites before changing either.
+    // Check StartDrawing and both FinishDrawing call sites before changing any of them.
+    {
+        const unsigned char* site = base + rva_start_drawing_call;
+        const std::int32_t expected_rel = static_cast<std::int32_t>(rva_start_drawing - (rva_start_drawing_call + 5));
+        std::int32_t rel = 0;
+        std::memcpy(&rel, site + 1, 4);
+        if (site[0] != 0xE8 || rel != expected_rel || site[-2] != 0x8B || site[-1] != 0xCE) {
+            if (reason) *reason = "the StartDrawing paint call site differs (another mod may have patched it)";
+            return false;
+        }
+    }
     for (const std::uint32_t rva : call_sites) {
         const unsigned char* site = base + rva;
         const std::int32_t expected_rel = static_cast<std::int32_t>(rva_finish_drawing - (rva + 5));
@@ -1345,20 +2154,30 @@ bool install_hud_overlay(unsigned long main_thread, const char** reason, void (*
     textures.clear();
     white_texture = -1;
     named_fonts.clear();
+    hud_d3d9_release_resources();
     current_surface = nullptr;
     disabled = false;
+    paint_depth = 0;
+    start_drawing = reinterpret_cast<FinishFn>(base + rva_start_drawing);
     finish_drawing = reinterpret_cast<FinishFn>(base + rva_finish_drawing);
     draw_thread = main_thread;
-    for (const std::uint32_t rva : call_sites) {
+    auto patch_call = [&](std::uint32_t rva, void* target) {
         unsigned char* site = base + rva;
         DWORD old = 0;
-        if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &old)) { if (reason) *reason = "could not make a call site writable"; return false; }
-        const std::int32_t to_hook = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(&hook_finish_drawing) - reinterpret_cast<std::intptr_t>(site + 5));
+        if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &old)) return false;
+        const std::int32_t to_hook = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(target) - reinterpret_cast<std::intptr_t>(site + 5));
         std::memcpy(site + 1, &to_hook, 4); // painting runs on this (the main) thread, not concurrently
         DWORD ignored = 0;
         VirtualProtect(site, 5, old, &ignored);
         FlushInstructionCache(GetCurrentProcess(), site, 5);
         claim_internal_patch(site, 5, PatchKind::call, "HUD overlay");
+        return true;
+    };
+    if (!patch_call(rva_start_drawing_call, reinterpret_cast<void*>(&hook_start_drawing)) ||
+        !patch_call(call_sites[0], reinterpret_cast<void*>(&hook_finish_drawing_traverse)) ||
+        !patch_call(call_sites[1], reinterpret_cast<void*>(&hook_finish_drawing_ex))) {
+        if (reason) *reason = "could not make a call site writable";
+        return false;
     }
     patched_base = base;
     return true;
@@ -1448,10 +2267,391 @@ void hud_resource_counts(std::size_t& texture_count, std::size_t& font_count) {
     texture_count = textures.size() + (white_texture >= 0 ? 1 : 0);
     font_count = named_fonts.size();
     for (const std::uint32_t f : fonts) if (f) ++font_count;
+    std::size_t d3d_tex = 0, d3d_fonts = 0;
+    hud_d3d9_resource_counts(d3d_tex, d3d_fonts);
+    texture_count += d3d_tex;
+    font_count += d3d_fonts;
 }
 
 void set_hud_surface_for_tests(void* surface, unsigned long thread) {
     current_surface = surface;
     draw_thread = thread;
+}
+
+bool is_loading_fading() { return loading_fading(); }
+
+// ================================================================ 0.8: split-link HUD overlay bridge
+bool HudOverlay::apply_remote_element(Owner owner, const HudElement& src, bool replace_input_text) {
+    if (!valid_id(src.id.c_str())) return false;
+    HudSet r = HudSet::ok;
+    const bool existed = find_index(owner, src.id.c_str()) != npos_index;
+    HudElement* e = find_or_add(owner, src.id.c_str(), r);
+    if (!e || r != HudSet::ok) return false;
+    const bool same_kind = existed && e->kind == src.kind;
+    if (existed) {
+        if (e->z != 0 && src.z == 0 && nonzero_z_count_ > 0) --nonzero_z_count_;
+        else if (e->z == 0 && src.z != 0) ++nonzero_z_count_;
+        if (e->in_menus && !src.in_menus && in_menus_count_ > 0) --in_menus_count_;
+        else if (!e->in_menus && src.in_menus) ++in_menus_count_;
+    } else {
+        if (src.z != 0) ++nonzero_z_count_;
+        if (src.in_menus) ++in_menus_count_;
+    }
+    const bool keep_input_text = same_kind && src.kind == HudKind::input && !replace_input_text;
+    const std::wstring saved_text = keep_input_text ? e->text : std::wstring();
+    const int saved_caret = e->caret, saved_anchor = e->anchor, saved_scroll = e->scroll, saved_top = e->top_line;
+    const int saved_tw = same_kind ? e->text_wide : 0;
+    const int saved_th = same_kind ? e->text_tall : 0;
+    const bool text_same = same_kind && e->text == src.text && e->size == src.size &&
+                           e->font_face == src.font_face && e->font_weight == src.font_weight &&
+                           e->font_flags == src.font_flags && e->wrap_width == src.wrap_width &&
+                           e->line_spacing == src.line_spacing;
+    const bool sprite_same = same_kind && e->path == src.path;
+    e->kind = src.kind;
+    if (!keep_input_text) {
+        e->text = src.text;
+        if (src.kind == HudKind::input) {
+            e->caret = e->anchor = static_cast<int>(e->text.size());
+            e->scroll = 0;
+            e->top_line = 0;
+        }
+    } else {
+        e->text = saved_text;
+        e->caret = saved_caret;
+        e->anchor = saved_anchor;
+        e->scroll = saved_scroll;
+        e->top_line = saved_top;
+        if (src.max_chars > 0 && e->text.size() > static_cast<std::size_t>(src.max_chars))
+            e->text.resize(static_cast<std::size_t>(src.max_chars));
+        clamp_caret(*e);
+    }
+    e->material = src.material;
+    e->path = src.path;
+    e->x = src.x; e->y = src.y; e->w = src.w; e->h = src.h;
+    e->color = src.color; e->border = src.border; e->text_color = src.text_color; e->color2 = src.color2;
+    e->size = src.size; e->max_chars = src.max_chars;
+    e->align = src.align; e->valign = src.valign;
+    e->clickable = src.clickable;
+    e->in_menus = src.in_menus;
+    e->multiline = src.multiline;
+    e->hint = src.hint;
+    e->points = src.points;
+    e->strip = src.strip;
+    e->thickness = src.thickness;
+    e->angle = src.angle;
+    e->font_face = src.font_face;
+    e->font_weight = src.font_weight;
+    e->font_flags = src.font_flags;
+    e->radius = src.radius;
+    e->inner_radius = src.inner_radius;
+    e->start_angle = src.start_angle;
+    e->end_angle = src.end_angle;
+    e->z = src.z;
+    e->has_clip = src.has_clip;
+    e->clip_x = src.clip_x; e->clip_y = src.clip_y; e->clip_w = src.clip_w; e->clip_h = src.clip_h;
+    e->corner_radius = src.corner_radius;
+    e->gradient = src.gradient;
+    e->wrap_width = src.wrap_width;
+    e->line_spacing = src.line_spacing;
+    e->u0 = src.u0; e->v0 = src.v0; e->u1 = src.u1; e->v1 = src.v1;
+    if (text_same) {
+        e->text_wide = saved_tw;
+        e->text_tall = saved_th;
+    } else {
+        e->text_wide = e->text_tall = 0;
+        e->cached_font_id = 0;
+        e->layout_font = 0;
+        e->measured.clear();
+        e->measured_font = 0;
+    }
+    if (!sprite_same) e->cached_sprite_idx = static_cast<std::size_t>(-1);
+    order_dirty_ = true;
+    clickable_dirty_ = true;
+    ++layout_version_;
+    return true;
+}
+
+bool HudOverlay::set_remote_text_size(Owner owner, const char* id, int wide, int tall) {
+    HudElement* e = find_mutable(owner, id);
+    if (!e || e->kind != HudKind::text) return false;
+    e->text_wide = wide;
+    e->text_tall = tall;
+    return true;
+}
+
+bool HudOverlay::set_remote_input_text(Owner owner, const char* id, const char* utf8) {
+    HudElement* e = find_mutable(owner, id);
+    if (!e || e->kind != HudKind::input) return false;
+    widen_into(utf8 ? utf8 : "", e->text);
+    if (e->max_chars > 0 && e->text.size() > static_cast<std::size_t>(e->max_chars))
+        e->text.resize(static_cast<std::size_t>(e->max_chars));
+    e->caret = e->anchor = static_cast<int>(e->text.size());
+    e->scroll = 0;
+    return true;
+}
+
+namespace {
+enum : std::uint8_t {
+    hud_op_upsert = 1,
+    hud_op_remove = 2,
+    hud_op_clear = 3,
+    hud_op_focus = 4,
+    hud_op_input_text = 5,
+    hud_op_screen_size = 6,
+    hud_op_text_size = 7,
+};
+bool hud_split_wired = false;
+int last_sent_sw = 0, last_sent_sh = 0;
+
+void write_hud_upsert(LinkWriter& w, const HudElement& e, bool replace_input_text) {
+    w.u8(hud_op_upsert);
+    w.str(e.id);
+    w.u8(static_cast<std::uint8_t>(e.kind));
+    w.u8(replace_input_text ? 1u : 0u);
+    w.str(narrow(e.text));
+    w.str(e.material);
+    w.str(e.path);
+    w.f32(e.x); w.f32(e.y); w.f32(e.w); w.f32(e.h);
+    w.u32(e.color); w.u32(e.border); w.u32(e.text_color); w.u32(e.color2);
+    w.i32(e.size); w.i32(e.max_chars); w.i32(e.thickness); w.i32(e.font_weight); w.i32(e.font_flags); w.i32(e.z);
+    const std::uint8_t flags = (e.clickable ? 1u : 0u) | (e.in_menus ? 2u : 0u) | (e.multiline ? 4u : 0u) |
+                               (e.strip ? 8u : 0u) | (e.has_clip ? 16u : 0u);
+    w.u8(flags);
+    w.u8(static_cast<std::uint8_t>(e.align));
+    w.u8(static_cast<std::uint8_t>(e.valign));
+    w.u8(static_cast<std::uint8_t>(e.gradient));
+    w.str(narrow(e.hint));
+    w.str(e.font_face);
+    w.f32(e.angle); w.f32(e.radius); w.f32(e.inner_radius); w.f32(e.start_angle); w.f32(e.end_angle);
+    w.f32(e.clip_x); w.f32(e.clip_y); w.f32(e.clip_w); w.f32(e.clip_h);
+    w.f32(e.corner_radius); w.f32(e.wrap_width); w.f32(e.line_spacing);
+    w.f32(e.u0); w.f32(e.v0); w.f32(e.u1); w.f32(e.v1);
+    const std::size_t n = e.points.size() <= static_cast<std::size_t>(max_shape_points * 2) ? e.points.size() : static_cast<std::size_t>(max_shape_points * 2);
+    w.u16(static_cast<std::uint16_t>(n));
+    for (std::size_t i = 0; i < n; ++i) w.f32(e.points[i]);
+}
+
+bool read_hud_upsert(LinkReader& r, HudElement& e, bool& replace_input_text) {
+    e = HudElement();
+    e.id = r.str();
+    const std::uint8_t kind = r.u8();
+    if (kind > static_cast<std::uint8_t>(HudKind::sprite)) return false;
+    e.kind = static_cast<HudKind>(kind);
+    replace_input_text = r.u8() != 0;
+    const std::string text_u8 = r.str();
+    widen_into(text_u8.c_str(), e.text);
+    e.material = r.str();
+    e.path = r.str();
+    e.x = r.f32(); e.y = r.f32(); e.w = r.f32(); e.h = r.f32();
+    e.color = r.u32(); e.border = r.u32(); e.text_color = r.u32(); e.color2 = r.u32();
+    e.size = r.i32(); e.max_chars = r.i32(); e.thickness = r.i32(); e.font_weight = r.i32(); e.font_flags = r.i32(); e.z = r.i32();
+    const std::uint8_t flags = r.u8();
+    e.clickable = (flags & 1u) != 0;
+    e.in_menus = (flags & 2u) != 0;
+    e.multiline = (flags & 4u) != 0;
+    e.strip = (flags & 8u) != 0;
+    e.has_clip = (flags & 16u) != 0;
+    const std::uint8_t align = r.u8();
+    const std::uint8_t valign = r.u8();
+    const std::uint8_t grad = r.u8();
+    if (align > 2 || valign > 2 || grad > 2) return false;
+    e.align = static_cast<HudAlign>(align);
+    e.valign = static_cast<HudVAlign>(valign);
+    e.gradient = static_cast<HudGradient>(grad);
+    const std::string hint_u8 = r.str();
+    widen_into(hint_u8.c_str(), e.hint);
+    e.font_face = r.str();
+    e.angle = r.f32(); e.radius = r.f32(); e.inner_radius = r.f32(); e.start_angle = r.f32(); e.end_angle = r.f32();
+    e.clip_x = r.f32(); e.clip_y = r.f32(); e.clip_w = r.f32(); e.clip_h = r.f32();
+    e.corner_radius = r.f32(); e.wrap_width = r.f32(); e.line_spacing = r.f32();
+    e.u0 = r.f32(); e.v0 = r.f32(); e.u1 = r.f32(); e.v1 = r.f32();
+    const std::uint16_t n = r.u16();
+    if (n > static_cast<std::uint16_t>(max_shape_points * 2)) return false;
+    e.points.resize(n);
+    for (std::uint16_t i = 0; i < n && r.ok(); ++i) e.points[i] = r.f32();
+    return r.at_end();
+}
+
+void send_hud_snapshot_impl(bool send_clear_first) {
+    if (split_role() != split_world || !split_linked()) return;
+    if (send_clear_first) {
+        LinkWriter wc;
+        wc.u8(hud_op_clear);
+        split_bridge_send("hud", wc);
+    }
+    HudOverlay& hud = hud_overlay();
+    for (const auto& e : hud.elements()) {
+        if (e.owner != python_owner) continue;
+        LinkWriter w;
+        write_hud_upsert(w, e, true);
+        split_bridge_send("hud", w);
+    }
+    if (const HudElement* f = hud.focused(); f && f->owner == python_owner) {
+        LinkWriter wf;
+        wf.u8(hud_op_focus);
+        wf.str(f->id);
+        split_bridge_send("hud", wf);
+    }
+}
+
+void on_hud_link_msg(LinkReader& r) {
+    const std::uint8_t op = r.u8();
+    if (!r.ok()) return;
+    if (split_role() == split_screen) {
+        HudOverlay& hud = hud_overlay();
+        switch (op) {
+        case hud_op_upsert: {
+            HudElement e;
+            bool replace_text = true;
+            if (!read_hud_upsert(r, e, replace_text)) return;
+            if (hud.apply_remote_element(remote_python_owner, e, replace_text) && e.kind == HudKind::scene)
+                scene_store().add(remote_python_owner, e.id.c_str());
+            break;
+        }
+        case hud_op_remove: {
+            const std::string id = r.str();
+            if (!r.at_end() || id.empty()) return;
+            hud.remove(remote_python_owner, id.c_str());
+            break;
+        }
+        case hud_op_clear:
+            if (!r.at_end()) return;
+            hud.remove_owner(remote_python_owner);
+            break;
+        case hud_op_focus: {
+            const std::string id = r.str();
+            if (!r.at_end()) return;
+            if (id.empty()) {
+                const HudElement* f = hud.focused();
+                if (f && f->owner == remote_python_owner) hud.clear_focus();
+            } else {
+                hud.focus(remote_python_owner, id.c_str());
+            }
+            break;
+        }
+        default: break;
+        }
+    } else if (split_role() == split_world) {
+        HudOverlay& hud = hud_overlay();
+        switch (op) {
+        case hud_op_input_text: {
+            const std::string id = r.str();
+            const std::string text = r.str();
+            if (!r.at_end() || id.empty()) return;
+            hud.set_remote_input_text(python_owner, id.c_str(), text.c_str());
+            break;
+        }
+        case hud_op_screen_size: {
+            const int sw = r.i32();
+            const int sh = r.i32();
+            if (!r.at_end() || sw <= 0 || sh <= 0) return;
+            hud.set_screen_size(sw, sh);
+            break;
+        }
+        case hud_op_text_size: {
+            const std::string id = r.str();
+            const int tw = r.i32();
+            const int th = r.i32();
+            if (!r.at_end() || id.empty() || tw < 0 || th < 0) return;
+            hud.set_remote_text_size(python_owner, id.c_str(), tw, th);
+            break;
+        }
+        default: break;
+        }
+    }
+}
+
+void on_hud_link_up() {
+    if (split_role() == split_world) {
+        send_hud_snapshot_impl(true);
+    } else if (split_role() == split_screen) {
+        last_sent_sw = last_sent_sh = 0;
+        int w = 0, h = 0;
+        if (hud_overlay().screen_size(w, h)) hud_bridge_sync_screen_size(w, h);
+    }
+}
+
+void on_hud_link_down() {
+    if (split_role() == split_screen) last_sent_sw = last_sent_sh = 0;
+}
+
+void on_hud_snapshot() { send_hud_snapshot_impl(false); }
+
+void on_hud_drop() {
+    if (split_role() == split_screen) hud_overlay().remove_owner(remote_python_owner);
+}
+}
+
+void init_hud_overlay_split() {
+    if (hud_split_wired) return;
+    hud_split_wired = true;
+    split_bridge_on("hud", on_hud_link_msg);
+    split_bridge_on_link(on_hud_link_up, on_hud_link_down);
+    split_bridge_snapshot(on_hud_snapshot);
+    split_bridge_on_drop(on_hud_drop);
+}
+
+void hud_bridge_sync_element(const HudOverlay& hud, Owner owner, const char* id, bool replace_input_text) {
+    if (split_role() != split_world || owner != python_owner || !split_linked() || !id) return;
+    const HudElement* e = hud.find(owner, id);
+    if (!e) return;
+    LinkWriter w;
+    write_hud_upsert(w, *e, replace_input_text);
+    split_bridge_send("hud", w);
+}
+
+void hud_bridge_remove(Owner owner, const char* id) {
+    if (split_role() != split_world || owner != python_owner || !split_linked() || !id) return;
+    LinkWriter w;
+    w.u8(hud_op_remove);
+    w.str(id);
+    split_bridge_send("hud", w);
+}
+
+void hud_bridge_clear(Owner owner) {
+    if (split_role() != split_world || owner != python_owner || !split_linked()) return;
+    LinkWriter w;
+    w.u8(hud_op_clear);
+    split_bridge_send("hud", w);
+}
+
+void hud_bridge_focus(Owner owner, const char* id) {
+    if (split_role() != split_world || owner != python_owner || !split_linked()) return;
+    LinkWriter w;
+    w.u8(hud_op_focus);
+    w.str(id ? id : "");
+    split_bridge_send("hud", w);
+}
+
+void hud_bridge_sync_input_text(Owner owner, const char* id, const std::wstring& text) {
+    if (split_role() != split_screen || owner != remote_python_owner || !split_linked() || !id) return;
+    LinkWriter w;
+    w.u8(hud_op_input_text);
+    w.str(id);
+    w.str(narrow(text));
+    split_bridge_send("hud", w);
+}
+
+void hud_bridge_sync_screen_size(int wide, int tall) {
+    if (split_role() != split_screen || !split_linked() || wide <= 0 || tall <= 0) return;
+    if (wide == last_sent_sw && tall == last_sent_sh) return;
+    LinkWriter w;
+    w.u8(hud_op_screen_size);
+    w.i32(wide);
+    w.i32(tall);
+    if (split_bridge_send("hud", w)) {
+        last_sent_sw = wide;
+        last_sent_sh = tall;
+    }
+}
+
+void hud_bridge_sync_text_size(Owner owner, const char* id, int wide, int tall) {
+    if (split_role() != split_screen || owner != remote_python_owner || !split_linked() || !id) return;
+    LinkWriter w;
+    w.u8(hud_op_text_size);
+    w.str(id);
+    w.i32(wide);
+    w.i32(tall);
+    split_bridge_send("hud", w);
 }
 }

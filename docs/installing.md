@@ -3,7 +3,8 @@
 ## Requirements
 
 - *Vampire: The Masquerade – Bloodlines* with the Unofficial Patch (Basic or Plus). The patch's mod loader (its "Advanced EXE") loads every `.vtm` file in `Bin/loader`; BLSE is one of them. The Steam and GOG versions both work.
-- Newer Unofficial Patch releases should work without a BLSE update as long as they edit the game's DLLs in place, as every release so far has (12.0 changed 10 bytes of `vampire.dll`). BLSE then recognizes the same game build and logs which DLL differs and where. An edit that changes more than a tenth of a DLL is treated as another build. Each feature checks the start of every game function it uses, so a feature whose function a patch replaced switches itself off and the log names it. A change deeper inside the game's code is not detected; if something misbehaves after a patch update, report it with the log.
+- Newer Unofficial Patch releases should work without a BLSE update as long as they edit the game's DLLs in place or add loader plugins. The final 12.0 release (30.11.2026) does the second: it ships the original game DLLs and puts its fixes into `.vtm` plugins next to BLSE, and BLSE works alongside all of them. BLSE recognizes the game build and logs which DLL differs and where. An edit that changes more than a tenth of a DLL is treated as another build. Each feature checks the start of every game function it uses, so a feature whose function a patch replaced switches itself off and the log names it. A change deeper inside the game's code is not detected; if something misbehaves after a patch update, report it with the log.
+- **After installing or updating the Unofficial Patch, install BLSE again.** The patch's installer replaces the `Bin/loader` folder, which removes `blse.vtm`. Your mods in `Bin/loader/blse/mods` are removed with it, so keep a copy.
 - Windows.
 
 ## Installing
@@ -11,6 +12,8 @@
 1. Extract the release zip anywhere.
 2. Copy its `Bin` folder into the game folder (the folder that contains `Vampire.exe`), merging with the existing `Bin`.
 3. Start the game. In the console (`~`) type `blse`.
+
+Keep the file name `blse.vtm`. Other mods look for BLSE by that name (Memory Limit Expansion's split mode does), and the loader starts its plugins in alphabetical order, which some Unofficial Patch plugins rely on.
 
 What gets installed:
 
@@ -56,6 +59,7 @@ Delete `Bin/loader/blse.vtm` and the `Bin/loader/blse` folder. Keep a backup of 
 - **`blse` does nothing in the console.** BLSE did not load. Check that the Unofficial Patch is installed, that `blse.vtm` is in `Bin/loader`, and that `Bin/loader/blse/blse.log` exists. If there is no log, the loader never started it.
 - **The log says the build is not recognized.** BLSE still runs, but features that depend on exact game code switch themselves off. This happens with a game DLL that is not the build BLSE analyzed (not only edited by a patch), such as the retail 1.2 `vampire.dll` without the Unofficial Patch. Report it with the log.
 - **A mod does not work.** Look in `blse.log` for lines marked `[python]` or with the plugin's name, and in the console for Python tracebacks.
+- **You want a picture for a report.** Type `blse_screenshot` in the console: the next frame is saved as a PNG in `Bin/loader/blse/screenshots` (0.8).
 - **The game gets slower or uses more memory after many loads.** Type `blse_debug` in the console after each load: it writes the game's memory and how much BLSE holds (subscriptions, HUD elements, ...) to the console and `blse.log`. Numbers of BLSE's that grow with every load point to a mod that registers again at each load (the log also warns at 256 Python subscriptions); send the log with the report. A second "held:" line (b0.5.49) counts plugins' draw callbacks, button sounds and their vtable copies, and model animations with the models and model files they keep. A "models:" line shows how full the engine's model table is (1024 models at most) and how many models 3D scenes added to it.
 - **A plugin was disabled.** The log names the plugin and where it crashed. The game keeps running without it.
 - **The game crashed.** The game writes `crash(<date time>).log` in the game folder; BLSE adds a `[ BLSE ]` section to it saying which mod was running. Crashes the game does not report get `crash-<date>_<time>.log` and a `.dmp` in `Bin/loader/blse/`. Send these with `blse.log` when you report a problem.

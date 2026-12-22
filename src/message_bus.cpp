@@ -64,9 +64,65 @@ bool valid_topic(const char* topic) {
 
 bool reserved_topic(const char* topic) { return topic && std::strncmp(topic, "blse.", 5) == 0; }
 
+namespace {
+// 32-bit FNV-1a hash of a valid topic (1..max_topic_length bytes); returns 0 if invalid.
+// Non-zero hashes mark occupied slots in MessageBus::counts_.
+std::uint32_t hash_topic(const char* topic) {
+    if (!topic || !*topic) return 0;
+    std::uint32_t h = 2166136261u;
+    std::size_t n = 0;
+    for (; topic[n]; ++n) {
+        if (n >= max_topic_length) return 0;
+        h ^= static_cast<unsigned char>(topic[n]);
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+}
+
+void MessageBus::rebuild_counts() {
+    counts_.clear();
+    if (entries_.empty()) return;
+    // Size the open-addressed table to at least 2x entries (power of two, min 32) for O(1) lookups.
+    std::size_t cap = 32;
+    while (cap < entries_.size() * 2 + 8) cap <<= 1;
+    counts_.resize(cap);
+    const std::size_t mask = cap - 1;
+    for (const auto& e : entries_) {
+        const std::uint32_t h = hash_topic(e.topic.c_str());
+        if (!h) continue;
+        std::size_t idx = h & mask;
+        while (counts_[idx].hash != 0 && (counts_[idx].hash != h || counts_[idx].topic != e.topic)) {
+            idx = (idx + 1) & mask;
+        }
+        if (counts_[idx].hash == 0) {
+            counts_[idx].hash = h;
+            counts_[idx].topic = e.topic;
+        }
+        ++counts_[idx].total;
+        if (e.owner != internal_owner) ++counts_[idx].external;
+    }
+}
+
+const MessageBus::TopicSlot* MessageBus::find_slot(const char* topic) const {
+    if (counts_.empty()) return nullptr;
+    const std::uint32_t h = hash_topic(topic);
+    if (!h) return nullptr;
+    const std::size_t mask = counts_.size() - 1;
+    std::size_t idx = h & mask;
+    for (std::size_t probe = 0; probe < counts_.size(); ++probe) {
+        const TopicSlot& s = counts_[idx];
+        if (s.hash == 0) return nullptr;
+        if (s.hash == h && s.topic == topic) return &s;
+        idx = (idx + 1) & mask;
+    }
+    return nullptr;
+}
+
 Subscription MessageBus::subscribe(Owner owner, const char* topic, MessageCallback callback, void* user) {
     if (!owner || !valid_topic(topic) || !callback || !next_) return 0;
     entries_.push_back({owner, next_, topic, callback, user});
+    rebuild_counts();
     ++revision_;
     return next_++;
 }
@@ -75,6 +131,7 @@ bool MessageBus::unsubscribe(Owner owner, Subscription id) {
     auto it = std::find_if(entries_.begin(), entries_.end(), [=](const Entry& e) { return e.owner == owner && e.id == id; });
     if (it == entries_.end()) return false;
     entries_.erase(it);
+    rebuild_counts();
     ++revision_;
     return true;
 }
@@ -83,14 +140,21 @@ void MessageBus::remove_owner(Owner owner) {
     const std::size_t before = entries_.size();
     entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [=](const Entry& e) { return e.owner == owner; }),
                    entries_.end());
-    if (entries_.size() != before) ++revision_;
+    if (entries_.size() != before) {
+        rebuild_counts();
+        ++revision_;
+    }
 }
 
 bool MessageBus::publish(const char* topic, const void* payload, std::size_t size) {
     if (!valid_topic(topic) || (size && !payload) || depth_ >= max_publish_depth) return false;
+    const bool has_subscriber = find_slot(topic) != nullptr;
+    if (!has_subscriber && !tap_) return true;
     const std::string stable_topic(topic); // the caller's buffer may not outlive a callback
     std::vector<Subscription> snapshot;
-    for (const auto& e : entries_) if (e.topic == stable_topic) snapshot.push_back(e.id);
+    if (has_subscriber) {
+        for (const auto& e : entries_) if (e.topic == stable_topic) snapshot.push_back(e.id);
+    }
     struct DepthGuard { unsigned& v; explicit DepthGuard(unsigned& d) : v(d) { ++v; } ~DepthGuard() { --v; } } guard(depth_);
     struct TopicGuard {
         bool pushed = false;
@@ -115,13 +179,12 @@ bool MessageBus::publish(const char* topic, const void* payload, std::size_t siz
 }
 
 std::size_t MessageBus::subscriber_count(const char* topic) const {
-    if (!valid_topic(topic)) return 0;
-    return static_cast<std::size_t>(std::count_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.topic == topic; }));
+    const TopicSlot* s = find_slot(topic);
+    return s ? s->total : 0;
 }
 
 std::size_t MessageBus::external_subscriber_count(const char* topic) const {
-    if (!valid_topic(topic)) return 0;
-    return static_cast<std::size_t>(std::count_if(entries_.begin(), entries_.end(),
-                                                  [&](const Entry& e) { return e.owner != internal_owner && e.topic == topic; }));
+    const TopicSlot* s = find_slot(topic);
+    return s ? s->external : 0;
 }
 }

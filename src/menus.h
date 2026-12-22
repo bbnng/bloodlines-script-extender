@@ -34,6 +34,8 @@ const char* screen_name(const std::string& class_name);
 void* vgui_panels();
 MessageBus* menu_bus(); // the bus menu events go to (null until installed)
 unsigned open_screen_panel(const char* name);
+// 0.8: the panel object of the open screen called `name` (null if it is not open).
+void* open_screen_object(const char* name);
 std::vector<std::string> open_screen_names();
 bool on_menu_thread();
 // The main menu shown before BLSE watched screens (startup, engine restart) is listed open.
@@ -48,13 +50,20 @@ bool rtti_derives_from(const void* object, const char* type_name);
 // blse.menu_blocked (class, name) is published. A screen open already stays open. Several mods may
 // block the same screen; it opens again when none does. False for other names.
 bool blockable_screen(const char* name);
-// From the key hook: true (and blse.menu_blocked published) if the key, by its name or bound
-// command, opens a blocked screen.
-bool menu_key_blocked(const char* key_name, const char* binding);
+// From the key hook: true (and blse.menu_blocked published, if `announce`) if the key, by its name or
+// bound command, opens a blocked screen.
+bool menu_key_blocked(const char* key_name, const char* binding, bool announce = true);
 bool menu_block(Owner owner, const char* name, bool blocked);
 void menu_unblock_owner(Owner owner);
 std::vector<std::string> blocked_screens();
 // For tests: a fake VGUI_Panel003 and screen lookup instead of the game's (null restores them).
 void set_menu_test_panels(void* panels, unsigned (*screen)(const char* name), unsigned long main_thread);
+// 0.8: non-VGUI screens tracked alongside VGUI screens (such as "terminal", class "C_BaseTerminal"):
+// included in open_screen_names() and screen_open(), and published as blse.menu_opened / blse.menu_closed.
+// open_screen_panel() returns 0 for them (they have no VGUI panel tree). Main thread only.
+void set_virtual_screen_open(const char* cls, const char* name, bool open);
+
+// 0.8: process-split menu state & screen-block bridge (WORLD <-> SCREEN for Python).
+void init_menus_split();
 }
 #endif

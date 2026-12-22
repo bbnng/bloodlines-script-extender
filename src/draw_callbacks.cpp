@@ -115,7 +115,9 @@ void* raw_device() {
     return device;
 }
 
-void flush_game_drawing() {
+void (*internal_release_fn)() = nullptr;
+
+void flush_game_drawing_raw() {
     void* object = shaderapi;
     if (!object) return;
     __try {
@@ -157,6 +159,7 @@ void on_release() {
     if (lost) return;
     lost = true;
     log::write("draw callbacks: the Direct3D device is being reset (plugins release their resources)");
+    if (internal_release_fn) { try { internal_release_fn(); } catch (...) {} }
     notify(device_lost);
 }
 void on_restore() {
@@ -300,6 +303,10 @@ std::size_t device_callback_count() {
     return static_cast<std::size_t>(std::count_if(device_listeners.begin(), device_listeners.end(), [](const DeviceEntry& e) { return !e.dead; }));
 }
 bool draw_callbacks_active() { return !draws.empty(); }
+bool draw_callbacks_active_phase(int when) {
+    for (const auto& e : draws) if (!e.dead && e.when == when) return true;
+    return false;
+}
 
 void run_draw_callbacks(DrawFrame frame) {
     if (frame.when == draw_before_overlay) ++frames;
@@ -316,7 +323,7 @@ void run_draw_callbacks(DrawFrame frame) {
         const DrawEntry e = draws[i]; // a copy: a callback may add callbacks (the vector may move)
         if (e.dead || e.when != frame.when) continue;
         if (!device) { call_draw(e, frame); continue; }
-        if (!flushed) { flush_game_drawing(); describe_device(device); flushed = true; } // the game's pending quads first
+        if (!flushed) { flush_game_drawing_raw(); describe_device(device); flushed = true; } // the game's pending quads first
         Saved saved;
         if (!save_state(device, saved)) {
             if (!save_failure_logged) {
@@ -350,6 +357,7 @@ const char* d3d9_unavailable_reason() {
 bool d3d9_device_lost() { return lost; }
 
 void draw_callbacks_engine_restart() {
+    if (internal_release_fn) { try { internal_release_fn(); } catch (...) {} }
     watched = nullptr;
     watch_failed = nullptr;
     watch_reason = "the device is not watched yet";
@@ -358,6 +366,55 @@ void draw_callbacks_engine_restart() {
     lost = false;
     if (draw_callback_count() || device_callback_count()) watch_device();
 }
+
+void flush_game_drawing() { flush_game_drawing_raw(); }
+
+bool d3d9_save_state(void* device, D3D9SavedState& out) {
+    std::memset(&out, 0, sizeof(out));
+    if (!device) return false;
+    Saved s;
+    const bool ok = save_state(static_cast<IDirect3DDevice9*>(device), s);
+    out.block = s.block;
+    for (int i = 0; i < 4; ++i) out.targets[i] = s.targets[i];
+    out.depth = s.depth;
+    return ok;
+}
+
+void d3d9_restore_state(void* device, D3D9SavedState& in) {
+    if (!device) return;
+    Saved s;
+    s.block = static_cast<IDirect3DStateBlock9*>(in.block);
+    for (int i = 0; i < 4; ++i) s.targets[i] = static_cast<IDirect3DSurface9*>(in.targets[i]);
+    s.depth = static_cast<IDirect3DSurface9*>(in.depth);
+    restore_state(static_cast<IDirect3DDevice9*>(device), s);
+    std::memset(&in, 0, sizeof(in));
+}
+
+bool d3d9_save_hud_state(void* device, D3D9SavedState& out) {
+    std::memset(&out, 0, sizeof(out));
+    if (!device) return false;
+    auto* d = static_cast<IDirect3DDevice9*>(device);
+    IDirect3DStateBlock9* block = nullptr;
+    __try {
+        if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &block))) block = nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        block = nullptr;
+    }
+    out.block = block;
+    return block != nullptr;
+}
+
+void d3d9_restore_hud_state(void* device, D3D9SavedState& in) {
+    (void)device;
+    auto* block = static_cast<IDirect3DStateBlock9*>(in.block);
+    if (block) {
+        __try { block->Apply(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        __try { block->Release(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    std::memset(&in, 0, sizeof(in));
+}
+
+void set_internal_device_release(void (*fn)()) { internal_release_fn = fn; }
 
 bool device_plausible_for_tests(void* device) { return looks_like_device(device); }
 void simulate_device_release_for_tests() { on_release(); }

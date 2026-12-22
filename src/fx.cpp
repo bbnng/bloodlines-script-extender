@@ -9,6 +9,7 @@
 #include "game_events.h"
 #include "game_files.h"
 #include "gameplay_events.h"
+#include "inline_hook.h"
 #include "log.h"
 #include "models.h"
 #include "module_check.h"
@@ -98,12 +99,15 @@ unsigned char* unchecked = nullptr;
 //   game frees finished emitters itself, and the pool may hand the memory to a new one.
 //   0x10094EC0 C_BaseAnimating::LookupAttachment(name) (thiscall): the attachment index + 1, 0 none.
 constexpr std::uint32_t rva_create = 0xB47B0, rva_create_body = 0xB4820, rva_simulate = 0xAF150, rva_pool_alloc = 0xB3560,
+                        rva_pool_init = 0xB4560, rva_pool_term = 0xB4750, rva_pool_level_shutdown = 0xB4780,
+                        rva_env_alloc = 0xA1EB0, rva_env_ctor = 0xAE970, rva_env_deleting_dtor = 0xAEAC0, rva_env_init = 0xAF000, rva_env_term = 0xAF040,
                         rva_on_data_changed = 0xAED50, rva_lookup_attachment = 0x94EC0, rva_vtable = 0x22ED24, rva_vtable_net = 0x22EC94,
-                        rva_handle_getter = 0x9F060, rva_move = 0xAEC70, rva_list_pointer = 0x2B8E98, rva_list = 0x4A6DA8,
-                        rva_engine_client = 0x4A57D4, rva_particle_manager = 0x4A581C, rva_sweep = 0xB45D0;
+                        rva_handle_getter = 0x9F060, rva_move = 0xAEC70, rva_list_pointer = 0x2B8E98, rva_list_pointer_alt = 0x2B8E9C,
+                        rva_list = 0x4A6DA8, rva_engine_client = 0x4A57D4, rva_particle_manager = 0x4A581C, rva_sweep = 0xB45D0,
+                        rva_pool_array = 0x4A1D10, rva_pool_end = 0x4A1F10, rva_pool_flag = 0x4A1D08;
 constexpr std::size_t f_particle = 0x410, f_active = 0x418, f_attach_type = 0x420, f_rate = 0x428, f_red = 0x42C, f_mask = 0x438,
-                      f_size = 0x43C, f_rate_target = 0x450, f_emitter = 0x46C, f_handle = 0xE4;
-constexpr int pool_size = 128, slot_move = 122, slot_lookup_particle = 103, slot_destroy = 14, slot_data_changed = 7;
+                      f_size = 0x43C, f_rate_target = 0x450, f_emitter = 0x46C, f_handle = 0xE4, c_env_particle_size = 0x4C0;
+constexpr int slot_deleting_dtor = 8, slot_move = 122, slot_lookup_particle = 103, slot_destroy = 14, slot_data_changed = 7;
 // mov ecx,[engine client]; push esi; mov esi,[esp+8]; mov eax,[ecx]; push esi; call [eax+19Ch]; test eax,eax; jg
 const unsigned char code_create[] = {0x8B, 0x0D, 0, 0, 0, 0, 0x56, 0x8B, 0x74, 0x24, 0x08, 0x8B, 0x01, 0x56, 0xFF, 0x90, 0x9C, 0x01, 0x00, 0x00, 0x85, 0xC0, 0x7F, 0x2C};
 const unsigned char mask_create[] = {1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
@@ -129,74 +133,82 @@ const unsigned char code_move[] = {0x8B, 0x44, 0x24, 0x04, 0x8B, 0x10, 0x89, 0x9
 // engine.dll TParticleManager004 slot 14 Destroy(handle): mov eax,[esp+4]; sub esp,0A0h; test eax,eax
 const unsigned char code_destroy[] = {0x8B, 0x44, 0x24, 0x04, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x74};
 
+// Pool expansion verification patterns (client.dll VA base 0x10000000; every xref to 0x104A1D10):
+// 0x100B3560 +0x29: push 4C0h; call 0x100A1EB0; add esp,4; test eax,eax; jz +9; mov ecx,eax; call 0x100AE970
+const unsigned char code_pool_alloc_body[] = {0x68, 0xC0, 0x04, 0x00, 0x00, 0xE8, 0x1D, 0xE9, 0xFE, 0xFF, 0x83, 0xC4, 0x04,
+                                              0x85, 0xC0, 0x74, 0x09, 0x8B, 0xC8, 0xE8, 0xCF, 0xB3, 0xFF, 0xFF};
+// 0x100B3560 +0x47: mov [esi*4+pool],eax; call 0x100AF000; mov eax,[esi*4+pool]; pop esi; retn
+const unsigned char code_pool_alloc_tail[] = {0x89, 0x04, 0xB5, 0, 0, 0, 0, 0xE8, 0x4D, 0xBA, 0xFF, 0xFF,
+                                              0x8B, 0x04, 0xB5, 0, 0, 0, 0, 0x5E, 0xC3};
+const unsigned char mask_pool_alloc_tail[] = {1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1};
+// 0x100B4560 (24B): push edi; mov ecx,80h; xor eax,eax; mov edi,pool; rep stosd; mov byte [flag],1; pop edi; retn
+const unsigned char code_pool_init[] = {0x57, 0xB9, 0x80, 0x00, 0x00, 0x00, 0x33, 0xC0, 0xBF, 0, 0, 0, 0,
+                                        0xF3, 0xAB, 0xC6, 0x05, 0, 0, 0, 0, 0x01, 0x5F, 0xC3};
+const unsigned char mask_pool_init[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1};
+// 0x100B45D0 +0x13 (39B): test eax,eax; jnz +18h; call 0x100AF040; mov ecx,[esi]; test ecx,ecx; jz +7; mov eax,[ecx]; push 1; call [eax+20h]; mov [esi],0; add esi,4; cmp esi,pool_end; jl
+const unsigned char code_sweep_tail[] = {0x85, 0xC0, 0x75, 0x18, 0xE8, 0x54, 0xAA, 0xFF, 0xFF, 0x8B, 0x0E, 0x85, 0xC9, 0x74, 0x07,
+                                         0x8B, 0x01, 0x6A, 0x01, 0xFF, 0x50, 0x20, 0xC7, 0x06, 0x00, 0x00, 0x00, 0x00,
+                                         0x83, 0xC6, 0x04, 0x81, 0xFE, 0, 0, 0, 0, 0x7C, 0xCD};
+const unsigned char mask_sweep_tail[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                                         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                                         1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1};
+// 0x100B4750 (36B): clears pool[0..127], HUD target slot, and initialized flag
+const unsigned char code_pool_term[] = {0xB8, 0, 0, 0, 0, 0x33, 0xC9, 0x39, 0x08, 0x74, 0x02, 0x89, 0x08,
+                                        0x83, 0xC0, 0x04, 0x3D, 0, 0, 0, 0, 0x7C, 0xF0, 0x89, 0x0D, 0, 0, 0, 0,
+                                        0x88, 0x0D, 0, 0, 0, 0, 0xC3};
+const unsigned char mask_pool_term[] = {1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+                                        1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0,
+                                        1, 1, 0, 0, 0, 0, 1};
+// 0x100B4780 (37B): level shutdown clears pool[0..127] and HUD target slot
+const unsigned char code_pool_level_shutdown[] = {0xB8, 0, 0, 0, 0, 0x83, 0x38, 0x00, 0x74, 0x06,
+                                                  0xC7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC0, 0x04,
+                                                  0x3D, 0, 0, 0, 0, 0x7C, 0xEB, 0xC7, 0x05, 0, 0, 0, 0,
+                                                  0x00, 0x00, 0x00, 0x00, 0xC3};
+const unsigned char mask_pool_level_shutdown[] = {1, 0, 0, 0, 0, 1, 1, 1, 1, 1,
+                                                  1, 1, 1, 1, 1, 1, 1, 1, 1,
+                                                  1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0,
+                                                  1, 1, 1, 1, 1};
+// Callees of 0x100B3560 and 0x100B45D0:
+const unsigned char code_env_alloc[] = {0x8B, 0x44, 0x24, 0x04, 0x50, 0x6A, 0x01, 0xE8, 0, 0, 0, 0, 0x83, 0xC4, 0x08, 0xC3};
+const unsigned char mask_env_alloc[] = {1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1};
+const unsigned char code_env_ctor[] = {0x56, 0x57, 0x8B, 0xF1, 0xE8, 0, 0, 0, 0, 0x33, 0xFF,
+                                       0x89, 0xBE, 0x70, 0x04, 0x00, 0x00, 0x89, 0xBE, 0x74, 0x04, 0x00, 0x00};
+const unsigned char mask_env_ctor[] = {1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+const unsigned char code_env_init[] = {0x51, 0x56, 0x8B, 0xF1, 0x8B, 0x0D, 0, 0, 0, 0,
+                                       0x8D, 0x44, 0x24, 0x04, 0x56, 0x50, 0xE8, 0, 0, 0, 0};
+const unsigned char mask_env_init[] = {1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0};
+const unsigned char code_env_term[] = {0x56, 0x8B, 0xF1, 0x8B, 0x8E, 0xE4, 0x00, 0x00, 0x00,
+                                       0x83, 0xF9, 0xFF, 0x74, 0x28, 0x51, 0x8B, 0xC4, 0x89, 0x08};
+
 struct Client {
     HMODULE module = nullptr;      // the client.dll checked
     bool ok = false;
+    bool pool_expanded = false;
     const char* reason = "not checked yet";
     unsigned char* base = nullptr;
     void* create = nullptr;
     void* simulate = nullptr;
     void* lookup_attachment = nullptr;
+    void* env_alloc = nullptr;
+    void* env_ctor = nullptr;
+    void* env_init = nullptr;
+    void* env_term = nullptr;
     void** pool = nullptr;
     unsigned char* list = nullptr;
     void* const* engine_client = nullptr;   // where client.dll keeps its IVEngineClient*
     void* const* particle_manager = nullptr; // where client.dll keeps the TParticleManager004*
 } client;
 
-bool check_client() {
-    HMODULE m = GetModuleHandleW(L"client.dll");
-    if (!m) { client = Client(); client.reason = "client.dll is not loaded"; return false; }
-    if (m == client.module && client.ok) return true;
-    static const char* logged = nullptr;
-    client = Client();
-    client.module = m;
-    auto* b = reinterpret_cast<unsigned char*>(m);
-    client.base = b;
-    const char* why = nullptr;
-    if (!code_is(b + rva_create, code_create, mask_create, sizeof(code_create)) || operand(b + rva_create + 2) != reinterpret_cast<std::uintptr_t>(b + rva_engine_client))
-        why = "the particle creator differs";
-    else if (!code_is(b + rva_create_body, code_body, nullptr, sizeof(code_body)))
-        why = "the particle creator's body differs";
-    for (const Store& s : body_stores)
-        if (!why && !code_is(b + s.rva, s.bytes, nullptr, sizeof(s.bytes))) why = "the particle creator's fields differ";
-    if (!why && !code_is(b + rva_simulate, code_simulate, nullptr, sizeof(code_simulate))) why = "the particle simulate function differs";
-    if (!why && (!code_is(b + rva_pool_alloc, code_pool, mask_pool, sizeof(code_pool)) ||
-                 operand(b + rva_pool_alloc + 6) != reinterpret_cast<std::uintptr_t>(b + 0x4A1D10)))
-        why = "the client particle pool differs";
-    if (!why && (!code_is(b + rva_sweep, code_sweep, mask_sweep, sizeof(code_sweep)) || operand(b + rva_sweep + 3) != reinterpret_cast<std::uintptr_t>(b + 0x4A1D10)))
-        why = "the client particle sweep differs";
-    if (!why && !code_is(b + rva_on_data_changed, code_changed, nullptr, sizeof(code_changed))) why = "the particle's OnDataChanged differs";
-    if (!why && !code_is(b + rva_lookup_attachment, code_attachment, mask_attachment, sizeof(code_attachment))) why = "LookupAttachment differs";
-    if (!why && !code_is(b + rva_handle_getter, code_handle_getter, nullptr, sizeof(code_handle_getter))) why = "the entity handle getter differs";
-    if (!why && !code_is(b + rva_move, code_move, nullptr, sizeof(code_move))) why = "the particle's origin setter differs";
-    if (!why) {
-        // The vtables: primary slots 1 (handle) and 122 (origin), networkable slot 7 (OnDataChanged).
-        void* const* vt = reinterpret_cast<void* const*>(b + rva_vtable);
-        void* const* net = reinterpret_cast<void* const*>(b + rva_vtable_net);
-        if (original_ptr(vt + 1) != b + rva_handle_getter || original_ptr(vt + slot_move) != b + rva_move ||
-            original_ptr(net + slot_data_changed) != b + rva_on_data_changed)
-            why = "C_EnvParticle's tables differ";
-    }
-    if (!why && original_ptr(b + rva_list_pointer) != b + rva_list) why = "the client entity list differs";
-    if (why) {
-        client.reason = why;
-        log_once(logged, why, "fx: world and entity effects are unavailable: client.dll: %s (another build or mod)");
-        return false;
-    }
-    if (logged) log::write("fx: world and entity effects are available again (client.dll checked)");
-    logged = nullptr;
-    client.create = b + rva_create;
-    client.simulate = b + rva_simulate;
-    client.lookup_attachment = b + rva_lookup_attachment;
-    client.pool = reinterpret_cast<void**>(b + 0x4A1D10);
-    client.list = b + rva_list;
-    client.engine_client = reinterpret_cast<void* const*>(b + rva_engine_client);
-    client.particle_manager = reinterpret_cast<void* const*>(b + rva_particle_manager);
-    client.ok = true;
-    client.reason = "";
-    return true;
-}
+ClientParticlePool particle_pool;
+InlineHook hook_pool_alloc_obj, hook_pool_init_obj, hook_pool_sweep_obj, hook_pool_term_obj, hook_pool_level_shutdown_obj;
+bool pool_full_logged = false;
+const char* pool_fallback_logged = nullptr;
 
+void* read_pool_slot(void* const* p) { return read_ptr(p); }
+bool write_pool_slot(void** p, void* v) { return write_u32(p, static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(v))); }
+
+typedef void* (__cdecl* AllocFn)(std::size_t);
+typedef void* (__fastcall* CtorFn)(void*, void*);
 typedef void* (__cdecl* CreateFn)(const char*, const float*, const float*, void*, int, int, float, float, float);
 typedef void (__fastcall* ThisFn)(void*, void*);
 typedef void (__fastcall* ThisIntFn)(void*, void*, int);
@@ -204,6 +216,12 @@ typedef void (__fastcall* ThisPtrFn)(void*, void*, const void*);
 typedef int (__fastcall* LookupFn)(void*, void*, const char*);
 typedef const float* (__fastcall* VectorFn)(void*, void*);
 
+void* call_env_alloc(std::size_t bytes) {
+    __try { return reinterpret_cast<AllocFn>(client.env_alloc)(bytes); } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+void* call_env_ctor(void* mem) {
+    __try { return reinterpret_cast<CtorFn>(client.env_ctor)(mem, nullptr); } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
 void* call_create(const char* name, const float* origin, const float* angles, void* parent, int type, int point) {
     __try { return reinterpret_cast<CreateFn>(client.create)(name, origin, angles, parent, type, point, 1.0f, 1.0f, 1.0f); }
     __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
@@ -239,6 +257,235 @@ int call_virtual_lookup(void* self, int slot, const char* name) {
 }
 int call_lookup_attachment(void* entity, const char* name) {
     __try { return reinterpret_cast<LookupFn>(client.lookup_attachment)(entity, nullptr, name); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+// Expanded pool detours (client.dll 0xB3560 / 0xB4560 / 0xB45D0 / 0xB4750 / 0xB4780; all 0-arg __cdecl).
+void* __cdecl hook_pool_alloc() {
+    if (!client.ok || !client.pool_expanded) return nullptr;
+    const int slot = particle_pool.find_free_slot(read_pool_slot);
+    if (slot < 0) {
+        if (!pool_full_logged) {
+            pool_full_logged = true;
+            log::writef("fx: expanded client particle pool full (%d/%d slots used)", particle_pool.capacity(), particle_pool.capacity());
+        }
+        return nullptr;
+    }
+    void* mem = call_env_alloc(c_env_particle_size);
+    if (!mem) return nullptr;
+    void* obj = call_env_ctor(mem);
+    if (!obj) return nullptr;
+    if (!particle_pool.store_slot(slot, obj, write_pool_slot)) {
+        call_virtual_int(obj, slot_deleting_dtor, 1);
+        return nullptr;
+    }
+    call_this(client.env_init, obj);
+    return particle_pool.at(slot, read_pool_slot);
+}
+
+int __cdecl hook_pool_init() {
+    int result = 0;
+    if (auto orig = reinterpret_cast<int(__cdecl*)()>(hook_pool_init_obj.original())) result = orig();
+    particle_pool.reset_extra();
+    pool_full_logged = false;
+    return result;
+}
+
+int __cdecl hook_pool_sweep() {
+    int result = 0;
+    if (auto orig = reinterpret_cast<int(__cdecl*)()>(hook_pool_sweep_obj.original())) result = orig();
+    if (client.ok && client.pool_expanded) {
+        particle_pool.sweep_extra(
+            [](void* obj) {
+                std::uint32_t handle = 0;
+                return read_u32(static_cast<const unsigned char*>(obj) + f_emitter, handle) && handle == 0;
+            },
+            [](void*& slot_ref) {
+                void* obj = slot_ref;
+                if (!obj) return;
+                call_this(client.env_term, obj);
+                // Re-read slot_ref as vanilla 0x100B45EC re-reads [esi] before calling the deleting destructor.
+                if (void* cur = slot_ref) call_virtual_int(cur, slot_deleting_dtor, 1);
+                slot_ref = nullptr;
+            });
+    }
+    return result;
+}
+
+void* __cdecl hook_pool_term() {
+    void* result = nullptr;
+    if (auto orig = reinterpret_cast<void*(__cdecl*)()>(hook_pool_term_obj.original())) result = orig();
+    particle_pool.reset_extra();
+    pool_full_logged = false;
+    return result;
+}
+
+void* __cdecl hook_pool_level_shutdown() {
+    void* result = nullptr;
+    if (auto orig = reinterpret_cast<void*(__cdecl*)()>(hook_pool_level_shutdown_obj.original())) result = orig();
+    particle_pool.reset_extra();
+    pool_full_logged = false;
+    return result;
+}
+
+void uninstall_pool_expansion() {
+    hook_pool_alloc_obj.uninstall();
+    hook_pool_init_obj.uninstall();
+    hook_pool_sweep_obj.uninstall();
+    hook_pool_term_obj.uninstall();
+    hook_pool_level_shutdown_obj.uninstall();
+    particle_pool.detach();
+    pool_full_logged = false;
+}
+
+bool install_pool_expansion(unsigned char* b) {
+    const std::uintptr_t pool_va = reinterpret_cast<std::uintptr_t>(b + rva_pool_array);
+    const std::uintptr_t pool_end_va = reinterpret_cast<std::uintptr_t>(b + rva_pool_end);
+    const std::uintptr_t flag_va = reinterpret_cast<std::uintptr_t>(b + rva_pool_flag);
+    const std::uintptr_t list_ptr_alt_va = reinterpret_cast<std::uintptr_t>(b + rva_list_pointer_alt);
+    const char* why = nullptr;
+    if (!code_is(b + rva_pool_alloc + 0x29, code_pool_alloc_body, nullptr, sizeof(code_pool_alloc_body)) ||
+        !code_is(b + rva_pool_alloc + 0x47, code_pool_alloc_tail, mask_pool_alloc_tail, sizeof(code_pool_alloc_tail)) ||
+        operand(b + rva_pool_alloc + 0x4A) != pool_va || operand(b + rva_pool_alloc + 0x56) != pool_va)
+        why = "pool allocator body differs";
+    else if (!code_is(b + rva_pool_init, code_pool_init, mask_pool_init, sizeof(code_pool_init)) ||
+             operand(b + rva_pool_init + 9) != pool_va || operand(b + rva_pool_init + 17) != flag_va)
+        why = "pool init differs";
+    else if (!code_is(b + rva_sweep + 0x13, code_sweep_tail, mask_sweep_tail, sizeof(code_sweep_tail)) ||
+             operand(b + rva_sweep + 0x34) != pool_end_va)
+        why = "pool sweep tail differs";
+    else if (!code_is(b + rva_pool_term, code_pool_term, mask_pool_term, sizeof(code_pool_term)) ||
+             operand(b + rva_pool_term + 1) != pool_va || operand(b + rva_pool_term + 17) != pool_end_va ||
+             operand(b + rva_pool_term + 25) != pool_end_va || operand(b + rva_pool_term + 31) != flag_va)
+        why = "pool shutdown differs";
+    else if (!code_is(b + rva_pool_level_shutdown, code_pool_level_shutdown, mask_pool_level_shutdown, sizeof(code_pool_level_shutdown)) ||
+             operand(b + rva_pool_level_shutdown + 1) != pool_va || operand(b + rva_pool_level_shutdown + 20) != pool_end_va ||
+             operand(b + rva_pool_level_shutdown + 28) != pool_end_va)
+        why = "pool level shutdown differs";
+    else if (!code_is(b + rva_env_alloc, code_env_alloc, mask_env_alloc, sizeof(code_env_alloc)) ||
+             !code_is(b + rva_env_ctor, code_env_ctor, mask_env_ctor, sizeof(code_env_ctor)) ||
+             !code_is(b + rva_env_init, code_env_init, mask_env_init, sizeof(code_env_init)) ||
+             operand(b + rva_env_init + 6) != list_ptr_alt_va ||
+             !code_is(b + rva_env_term, code_env_term, nullptr, sizeof(code_env_term)) ||
+             original_ptr(reinterpret_cast<void* const*>(b + rva_vtable) + slot_deleting_dtor) != b + rva_env_deleting_dtor)
+        why = "C_EnvParticle helpers differ";
+
+    if (why) {
+        log_once(pool_fallback_logged, why, "fx: particle pool expansion unavailable (%s); falling back to vanilla 128-slot pool (64 BLSE limit)");
+        particle_pool.attach(client.pool, false);
+        return false;
+    }
+
+    const std::uint32_t pool_u32 = static_cast<std::uint32_t>(pool_va);
+    unsigned char exp_alloc[10] = {0x56, 0x33, 0xF6, 0x8B, 0x04, 0xB5, 0, 0, 0, 0};
+    std::memcpy(exp_alloc + 6, &pool_u32, 4);
+    const unsigned char exp_init[6] = {0x57, 0xB9, 0x80, 0x00, 0x00, 0x00};
+    unsigned char exp_sweep[7] = {0x51, 0x56, 0xBE, 0, 0, 0, 0};
+    std::memcpy(exp_sweep + 3, &pool_u32, 4);
+    unsigned char exp_term[7] = {0xB8, 0, 0, 0, 0, 0x33, 0xC9};
+    std::memcpy(exp_term + 1, &pool_u32, 4);
+    unsigned char exp_lshut[5] = {0xB8, 0, 0, 0, 0};
+    std::memcpy(exp_lshut + 1, &pool_u32, 4);
+
+    auto ok_res = [](HookResult r) { return r == HookResult::installed || r == HookResult::already_installed; };
+    const HookResult r_init = hook_pool_init_obj.install(b + rva_pool_init, exp_init, sizeof(exp_init), reinterpret_cast<void*>(hook_pool_init),
+                                                         internal_owner, "BLSE: client particle pool init");
+    const HookResult r_term = ok_res(r_init)
+                                  ? hook_pool_term_obj.install(b + rva_pool_term, exp_term, sizeof(exp_term), reinterpret_cast<void*>(hook_pool_term),
+                                                               internal_owner, "BLSE: client particle pool term")
+                                  : r_init;
+    const HookResult r_lshut = ok_res(r_term)
+                                   ? hook_pool_level_shutdown_obj.install(b + rva_pool_level_shutdown, exp_lshut, sizeof(exp_lshut),
+                                                                          reinterpret_cast<void*>(hook_pool_level_shutdown), internal_owner,
+                                                                          "BLSE: client particle pool level shutdown")
+                                   : r_term;
+    const HookResult r_sweep = ok_res(r_lshut)
+                                   ? hook_pool_sweep_obj.install(b + rva_sweep, exp_sweep, sizeof(exp_sweep), reinterpret_cast<void*>(hook_pool_sweep),
+                                                                 internal_owner, "BLSE: client particle pool sweep")
+                                   : r_lshut;
+    const HookResult r_alloc = ok_res(r_sweep)
+                                   ? hook_pool_alloc_obj.install(b + rva_pool_alloc, exp_alloc, sizeof(exp_alloc), reinterpret_cast<void*>(hook_pool_alloc),
+                                                                 internal_owner, "BLSE: client particle pool alloc")
+                                   : r_sweep;
+
+    if (!ok_res(r_alloc)) {
+        if (r_sweep == HookResult::installed) hook_pool_sweep_obj.uninstall();
+        if (r_lshut == HookResult::installed) hook_pool_level_shutdown_obj.uninstall();
+        if (r_term == HookResult::installed) hook_pool_term_obj.uninstall();
+        if (r_init == HookResult::installed) hook_pool_init_obj.uninstall();
+        const char* desc = describe(r_alloc);
+        log_once(pool_fallback_logged, desc, "fx: particle pool expansion hook failed (%s); falling back to vanilla 128-slot pool (64 BLSE limit)");
+        particle_pool.attach(client.pool, false);
+        return false;
+    }
+
+    pool_fallback_logged = nullptr;
+    pool_full_logged = false;
+    particle_pool.attach(client.pool, true);
+    if (r_alloc == HookResult::installed)
+        log::writef("fx: client.dll particle pool expanded from %d to %d slots (%d BLSE limit)",
+                    vanilla_fx_pool_size, expanded_fx_pool_size, max_fx_client);
+    return true;
+}
+
+bool check_client() {
+    HMODULE m = GetModuleHandleW(L"client.dll");
+    if (!m) { uninstall_pool_expansion(); client = Client(); client.reason = "client.dll is not loaded"; return false; }
+    if (m == client.module && client.ok && (!client.pool_expanded || hook_pool_alloc_obj.in_place())) return true;
+    static const char* logged = nullptr;
+    uninstall_pool_expansion();
+    client = Client();
+    client.module = m;
+    auto* b = reinterpret_cast<unsigned char*>(m);
+    client.base = b;
+    const char* why = nullptr;
+    if (!code_is(b + rva_create, code_create, mask_create, sizeof(code_create)) || operand(b + rva_create + 2) != reinterpret_cast<std::uintptr_t>(b + rva_engine_client))
+        why = "the particle creator differs";
+    else if (!code_is(b + rva_create_body, code_body, nullptr, sizeof(code_body)))
+        why = "the particle creator's body differs";
+    for (const Store& s : body_stores)
+        if (!why && !code_is(b + s.rva, s.bytes, nullptr, sizeof(s.bytes))) why = "the particle creator's fields differ";
+    if (!why && !code_is(b + rva_simulate, code_simulate, nullptr, sizeof(code_simulate))) why = "the particle simulate function differs";
+    if (!why && (!code_is(b + rva_pool_alloc, code_pool, mask_pool, sizeof(code_pool)) ||
+                 operand(b + rva_pool_alloc + 6) != reinterpret_cast<std::uintptr_t>(b + rva_pool_array)))
+        why = "the client particle pool differs";
+    if (!why && (!code_is(b + rva_sweep, code_sweep, mask_sweep, sizeof(code_sweep)) || operand(b + rva_sweep + 3) != reinterpret_cast<std::uintptr_t>(b + rva_pool_array)))
+        why = "the client particle sweep differs";
+    if (!why && !code_is(b + rva_on_data_changed, code_changed, nullptr, sizeof(code_changed))) why = "the particle's OnDataChanged differs";
+    if (!why && !code_is(b + rva_lookup_attachment, code_attachment, mask_attachment, sizeof(code_attachment))) why = "LookupAttachment differs";
+    if (!why && !code_is(b + rva_handle_getter, code_handle_getter, nullptr, sizeof(code_handle_getter))) why = "the entity handle getter differs";
+    if (!why && !code_is(b + rva_move, code_move, nullptr, sizeof(code_move))) why = "the particle's origin setter differs";
+    if (!why) {
+        // The vtables: primary slots 1 (handle) and 122 (origin), networkable slot 7 (OnDataChanged).
+        void* const* vt = reinterpret_cast<void* const*>(b + rva_vtable);
+        void* const* net = reinterpret_cast<void* const*>(b + rva_vtable_net);
+        if (original_ptr(vt + 1) != b + rva_handle_getter || original_ptr(vt + slot_move) != b + rva_move ||
+            original_ptr(net + slot_data_changed) != b + rva_on_data_changed)
+            why = "C_EnvParticle's tables differ";
+    }
+    if (!why && original_ptr(b + rva_list_pointer) != b + rva_list) why = "the client entity list differs";
+    if (why) {
+        client.reason = why;
+        particle_pool.detach();
+        log_once(logged, why, "fx: world and entity effects are unavailable: client.dll: %s (another build or mod)");
+        return false;
+    }
+    if (logged) log::write("fx: world and entity effects are available again (client.dll checked)");
+    logged = nullptr;
+    client.create = b + rva_create;
+    client.simulate = b + rva_simulate;
+    client.lookup_attachment = b + rva_lookup_attachment;
+    client.env_alloc = b + rva_env_alloc;
+    client.env_ctor = b + rva_env_ctor;
+    client.env_init = b + rva_env_init;
+    client.env_term = b + rva_env_term;
+    client.pool = reinterpret_cast<void**>(b + rva_pool_array);
+    client.list = b + rva_list;
+    client.engine_client = reinterpret_cast<void* const*>(b + rva_engine_client);
+    client.particle_manager = reinterpret_cast<void* const*>(b + rva_particle_manager);
+    client.ok = true;
+    client.reason = "";
+    client.pool_expanded = install_pool_expansion(b);
+    return true;
 }
 bool render_origin(void* entity, float (&out)[3]) {
     __try {
@@ -290,15 +537,14 @@ int client_bone_index(void* ce, const char* name) {
     return -1;
 }
 
-// True if `emitter` is still the emitter BLSE made (handle `handle`) and still in the pool.
-bool emitter_alive(void* emitter, std::uint32_t handle) {
+// True if `emitter` is still the emitter BLSE made (handle `handle`) and still in the pool (O(1) via pool_slot).
+bool emitter_alive(void* emitter, std::uint32_t handle, int pool_slot) {
     if (!client.ok || !emitter || client.module != GetModuleHandleW(L"client.dll")) return false;
     const int index = static_cast<int>(handle & 0x1FFF);
     std::uint32_t serial = 0;
     if (read_ptr(client.list + 12 * index + 4) != emitter || !read_u32(client.list + 12 * index + 8, serial) || serial != (handle >> 13))
         return false;
-    bool in_pool = false;
-    for (int i = 0; i < pool_size && !in_pool; ++i) in_pool = read_ptr(client.pool + i) == emitter;
+    const bool in_pool = particle_pool.contains(emitter, pool_slot, read_pool_slot);
     std::uint32_t engine_emitter = 0;
     return in_pool && read_u32(static_cast<unsigned char*>(emitter) + f_emitter, engine_emitter) && engine_emitter != 0;
 }
@@ -558,12 +804,16 @@ public:
             return false;
         return static_cast<std::int32_t>(health) <= 0 || life != 0;
     }
+    int max_client_effects() const override {
+        if (split_role() == split_world) return max_fx_client;
+        return check_client() ? particle_pool.max_blse_effects() : max_fx_client;
+    }
     bool alive(const FxRecord& r) override {
         if (r.place.kind == FxPlaceKind::screen) {
             const void* e = entity_from_handle(r.server_handle);
             return e && entity_named_ours(e, r.serial);
         }
-        if (!emitter_alive(r.emitter, r.client_handle)) return false;
+        if (!emitter_alive(r.emitter, r.client_handle, r.pool_slot)) return false;
         if (r.place.kind == FxPlaceKind::entity && r.place.attach == FxAttach::origin) {
             const bool split_client = r.resolved || (split_role() == split_screen && split_linked());
             const bool entity_ok = split_client ? (client_entity_at(r.client_index) != nullptr) : (entity_from_handle(r.server_handle) != nullptr);
@@ -582,7 +832,7 @@ public:
             fire_input(r.server_handle, now ? "Kill" : "TurnOff", nullptr, 0xFFFFFFFFu);
             return;
         }
-        if (!emitter_alive(r.emitter, r.client_handle)) return;
+        if (!emitter_alive(r.emitter, r.client_handle, r.pool_slot)) return;
         auto* e = static_cast<unsigned char*>(r.emitter);
         if (now) {
             std::uint32_t handle = 0;
@@ -601,7 +851,7 @@ public:
         call_virtual_int(e + 8, slot_data_changed, 1);
     }
     bool move(FxRecord& r) override {
-        if (!emitter_alive(r.emitter, r.client_handle)) return false;
+        if (!emitter_alive(r.emitter, r.client_handle, r.pool_slot)) return false;
         return call_virtual_ptr(r.emitter, slot_move, r.place.position) && call_virtual_ptr(r.emitter, slot_move + 1, r.place.angles);
     }
     void follow(FxRecord& r) override {
@@ -609,7 +859,7 @@ public:
         void* parent = split_client ? client_entity_at(r.client_index) : client_entity_for(r.server_handle);
         float at[3];
         if (!parent || !render_origin(parent, at)) return;
-        if (emitter_alive(r.emitter, r.client_handle)) call_virtual_ptr(r.emitter, slot_move, at);
+        if (emitter_alive(r.emitter, r.client_handle, r.pool_slot)) call_virtual_ptr(r.emitter, slot_move, at);
     }
     bool apply_options(FxRecord& r) override {
         if (r.place.kind == FxPlaceKind::screen) {
@@ -617,7 +867,7 @@ public:
             server_options(r.server_handle, r.options);
             return true;
         }
-        if (!emitter_alive(r.emitter, r.client_handle)) return false;
+        if (!emitter_alive(r.emitter, r.client_handle, r.pool_slot)) return false;
         client_options(r.emitter, r.options);
         return true;
     }
@@ -720,9 +970,9 @@ private:
             }
         }
         // BLSE's share of the game's pool (the game's own client effects keep the rest).
-        int used = 0;
-        for (int i = 0; i < pool_size; ++i) used += read_ptr(client.pool + i) ? 1 : 0;
-        if (used >= pool_size - 8) return fail(r, FxResult::full, "client.dll's particle pool is (almost) full");
+        const int used = particle_pool.used_count(read_pool_slot);
+        if (used >= particle_pool.capacity() - particle_pool.headroom())
+            return fail(r, FxResult::full, "client.dll's particle pool is (almost) full");
         void* e = call_create(r.definition.c_str(), origin, angles, parent, type, point);
         if (!e) return fail(r, FxResult::failed);
         std::uint32_t handle = 0;
@@ -732,7 +982,8 @@ private:
         call_this(client.simulate, e); // as the game does right after creating: makes the engine emitter
         r.emitter = e;
         r.client_handle = handle;
-        if (!emitter_alive(e, handle)) return fail(r, FxResult::failed, "the game did not start the emitter");
+        r.pool_slot = particle_pool.slot_of(e, read_pool_slot);
+        if (!emitter_alive(e, handle, r.pool_slot)) return fail(r, FxResult::failed, "the game did not start the emitter");
         return FxMake::made;
     }
 
@@ -1407,23 +1658,35 @@ void init_fx(MessageBus& bus, unsigned long thread, void (*log)(const char*)) {
 
 void fx_tick() {
     if (GetCurrentThreadId() != main_thread) return;
-    LARGE_INTEGER now, frequency;
-    QueryPerformanceCounter(&now);
-    QueryPerformanceFrequency(&frequency);
-    const float dt = frequency.QuadPart ? static_cast<float>(static_cast<double>(now.QuadPart - last_tick.QuadPart) / static_cast<double>(frequency.QuadPart)) : 0.0f;
-    last_tick = now;
-    // Also with no effects: the first frame of a level removes BLSE entities a save brought back.
-    if (manager && (manager->size() + manager->dying() || manager->level_start_pending())) manager->tick(dt);
-    if (split_role() == split_world && remote_fx.size()) tick_remote_fx(dt);
+    const bool need_manager = manager && (manager->size() + manager->dying() || manager->level_start_pending());
+    const bool need_remote = split_role() == split_world && remote_fx.size();
+    static bool was_idle = true;
+    if (need_manager || need_remote) {
+        static const LARGE_INTEGER frequency = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        const float dt = (!was_idle && frequency.QuadPart)
+            ? static_cast<float>(static_cast<double>(now.QuadPart - last_tick.QuadPart) / static_cast<double>(frequency.QuadPart))
+            : 0.0f;
+        last_tick = now;
+        was_idle = false;
+        // Also with no effects: the first frame of a level removes BLSE entities a save brought back.
+        if (need_manager) manager->tick(dt);
+        if (need_remote) tick_remote_fx(dt);
+    } else {
+        was_idle = true;
+    }
     screen_overlays_tick();
 }
 
 void fx_engine_restart() {
     // client.dll is loaded again at every engine restart (engine.dll and vampire.dll may be): checked
     // again at the next use. Emitters, entity numbers and Python's effects end.
+    uninstall_pool_expansion();
     client = Client();
     engine = Engine();
     server = Server();
+    pool_fallback_logged = nullptr;
     definition_files.clear();
     precache_asked.clear();
     if (split_role() == split_world) {

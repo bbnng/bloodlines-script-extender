@@ -48,6 +48,8 @@ MenuResult menu_set_image(const char* screen, const char* path, const char* imag
 MenuResult menu_press(const char* screen, const char* path);
 // Any panel (usually the screen, path ""): runs its OnCommand(command), the way its buttons do.
 MenuResult menu_command(const char* screen, const char* path, const char* command);
+// Any panel: the mouse came over it (entered) or left it, as the game's mouse handling tells it.
+MenuResult menu_hover(const char* screen, const char* path, bool entered);
 // Adds a label named `name` below the panel at `parent_path` (or updates the one this mod added
 // before). It lives as long as the screen does, or until removed.
 MenuResult menu_add_label(Owner owner, const char* screen, const char* parent_path, const char* name, const char* text,
@@ -81,6 +83,10 @@ MenuResult menu_set_colors(Owner owner, const char* screen, const char* path, co
 MenuResult menu_set_font(Owner owner, const char* screen, const char* path, const char* face, int size, int weight);
 // Whether the panel draws its outline (its border; a window's frame lines), b0.5.37.
 MenuResult menu_set_border(Owner owner, const char* screen, const char* path, bool visible);
+// Content alignment on a vgui2::Label / Button (0=nw, 1=n, 2=ne, 3=w, 4=center, 5=e, 6=sw, 7=s, 8=se).
+MenuResult menu_set_alignment(Owner owner, const char* screen, const char* path, int align);
+// CStudiomodelPanel horizontal camera projection center in normalized screen X (0..1).
+MenuResult menu_set_model_center_x(Owner owner, const char* screen, const char* path, float center_x_norm);
 // The game's own colors, font and outline again (not_found if the panel was not restyled).
 MenuResult menu_reset_style(Owner owner, const char* screen, const char* path);
 // A hint shown faintly while a text field this owner added is empty ("" none; up to 255 characters).
@@ -125,5 +131,24 @@ MenuResult menu_list_clear(Owner owner, const char* screen, const char* list_pat
 MenuResult menu_value(const char* screen, const char* path, std::string& out);
 MenuResult menu_set_value(const char* screen, const char* path, const char* value);
 MenuResult menu_set_items(Owner owner, const char* screen, const char* path, const std::vector<std::string>& items); // a drop-down's choices
+// 0.8: 1 if the open character creation sheet's Accept command will actually start the game
+// right now (all 7 point pools in CharEditStatsPanel are 0 and Name is non-empty and not "Unnamed").
+bool chargen_can_accept();
+// 0.8: VGUI input focus / capture state bitmask (BLSE_MENU_INPUT_TEXT_FOCUS | BLSE_MENU_INPUT_CAPTURE).
+int menu_input_flags();
+
+// 0.8: process-split menu/window bridge (WORLD <-> SCREEN for Python).
+struct PythonMenuBridgeScope {
+    PythonMenuBridgeScope();
+    ~PythonMenuBridgeScope();
+    PythonMenuBridgeScope(const PythonMenuBridgeScope&) = delete;
+    PythonMenuBridgeScope& operator=(const PythonMenuBridgeScope&) = delete;
+};
+void init_menu_contents_split();
+void menu_contents_bridge_sync_screen(const char* screen);
+void menu_contents_bridge_screen_closed(const char* screen);
+#ifdef BLSE_OFFLINE_TESTS
+std::size_t menu_contents_test_replay_size();
+#endif
 }
 #endif

@@ -43,6 +43,7 @@ void draw_remove_owner(Owner owner);
 std::size_t draw_callback_count();   // live ones, both kinds of draw callbacks
 std::size_t device_callback_count();
 bool draw_callbacks_active();         // any draw callback: the overlay hook asks this every frame
+bool draw_callbacks_active_phase(int when); // any live callback for a specific phase (before/after overlay)
 
 // Runs the draw callbacks for one phase. Called by the overlay's paint hook on the main thread;
 // `frame.device` is filled here. With a device: flushes the game's buffered drawing first, and saves
@@ -71,5 +72,20 @@ bool device_plausible_for_tests(void* device);
 // For tests: the release/restore functions as the material system would call them.
 void simulate_device_release_for_tests();
 void simulate_device_restore_for_tests();
+
+// Internal D3D9 helpers shared with the HUD overlay renderer (hud_d3d9.h).
+void flush_game_drawing();
+struct D3D9SavedState {
+    void* block;
+    void* targets[4];
+    void* depth;
+};
+bool d3d9_save_state(void* device, D3D9SavedState& saved);
+void d3d9_restore_state(void* device, D3D9SavedState& saved);
+// Lightweight save/restore for BLSE's own HUD pass, which never changes render targets or depth
+// stencil: saves/restores only the D3DSBT_ALL state block, avoiding per-frame SetRenderTarget flushes.
+bool d3d9_save_hud_state(void* device, D3D9SavedState& saved);
+void d3d9_restore_hud_state(void* device, D3D9SavedState& saved);
+void set_internal_device_release(void (*fn)());
 }
 #endif

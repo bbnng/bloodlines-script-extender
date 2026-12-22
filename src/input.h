@@ -36,12 +36,17 @@ public:
     void set(Owner owner, int key, bool blocked);
     void remove_owner(Owner owner);
     bool blocked(int key) const;
+    std::vector<int> keys_for(Owner owner) const;
     std::size_t size() const { return entries_.size(); }
 private:
     struct Entry { Owner owner; int key; };
     std::vector<Entry> entries_;
 };
 KeyBlocks& key_blocks();
+// 0.8: keys blocked only while an in-game computer terminal is open (separate from gameplay key_blocks).
+KeyBlocks& terminal_key_blocks();
+// 0.8: keys blocked only in menu context (separate from gameplay key_blocks; never console or text inputs).
+KeyBlocks& menu_key_blocks();
 
 // Mods that asked for cursor mode. It is on while any owner wants it. The pointer (0.7) is drawn
 // while any owner in cursor mode has not hidden it.
@@ -75,10 +80,12 @@ bool input_available();
 bool cursor_available();
 // 1 if the key is held (as the game saw it, including keys BLSE blocked), 0 if not, -1 if unavailable.
 int key_state(int key);
-// 0.7.2: mirrored key state maintained in the world process from forwarded key_down / key_up events.
+// 0.7.2: mirrored key and active control state maintained in the world process from forwarded events.
 void input_set_mirrored_key(int key, bool down);
+void input_set_mirrored_control(int key, const char* command);
 void input_clear_mirrored_keys();
 std::vector<int> input_held_keys();
+std::vector<std::pair<int, std::string>> input_active_controls();
 // The command bound to `key` ("" if none). False if unavailable.
 bool key_binding(int key, std::string& out);
 // The keys bound to exactly `command` (case-insensitive), in key-number order.
@@ -97,6 +104,10 @@ bool cursor_mode();
 bool set_cursor_pointer(Owner owner, bool shown);
 // True when the pointer should be drawn (cursor mode is on and some owner did not hide it).
 bool cursor_pointer_shown();
+// 0.8: sets (or clears when path is null/empty) a custom native hardware .cur pointer from a game/mod path.
+bool set_cursor_image(Owner owner, const char* path);
+// Parses a .cur file from bytes and creates a native Win32 HCURSOR for the target pixel size (helper for tests too).
+HCURSOR create_cursor_from_cur_bytes(const void* data, std::size_t size, int target_px);
 // True while a key whose press ran `command` (its binding, e.g. "+jump") is held (b0.5.26).
 bool control_active(const char* command);
 // True while the engine's game UI is up: the Esc menu and its dialogs, and loading screens
@@ -107,6 +118,12 @@ bool cursor_position(float& x, float& y);
 // Ends cursor mode for everyone (level shutdown, engine restart) and forgets an owner's blocks.
 void reset_cursor_mode();
 void remove_input_owner(Owner owner);
+
+// 0.8: process-split input/cursor/key-block bridge (WORLD <-> SCREEN for Python).
+void init_input_split();
+void input_bridge_block_key(int kind, int key, bool blocked); // kind: 0=gameplay, 1=terminal, 2=menu
+void input_bridge_clear_blocks(int kind);                    // kind: 0=gameplay+terminal, 1=all
+void input_bridge_sync_bindings();                           // SCREEN -> WORLD: send current keybindings snapshot
 // at an engine restart, before scripts run. client.dll is always loaded
 // again, so the client object behind cursor mode is forgotten (cursor mode off, checked again after
 // install_input). With `engine_reloaded` (the GOG Vampire.exe loads engine.dll again) every pointer
@@ -115,9 +132,37 @@ void remove_input_owner(Owner owner);
 // and simulated presses still pending (taps, held keys) are dropped: the new engine starts with all
 // keys up. Nothing is written to memory. Main thread.
 void input_engine_restart(bool engine_reloaded);
+// A window message of a mouse button: which one (0 left, 1 right, 2 middle, 3 and 4 the side buttons) and
+// whether it goes down. A double click's second press is a press too. False for other messages.
+bool mouse_button_message(unsigned message, std::uintptr_t wparam, int& button, bool& down);
+
+// Where the player left the pointer. While the game looks around with the mouse it keeps the pointer in the
+// middle of the window ("parked"); once the pointer is free again it goes back to its last place.
+struct PointerPlace {
+    bool parked = false, known = false;
+    long x = 0, y = 0; // in the window
+    // The game takes the mouse. `readable`: (px, py) is a place in the game window.
+    void park(bool readable, long px, long py) {
+        if (parked) return;
+        parked = true;
+        if (readable) { known = true; x = px; y = py; }
+    }
+    // The pointer is free. True with its place, inside a window of w x h, if it has to move there.
+    bool unpark(long w, long h, long& px, long& py) {
+        if (!parked) return false;
+        parked = false;
+        if (!known || w <= 0 || h <= 0) return false;
+        px = x < 0 ? 0 : x >= w ? w - 1 : x;
+        py = y < 0 ? 0 : y >= h ? h - 1 : y;
+        return true;
+    }
+};
+
 #ifdef BLSE_OFFLINE_TESTS
 // Tests: input bound to fake engine data, with `key_event` in place of the engine's Key_Event.
-void input_test_bind(volatile int* keydown, char** bindings, void (__cdecl* key_event)(int key, int down), DWORD main_thread);
+void input_test_bind(volatile int* keydown, char** bindings, void (__cdecl* key_event)(int key, int down), DWORD main_thread, MessageBus* bus = nullptr);
+void input_test_key_event(int key, int down);
+bool input_test_window_button(unsigned message, std::uintptr_t wparam, bool cursor); // what the game window's procedure does with it
 int input_test_pending(); // simulated taps and held keys waiting for their release
 #endif
 }

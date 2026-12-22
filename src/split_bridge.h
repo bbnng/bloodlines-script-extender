@@ -120,6 +120,7 @@ std::string split_owner_name(Owner owner);
 using LinkHandler = void (*)(LinkReader&);
 void split_bridge_on(const char* name, LinkHandler handler);
 bool split_bridge_send(const char* name, const LinkWriter& writer);
+bool split_bridge_send_raw(const char* name, const std::string& payload);
 void split_bridge_on_link(void (*up)(), void (*down)());
 void split_bridge_snapshot(void (*provider)());
 void split_bridge_on_drop(void (*drop)());
@@ -137,6 +138,7 @@ std::vector<std::string> split_compute_interest(const MessageBus& bus);
 bool split_wanted(const char* topic);
 void split_bridge_sync_interest();
 void split_bridge_request_key_mirror();
+void split_bridge_engine_restart();
 std::string split_prefix_world_lines(const std::string& text);
 std::vector<std::string> split_chunk_world_output(const std::string& text, std::size_t max_bytes = 60000);
 

@@ -54,5 +54,8 @@ bool button_sound_for(const ButtonPlaces& places, ButtonEvent kind, std::string&
 bool button_pattern_matches(const std::string& pattern, const std::string& path);
 // The index of the best rule in `rules` for this button and kind, -1 if none.
 int best_button_sound(const std::vector<ButtonSoundRule>& rules, const ButtonPlaces& places, ButtonEvent kind);
+
+// 0.8: process-split button sound bridge (WORLD -> SCREEN for Python).
+void init_menu_sounds_split();
 }
 #endif

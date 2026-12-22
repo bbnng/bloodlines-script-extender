@@ -191,6 +191,7 @@ private:
     struct Task { Session* session; BLSE_TaskFn fn; void* user; };
     std::mutex tasks_lock_;
     std::vector<Task> tasks_; // guarded by tasks_lock_
+    std::atomic<bool> has_tasks_{false};
     static int BLSE_CALL control_state(void*, const char*);
     // Hooks for plugins (b0.5.28).
     static int BLSE_CALL hook_function(void*, void*, const unsigned char*, size_t, void*, void**);
@@ -443,6 +444,55 @@ private:
     // Client-side bone callbacks (0.7.1; appearance.h)
     static int BLSE_CALL add_client_bone_callback(void*, BLSE_ClientBonesFn, void*);
     static int BLSE_CALL remove_client_bone_callback(void*, BLSE_ClientBonesFn, void*);
+    // Anti-aliased HUD circles and rings (hud_overlay.h)
+    static int BLSE_CALL hud_circle(void*, const char*, float, float, float, uint32_t, uint32_t);
+    static int BLSE_CALL hud_ring(void*, const char*, float, float, float, float, uint32_t, uint32_t, float, float);
+    // Interface building blocks (hud_overlay.h, hud_d3d9.h, input.h)
+    static int BLSE_CALL hud_z(void*, const char*, int);
+    static int BLSE_CALL hud_clip(void*, const char*, float, float, float, float);
+    static int BLSE_CALL hud_corner_radius(void*, const char*, float);
+    static int BLSE_CALL hud_gradient(void*, const char*, uint32_t, int);
+    static int BLSE_CALL hud_wrap(void*, const char*, float, float);
+    static int BLSE_CALL hud_measure_text(void*, const char*, int, const char*, int, int, float, float, float*, float*);
+    static int BLSE_CALL hud_sprite(void*, const char*, const char*, float, float, float, float, uint32_t);
+    static int BLSE_CALL hud_sprite_uv(void*, const char*, float, float, float, float);
+    static int BLSE_CALL hud_image_size(void*, const char*, int*, int*);
+    static int BLSE_CALL hud_cursor_pos(void*, float*, float*);
+    static int BLSE_CALL hide_game_hud_parts(void*, int);
+    static int BLSE_CALL weapon_selection(void*, BLSE_WeaponSelection*);
+    static int BLSE_CALL selected_discipline(void*, char*, size_t, int*);
+    static int BLSE_CALL player_stealth(void*, int*, int*, int*);
+    static int BLSE_CALL dialog_state(void*, BLSE_DialogState*);
+    static int BLSE_CALL dialog_pick(void*, int);
+    static int BLSE_CALL menu_backdrop(void*, const char*, const char*);
+    static int BLSE_CALL loading_progress(void*);
+    static int BLSE_CALL menu_hover(void*, const char*, const char*, int);
+    // In-game computer terminals (0.8; terminal.h)
+    static int BLSE_CALL terminal_state(void*, BLSE_TerminalState*);
+    static int BLSE_CALL terminal_set_input(void*, const char*, int);
+    static int BLSE_CALL terminal_screen(void*, char*, size_t, size_t*);
+    static int BLSE_CALL terminal_commands(void*, char*, size_t, size_t*);
+    static int BLSE_CALL terminal_block_key(void*, const char*, int);
+    static int BLSE_CALL menu_set_alignment(void*, const char*, const char*, int);
+    static int BLSE_CALL subtitle_state(void*, BLSE_SubtitleState*);
+    static int BLSE_CALL menu_set_model_center_x(void*, const char*, const char*, float);
+    static int BLSE_CALL transition_defer(void*, int);
+    static int BLSE_CALL transition_commit(void*);
+    static int BLSE_CALL game_hud_suppressed(void*);
+    static int BLSE_CALL chargen_can_accept(void*);
+    static int BLSE_CALL menu_input_flags(void*);
+    static int BLSE_CALL hud_cursor_image(void*, const char*);
+    static int BLSE_CALL player_name(void*, char*, size_t, size_t*);
+    static int BLSE_CALL sign_state(void*, BLSE_SignState*);
+    static int BLSE_CALL barter_state(void*, BLSE_BarterState*);
+    static int BLSE_CALL barter_action(void*, int, int);
+    static int BLSE_CALL hud_live_state(void*, BLSE_HudLiveState*);
+    static int BLSE_CALL fx_prop_highlight(void*, const BLSE_PropHighlight*);
+    static int BLSE_CALL menu_block_key(void*, const char*, int);
+    static int BLSE_CALL close_sign(void*);
+    static int BLSE_CALL set_inventory_cap(void*, int);
+    static int BLSE_CALL music_while_paused(void*, int);
+    static int BLSE_CALL weapon_ammo(void*, const char*, BLSE_WeaponAmmo*);
     struct NativeClientBone { BLSE_ClientBonesFn callback; void* user; Session* session; };
     static void run_client_bone(void* user, const ClientBones& bones);
     std::vector<std::unique_ptr<NativeClientBone>> client_bones_;

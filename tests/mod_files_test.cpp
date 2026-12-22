@@ -546,6 +546,13 @@ static void test_loader_b0548() {
           m.requires[0].name == "base_mod" && m.requires[0].min_version == "2.0" && m.requires[1].name == "other");
     CHECK(!parse_mod_manifest("[mod]\nversion = one\n", m, error) && !error.empty());
     CHECK(!parse_mod_manifest("[mod]\nrequires = bad name!\n", m, error));
+    CHECK(parse_mod_manifest("[mod]\nname = Default Split\n", m, error) && m.split_aware == SplitAware::auto_detect && m.split_aware_text.empty());
+    CHECK(parse_mod_manifest("[mod]\nsplit_aware = 1\n", m, error) && m.split_aware == SplitAware::both && m.split_aware_text == "both");
+    CHECK(parse_mod_manifest("[mod]\nsplit_aware = both\n", m, error) && m.split_aware == SplitAware::both && m.split_aware_text == "both");
+    CHECK(parse_mod_manifest("[mod]\nsplit_aware = 0\n", m, error) && m.split_aware == SplitAware::world_only && m.split_aware_text == "world");
+    CHECK(parse_mod_manifest("[mod]\nsplit_aware = world\n", m, error) && m.split_aware == SplitAware::world_only && m.split_aware_text == "world");
+    CHECK(parse_mod_manifest("[mod]\nsplit_aware = auto\n", m, error) && m.split_aware == SplitAware::auto_detect && m.split_aware_text.empty());
+    CHECK(!parse_mod_manifest("[mod]\nsplit_aware = maybe\n", m, error) && !error.empty());
 
     // Requirements: a missing, too old or off mod switches the mod needing it off (and so on).
     ModManifest base_m, needs_new_base, needs_blse, needs_missing, needs_needs_missing, plain;

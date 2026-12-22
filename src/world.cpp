@@ -163,7 +163,7 @@ int call_precache_folder(const char* dir, const char* ext) {
 }
 // A conversation given after the NPC spawned: its voice lines were never precached (the NPC does it
 // for the dialogname it has at spawn), and the server drops a sound that is not, so the lines stayed
-// silent (found 2026-11-17). Precached here as the NPC would; the game skips names it already has.
+// silent. Precached here as the NPC would; the game skips names it already has.
 void precache_voices(const char* dialogname) {
     const std::size_t n = std::strlen(dialogname);
     if (!precache_folder_ok || n < 5 || _stricmp(dialogname + n - 4, ".dlg") != 0) return;
@@ -191,15 +191,12 @@ bool in_hands(const void* owner, const void* item) {
     const std::uint32_t h = read_handle(owner, active_weapon);
     return h != no_entity && entity_from_handle(h) == item;
 }
-// The items of `cls` in the owner's inventory (BLSE's own read of its 224 slots).
-std::uint32_t slot_handle(const void* owner, int i) {
-    __try { return reinterpret_cast<const std::uint32_t*>(static_cast<const unsigned char*>(owner) + inventory_offset)[i]; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return no_entity; }
-}
+// The items of `cls` in the owner's inventory (supports both vanilla 224 and BLSE expanded slots).
 std::vector<const void*> items_of(const void* owner, const char* cls) {
     std::vector<const void*> out;
-    for (int i = 0; i < inventory_slots; ++i) {
-        const std::uint32_t h = slot_handle(owner, i);
+    std::vector<std::uint32_t> handles;
+    if (!read_inventory_handles(owner, handles)) return out;
+    for (std::uint32_t h : handles) {
         const void* item = h == no_entity ? nullptr : entity_from_handle(h);
         if (item && _stricmp(entity_classname(item).c_str(), cls) == 0) out.push_back(item);
     }

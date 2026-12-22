@@ -202,6 +202,18 @@ int menu_command(void *context, const char *screen, const char *path, const char
 - `menu_press` presses a button as a mouse click does: it does whatever the button does.
 - `menu_command` gives a panel (usually the screen, path `""`) a command, the way its buttons do (`Panel::OnCommand`). Source's standard dialogs take `"Close"` (Options, Load, Save, ...). Bloodlines' own screens (Esc menu, inventory, character) do not use commands: press their buttons instead.
 
+### menu_hover
+
+```c
+int menu_hover(void *context, const char *screen, const char *path, int entered);
+```
+
+(0.8)
+
+- Tells a panel that the mouse came over it (`entered` 1) or left it (0), as the game's own mouse handling does. Nothing moves: the panel only reacts as it would to the mouse.
+- Some of the game's controls act on hover, not only on clicks. On the character sheet a dot button (`v 3 charisma`) buys a point only after the mouse came over its row: a mod that presses the dots with `menu_press` calls `menu_hover` on the same button first.
+- Return 1, or 0 if the screen is not open or the path names no panel.
+
 ### menu_add_label, menu_add_button, menu_add_image, menu_remove
 
 ```c
@@ -424,7 +436,7 @@ Topic `BLSE_MSG_MENU_BLOCKED` (b0.5.46). The game tried to open a screen a mod b
 int hud_in_menus(void *context, const char *id, int on);
 ```
 
-`on` 1: your HUD element `id` (text, box, image, input, shape) is also drawn, and clickable, while game screens are open, the game's menu is up and in the main menu. 0 returns to the default (hidden under screens). Returns 1, or 0 if the element does not exist. (b0.5.46)
+`on` 1: your HUD element `id` (text, box, image, input, shape) is also drawn, and clickable, while game screens are open, the game's menu is up and in the main menu. (0.8) Clicks there and hover are reported as `BLSE_MSG_HUD_CLICK` / `BLSE_MSG_HUD_HOVER` like in cursor mode, but only for clicks that hit such an element; the game's own interface gets the click as well. 0 returns to the default (hidden under screens). Returns 1, or 0 if the element does not exist. (b0.5.46)
 
 ## Translated interface text
 
@@ -476,8 +488,8 @@ if (host->struct_size >= offsetof(BLSE_HostAPI, hud_font) + sizeof(host->hud_fon
 ### How the overlay works
 
 - **Elements.** Each element has an id you choose, 1-63 characters (no control characters), separate per plugin (your `"title"` and another plugin's `"title"` are different elements). Setting an id again updates the element in place and keeps its drawing place, even when its kind changes (`hud_set` on a box id turns it into text).
-- **Order.** Elements are drawn in the order they were first created: later ones are on top.
-- **Limits.** Up to 64 elements in all (every plugin and Python together); text up to 255 bytes (UTF-8); up to 32 different image materials at once.
+- **Order.** Elements are drawn by layer ([`hud_z`](#hud_z-hud_clip-hud_corner_radius-hud_gradient-hud_wrap), default 0; higher on top), and within a layer in the order they were first created: later ones are on top. Clicks go to the topmost.
+- **Limits.** Up to 1024 elements in all (every plugin and Python together; 64 before 0.8); text up to 4095 bytes (UTF-8; 255 before 0.8); up to 32 different image materials at once; 64 image files (sprites, 96 MB).
 - **When it shows.** While a level runs, in step with the game's own HUD: hidden under game screens, the Esc menu and loading screens (unless [`hud_in_menus`](#hud_in_menus)), faded in with the HUD after a loading screen. Not hidden by the console.
 - **Lifetime.** Elements are not saved; they stay until you remove them, also across loads and level changes. Your plugin's elements are removed when it is disabled.
 - **Position.** Fractions of the screen: `x`, `y` 0 to 1; widths and heights above 0 up to 1; shape points -1 to 2. Values outside make the call return 0. The screen is usually wider than tall: see [`screen_size`](#screen_size).
@@ -492,10 +504,10 @@ int hud_remove(void *context, const char *id);
 
 Shows or updates a text element. (b0.5.18)
 
-- `text`: UTF-8, up to 255 bytes (counted after a `$KEY` text is translated).
+- `text`: UTF-8, up to 4095 bytes (255 before 0.8; counted after a `$KEY` text is translated). A line break starts a new line (0.8).
 - `x`, `y`: where the text starts, as fractions of the screen; by default the top-left corner (see [`hud_align`, `hud_valign`](#hud_align-hud_valign-hud_size)). Updating the text keeps an element's alignment.
 - `color`: `0xRRGGBBAA`. `size`: the font height in pixels, 8 to 96.
-- Returns 1, or 0 if an argument is invalid, 64 elements exist, or the overlay is unavailable.
+- Returns 1, or 0 if an argument is invalid, 1024 elements exist, or the overlay is unavailable.
 - `hud_remove` removes any of your elements (text or another kind); returns 1 if it existed.
 
 ```c
@@ -602,25 +614,86 @@ Topics `BLSE_MSG_HUD_TEXT_CHANGED`, `BLSE_MSG_HUD_TEXT_SUBMIT`, `BLSE_MSG_HUD_TE
 
 Changing focus with `hud_focus` sends no events.
 
-### hud_line, hud_polygon, hud_rotate, hud_font
+### hud_line, hud_polygon, hud_circle, hud_ring, hud_rotate, hud_font
 
 ```c
 int hud_line(void *context, const char *id, float x0, float y0, float x1, float y1, uint32_t color, int width);
 int hud_polygon(void *context, const char *id, const float *xy, size_t count, uint32_t color, uint32_t border, int strip);
+int hud_circle(void *context, const char *id, float cx, float cy, float radius, uint32_t color, uint32_t border);
+int hud_ring(void *context, const char *id, float cx, float cy, float radius, float inner_radius, uint32_t color, uint32_t border, float start_angle, float end_angle);
 int hud_rotate(void *context, const char *id, float degrees);
 int hud_font(void *context, const char *id, const char *face, int weight, int flags);
 ```
 
-Shapes and fonts, drawn with the game's own surface functions: a wheel, a gauge, an arrow. (b0.5.49; check `BLSE_HOST_HAS(host, hud_font)`.) Points are fractions of the screen and may lie between -1 and 2, so a shape can reach past the screen's edges (it is clipped).
+Shapes and fonts, drawn anti-aliased on D3D9 (with VGUI fallback): a wheel, a gauge, an arrow. Points are fractions of the screen and may lie between -1 and 2, so a shape can reach past the screen's edges (it is clipped).
 
 - `hud_line`: a line from `(x0, y0)` to `(x1, y1)`, `width` 1 to 32 pixels.
 - `hud_polygon`: `xy` holds `count` points as x, y pairs (so `2 * count` floats).
   - `strip` 0: a filled **convex** polygon of 3 to 128 points. Concave shapes are drawn wrong (filled as a fan from the first point): split them.
   - `strip` 1: a strip of quads for rings, arcs and thick curves: an even count of 4 to 128 points taken in pairs, typically (outer, inner); points 0 1 3 2 make the first quad, 2 3 5 4 the next, ...
   - `color` fills it (alpha 0: no fill), `border` a 1-pixel outline (0: none).
-- `hud_rotate`: turns a box or image around its centre by `degrees`, clockwise (0 upright). Kept when the element is set again. Returns 0 for other kinds.
+- `hud_circle` (0.8): an anti-aliased circle centred at `(cx, cy)` with `radius` as a fraction of screen height (`0..2`, so circles stay round on any aspect ratio).
+- `hud_ring` (0.8): an anti-aliased ring or arc (`0 < inner_radius < radius <= 2`); `start_angle` and `end_angle` are in degrees (`0` = 12 o'clock, increasing clockwise; `0..360` draws a full closed ring; equal angles draw nothing).
+- `hud_rotate`: turns a box, image or sprite (0.8) around its centre by `degrees`, clockwise (0 upright). Kept when the element is set again. Returns 0 for other kinds.
 - `hud_font`: the font of a text element or input. `face`: a Windows font face or one the game installed (`NULL` or `""`: the default font, Tahoma 700); `weight` 100 to 900; `flags` any of `BLSE_FONT_ITALIC`, `BLSE_FONT_UNDERLINE`, `BLSE_FONT_STRIKEOUT` (inputs show italic only). The size stays the element's. Returns 0 if the element does not exist, is another kind or a value is invalid. Fonts are made once the game has drawn a frame (up to 64 combinations, shared with `menu_set_font`); until then the default font is used.
 - Clicks on shapes hit the shape itself (a line within a few pixels); `hud_size` gives a shape's bounding box.
+
+### hud_z, hud_clip, hud_corner_radius, hud_gradient, hud_wrap
+
+```c
+int hud_z(void *context, const char *id, int z);
+int hud_clip(void *context, const char *id, float x, float y, float w, float h);
+int hud_corner_radius(void *context, const char *id, float radius);
+int hud_gradient(void *context, const char *id, uint32_t color2, int direction);
+int hud_wrap(void *context, const char *id, float max_width, float line_spacing);
+```
+
+Layers, clipping and styles for a whole interface (0.8; check `BLSE_HOST_HAS(host, hud_cursor_pos)`). Each works on any of your elements and is kept when the element is set again. All return 1, or 0 if the element does not exist, is the wrong kind or a value is invalid.
+
+- `hud_z`: the layer, -10000 to 10000 (default 0). Higher layers are drawn on top and clicked first; within a layer, creation order. For tooltips, dropdowns and dialog boxes over panels.
+- `hud_clip`: only the part inside the rectangle (fractions of the screen; `x`, `y` -1 to 2, `w`, `h` up to 3) is drawn and clicked; `w` or `h` 0 removes it. For scrolling lists: clip each row to the list and rows scrolled out of it are neither drawn nor clicked (the click goes to what is below).
+- `hud_corner_radius`: rounded corners for a box or input, `radius` a fraction of screen height (0 to 0.5; 0 square), anti-aliased; clicks follow the rounded shape.
+- `hud_gradient`: a box's fill blends from its color to `color2`: `BLSE_GRADIENT_VERTICAL` (top to bottom), `BLSE_GRADIENT_HORIZONTAL` (left to right), `BLSE_GRADIENT_NONE` (one color again).
+- `hud_wrap`: a text element wraps at spaces to `max_width` (a fraction of the screen width; 0: only at line breaks); `line_spacing` 0.5 to 4 (0 is taken as 1). Each line is aligned as `hud_align` says; `hud_size` gives the whole block.
+
+Exact with Direct3D 9 (the normal case). Through the game's surface (no Direct3D 9): gradients use the first color, rounded boxes have no anti-aliasing, clipped upright boxes and images are cut, other clipped elements are skipped when wholly outside and drawn whole otherwise.
+
+### hud_measure_text
+
+```c
+int hud_measure_text(void *context, const char *text, int size, const char *face, int weight, int flags,
+                     float max_width, float line_spacing, float *w, float *h);
+```
+
+The size (fractions of the screen) `text` would take as a text element with that `size` (8 to 96), `face` (NULL or "": the default Tahoma bold), `weight` (0: the face's default; else 100 to 900), `BLSE_FONT_*` flags, wrapped as `hud_wrap` would (`max_width` 0 to 1, `line_spacing` 0 is taken as 1). Measured with the same character widths and line breaking the Direct3D 9 renderer draws with, so layouts made with it match. Returns 1, or 0 if a value is invalid or before the first drawn frame (the screen size is not known yet). (0.8)
+
+```c
+float w, h;
+if (host->hud_measure_text(host->context, "Ankaran Sarcophagus", 28, NULL, 0, 0, 0.0f, 1.0f, &w, &h))
+    host->hud_box(host->context, "title_bg", 0.5f - w / 2 - 0.01f, 0.1f, w + 0.02f, h, 0x000000A0u, 0);
+```
+
+### hud_sprite, hud_sprite_uv, hud_image_size
+
+```c
+int hud_sprite(void *context, const char *id, const char *path, float x, float y, float w, float h, uint32_t color);
+int hud_sprite_uv(void *context, const char *id, float u0, float v0, float u1, float v1);
+int hud_image_size(void *context, const char *path, int *w, int *h);
+```
+
+Image files drawn directly by Direct3D 9, no material needed. (0.8)
+
+- `hud_sprite`: `path` in the game's file system (mod folders first, then the game's folders and `.vpk` packs), relative, 1 to 259 characters of `A-Z a-z 0-9 _ / \ . -` and space, ending in `.png`, `.bmp`, `.jpg`, `.jpeg`, `.gif`, `.tif`, `.tiff` or `.tga`; at most 4096 x 4096 pixels. `color` tints it (`0xFFFFFFFF` unchanged). The file is read and made into a mipmapped texture at its first draw and kept (64 images or 96 MB; those not drawn for longest go first); a missing or broken file is logged once and not drawn. Without Direct3D 9 sprites are not drawn. `hud_rotate` turns them.
+- `hud_sprite_uv`: the part of the image drawn, `(u0, v0)` to `(u1, v1)` as fractions of the image (-4 to 4; `u1 < u0` mirrors): icon sheets, animation frames. Back to the whole image when the path changes.
+- `hud_image_size`: the file's size in pixels (the header is read once and remembered). 1, or 0 if it is missing or not an image. Main thread.
+
+### hud_cursor_pos
+
+```c
+int hud_cursor_pos(void *context, float *x, float *y);
+```
+
+The mouse in the game window as fractions (0 to 1), also outside cursor mode: dragging, hover effects. Returns 1, or 0 if there is no game window (or in the world process of the split). (0.8)
 
 ### screen_size
 
@@ -648,7 +721,178 @@ What hides: the health ankh, the blood bar, the stealth meter, the Disciplines, 
 
 To keep it hidden through level changes and loads (a "no HUD" option), call `hide_game_hud(ctx, 1)` again in your `BLSE_MSG_LEVEL_INIT` handler: it comes at every level change and every load.
 
+Hiding everything also stops the inventory, character sheet, quest log and weapon selection from drawing and hides the first-person hands and weapon. Use it for screens that take over (a lock screen, a cut scene), not for a HUD that stays up during play.
+
+### hide_game_hud_parts (0.8)
+
+```c
+int hide_game_hud_parts(void *context, int parts);
+```
+
+Hides only the HUD parts in `parts` (`BLSE_HUD_PART_*` flags OR'd together, listed in `blse_api.h` and in [the Python reference](../python/interface.md#hiding-only-some-parts-hud-replacements)) and leaves the inventory, menus, weapon selection and first-person hands working: for HUD replacements. `0` withdraws your request. Your plugin has one request: this call and `hide_game_hud` replace each other. A part stays hidden while any mod asks for it; if any mod asks for everything, everything hides. Same rules otherwise: a running level, the main thread, requests end with the plugin and at every level end. Returns 1, or 0 if refused (logged; also when `parts` names no known part). Check `BLSE_HOST_HAS(host, hide_game_hud_parts)` first.
+
+```c
+host->hide_game_hud_parts(host->context, BLSE_HUD_PART_HEALTH | BLSE_HUD_PART_BLOOD | BLSE_HUD_PART_AMMO);
+```
+
 Don't hide the HUD yourself (through `hidehud`, `cl_drawhud` or client.dll's HUD manager): two mods doing that each on their own bring it back while the other still needs it hidden.
+
+`BLSE_HUD_PART_WEAPON_LIST` (0.8) hides the weapon lists that F1, F2 and the mouse wheel open. The Discipline list still shows, and choosing a weapon keeps working. Draw your own list with `weapon_selection` (below).
+
+`BLSE_HUD_PART_DIALOG` hides the dialogue box. Since 0.8 the game only stops drawing it: the conversation goes on and keys 1 to 4 still pick replies. Draw your own box with `dialog_state` (below).
+
+Additional 0.8 HUD part flags: `BLSE_HUD_PART_SUBTITLES` (`0x800000`, ambient NPC subtitles; read with `subtitle_state`), `BLSE_HUD_PART_POPUP` (`0x1000000`, tutorial popups; read with `sign_state`), `BLSE_HUD_PART_QUEST_NOTICE` (`0x2000000`, InfoBar banners: Quest Log Updated, Quest Complete, Humanity Lost), `BLSE_HUD_PART_BARTER` (`0x4000000`, shop/loot `VBarterUI` + `VItemInfoUI` without breaking solo inventory; driven via `barter_state` / `barter_action`), `BLSE_HUD_PART_USE_LOOT` (`0x8000000`), `BLSE_HUD_PART_USE_TALK` (`0x10000000`), and `BLSE_HUD_PART_USE_GRAB` (`0x20000000`) for selective bottom-center `CHudUseIcon` suppression. Hiding `BLSE_HUD_PART_TARGET` (`0x8000`) also hides the third-person targeting reticle and legacy sprite crosshair.
+
+### weapon_selection, selected_discipline (0.8)
+
+```c
+typedef struct BLSE_WeaponSelection {
+    uint32_t struct_size;   /* set to sizeof(BLSE_WeaponSelection) before calling */
+    int32_t open;           /* 1 while the list is up */
+    int32_t category;       /* 0 Disciplines, 1 melee (F1), 2 ranged (F2), 3 thrown, 4 armor, 7 maintenance */
+    int32_t index;          /* the highlighted row of the Discipline list (category 0) */
+    int32_t item_count;     /* how many names are in items */
+    int32_t highlighted;    /* which entry of items the game has highlighted, -1 none */
+    char items[8][64];      /* the weapons' classnames, top to bottom (categories 1-6) */
+    char active[64];        /* the weapon in the player's hands ("" none) */
+    int32_t clip;           /* its rounds in the clip (-1: it uses no ammunition) */
+    int32_t clip_size;      /* how many rounds the clip holds (-1: no ammunition) */
+    int32_t reserve;        /* rounds carried besides the clip (-1: no ammunition) */
+} BLSE_WeaponSelection;
+
+int weapon_selection(void *context, BLSE_WeaponSelection *out);
+int selected_discipline(void *context, char *name, size_t capacity, int *level);
+```
+
+For a HUD that draws its own weapon list and Discipline icon. `weapon_selection` fills `out` with what the game's weapon selection list shows. `highlighted` is the weapon the player gets when the list closes. `active`, `clip`, `clip_size` and `reserve` tell you the weapon in the player's hands and its ammunition (the game's own HUD shows them as "5/6" and "24"), so a HUD replacement can draw them without the game's. The category keeps its value after the list closes. `selected_discipline` copies the name of the Discipline the player has selected (the one the cast key uses) into `name`: its stats.txt name in lower case, such as `"celerity"`, or `""` when none is selected. It also sets `*level` to the level chosen for it (`level` may be NULL).
+
+Both need the main thread and a running level, and work in the game window's process only (not the world process of the split). Call them every frame while drawing. They return 1, or 0 when the information is not available (also with an unknown client.dll, which is logged once). Check `BLSE_HOST_HAS(host, weapon_selection)` first.
+
+```c
+BLSE_WeaponSelection ws = {sizeof(ws)};
+if (host->weapon_selection(host->context, &ws) && ws.open) {
+    for (int i = 0; i < ws.item_count; ++i)
+        draw_weapon_row(ws.items[i], i == ws.highlighted);
+}
+char disc[64];
+int level = 0;
+if (host->selected_discipline(host->context, disc, sizeof(disc), &level) && disc[0])
+    draw_discipline_icon(disc, level);
+```
+
+### weapon_ammo (0.8)
+
+```c
+typedef struct BLSE_WeaponAmmo {
+    uint32_t struct_size;   /* set to sizeof(BLSE_WeaponAmmo) before calling */
+    int32_t clip;           /* rounds loaded in the weapon (-1: it uses no ammunition) */
+    int32_t clip_size;      /* how many rounds fit in it (-1: no ammunition) */
+    int32_t reserve;        /* rounds carried besides those (-1: no ammunition) */
+} BLSE_WeaponAmmo;
+
+int weapon_ammo(void *context, const char *classname, BLSE_WeaponAmmo *out);
+```
+
+Tells you the ammunition of any weapon the player carries, also while it is holstered (`weapon_selection` only knows the weapon in hand). For inventory screens. `classname` is the item's name, such as `"item_w_thirtyeight"`. In this game ammunition is not an item: the player only has a number of rounds for each kind of weapon, which is why the inventory's item list has none.
+
+Main thread, a running level, the game window's process only. Returns 1, or 0 when the player does not carry the weapon or the information is not available.
+
+```c
+BLSE_WeaponAmmo ammo = {sizeof(ammo)};
+if (host->weapon_ammo(host->context, "item_w_thirtyeight", &ammo) && ammo.clip >= 0)
+    printf("%d / %d", ammo.clip, ammo.reserve);   /* 6 / 24 */
+```
+
+### dialog_state, dialog_pick (0.8)
+
+```c
+typedef struct BLSE_DialogState {
+    uint32_t struct_size;     /* set to sizeof(BLSE_DialogState) before calling */
+    int32_t active;           /* 1 during a conversation */
+    int32_t replies_shown;    /* 1 while the replies are up; 0 after the player picked one */
+    int32_t picked_shown;     /* 1 while the game shows the picked reply (the NPC answers) */
+    int32_t history_shown;    /* 1 while the conversation history is open (mouse wheel) */
+    int32_t malkavian;        /* 1 when the game shows the replies in its Malkavian font */
+    int32_t reply_count;      /* how many replies (0-4) */
+    int32_t reply_kind[4];    /* BLSE_DIALOG_REPLY_*: what each reply uses */
+    int32_t reply_level[4];   /* the level each reply needs (the game's dots), 0 none */
+    int32_t picked;           /* the picked reply's index while picked_shown, else -1 */
+    int32_t picked_kind, picked_level;
+    uint32_t serial;          /* changes whenever any text or flag does */
+    char npc_text[2048];      /* what the NPC is saying */
+    char replies[4][1024];    /* the replies, top to bottom */
+    char picked_text[1024];   /* the picked reply */
+} BLSE_DialogState;
+
+int dialog_state(void *context, BLSE_DialogState *out);
+int dialog_pick(void *context, int index);
+```
+
+For a HUD that draws its own dialogue box (hide the game's with `BLSE_HUD_PART_DIALOG`). `dialog_state` fills `out` with what the game's box shows. The texts are UTF-8. A reply's kind is one of `BLSE_DIALOG_REPLY_NORMAL`, `_PERSUASION`, `_INTIMIDATION`, `_SEDUCTION`, `_DOMINATE`, `_DEMENTATION`, `_PRESENCE` (Unofficial Patch / Brujah / Toreador) and `_SKILL` (another skill check). Its level is the level of the skill the reply needs, which the game shows as dots before the text. A reply that ends the conversation without words reads `"...."`. Use `serial` to notice a new line and start an animation.
+
+`dialog_pick` picks reply `index` (0 is the first), as keys 1 to 4 do. While the picked reply is shown, it skips the rest of the NPC's line instead. Like the keys, a pick within half a second of the last one does nothing.
+
+Both need the main thread and a running level, and work in the game window's process only (not the world process of the split). They return 1, or 0 when the information is not available (also with an unknown client.dll, which is logged once) or, for `dialog_pick`, when no conversation runs. Check `BLSE_HOST_HAS(host, dialog_state)` first.
+
+```c
+BLSE_DialogState* ds = calloc(1, sizeof(*ds));   /* about 7 KB: keep it off small stacks */
+ds->struct_size = sizeof(*ds);
+if (host->dialog_state(host->context, ds) && ds->active) {
+    draw_npc_line(ds->npc_text);
+    if (ds->replies_shown)
+        for (int i = 0; i < ds->reply_count; ++i)
+            draw_reply(i + 1, ds->replies[i], ds->reply_kind[i], ds->reply_level[i]);
+}
+/* on a click on reply i: host->dialog_pick(host->context, i); */
+```
+
+### menu_backdrop, loading_progress, blse.ui_frame (0.8)
+
+```c
+int menu_backdrop(void *context, const char *screen, const char *image);
+int loading_progress(void *context);
+```
+
+For a mod that restyles the main menu or the loading screens.
+
+`menu_backdrop` shows a picture instead of what the game draws behind a screen. `screen` is `"game_menu"` (the main menu and the Esc menu: the picture replaces the 3D scene and the title; passing `"transparent"` hides the menu picture and 3D smoke so the live 3D world renders behind the pause menu), `"character"` / `"character_creation"` (the character sheet, also while a character is made, and the creation questionnaire; the screen's own panels stay on top, hide its background pictures with `menu_set_visible`) or `"loading"` (the loading screen: the picture covers the tip's background image and the game's loading bar). `image` is an image file in your mod, as for `hud_sprite`: `"materials/mymod/menu.jpg"` (PNG, JPG, ...). The picture fills the screen and keeps its shape (the edges that do not fit are cut off). `NULL` or `""` takes your picture away again. If several mods set one, the last one wins; when it goes, the one before it comes back. Your pictures go when your plugin is unloaded. Returns 1, or 0 for an unknown screen (refused in `BLSE_SPLIT_WORLD`).
+
+- The buttons of the menu and the loading tip's text are not part of the picture: they stay. Hide them with `menu_set_visible` if you draw your own. The loading tip can still be read from the `TxtHelp` panel with `menu_panels`: the game keeps setting it.
+- Set a new loading picture in `blse.menu_opened` for `loading` to show a different one at each load.
+- Dialogs opened from the menu (Options, Load, ...) are drawn over the picture.
+
+`loading_progress` returns how far the game has loaded, in percent (what the game's loading bar shows), 0 when nothing loads, or -1 while the loading screen is fading out after a load or with an `engine.dll` BLSE does not know.
+
+Topic `BLSE_MSG_UI_FRAME` (`"blse.ui_frame"`) is published once each time the screen is drawn, also at the main menu and while a level loads, when `blse.game_frame` does not come. Payload: one byte, `'1'` while a level runs, else `'0'`. Draw a menu or a loading screen with the HUD overlay from here; set `in_menus` on your elements so they show over the game's screens.
+
+```c
+host->menu_backdrop(host->context, "game_menu", "materials/mymod/menu.jpg");
+host->menu_backdrop(host->context, "loading", "materials/mymod/loading.jpg");
+/* in blse.ui_frame while loading: */
+int percent = host->loading_progress(host->context);
+```
+
+### player_stealth (0.8)
+
+```c
+int player_stealth(void *context, int *level, int *meter, int *crouched);
+```
+
+For a HUD that draws its own stealth indicator. It tells you, at the moment you call it:
+
+- `level`: 0 when nobody has noticed the player, 1 when someone has noticed them, 2 when they have been detected.
+- `meter`: from 0 to 100, how close the player is to being noticed. It is the same value the game's own stealth meter shows, and it changes all the time.
+- `crouched`: 1 while the player is crouched, 0 while they stand.
+
+You can pass NULL for any value you do not need. The `blse.stealth_changed` message only arrives when the level changes; call this function every frame when you need the meter or the stance.
+
+It needs the main thread and a running level, and it works in the process that runs the game world. Without the split that is the only process; in Memory Limit Expansion's split it is the world process, so send the values to the game window's process yourself (for example with `split_send`). It returns 1, or 0 when the values are not available. Check `BLSE_HOST_HAS(host, player_stealth)` first.
+
+```c
+int level = 0, meter = 0, crouched = 0;
+if (BLSE_HOST_HAS(host, player_stealth) && host->player_stealth(host->context, &level, &meter, &crouched))
+    update_stealth_eye(crouched, level, meter);
+```
 
 ### set_chargen_clan_rule, add_chargen_clan_filter
 
@@ -678,6 +922,70 @@ static void BLSE_CALL no_malkavians(BLSE_ChargenClan *c, void *user) {
 }
 host->add_chargen_clan_filter(host->context, no_malkavians, NULL);
 ```
+
+## Computer terminals (0.8)
+
+In-game computers and keypads (`C_BaseTerminal`) are 3D world entities rendered to a procedural monitor texture rather than VGUI panels. They appear as `"terminal"` in `open_menus`, `BLSE_MSG_MENU_OPENED` and `BLSE_MSG_MENU_CLOSED` (`menu_panels` returns 0 for `"terminal"`). Check `BLSE_HOST_HAS(host, terminal_block_key)` before calling these.
+
+```c
+int terminal_state(void *context, BLSE_TerminalState *out);
+int terminal_set_input(void *context, const char *text, int caret);
+int terminal_screen(void *context, char *buffer, size_t capacity, size_t *size);
+int terminal_commands(void *context, char *buffer, size_t capacity, size_t *size);
+int terminal_block_key(void *context, const char *key, int blocked);
+```
+
+- `terminal_state`: set `out->struct_size = sizeof(BLSE_TerminalState)` before calling. Returns 1 when available (even when `out->open == 0`), 0 on unknown build, wrong process or fault. Fields: `open`, `awaiting_input`, `columns`, `rows`, `cursor_col`, `cursor_row`, `prompt_col`, `caret`, `max_input`, `hack_flags`, `allow_dir_keys`, `input` (UTF-8), `mode` (`""`, `"menu"`, `"subdir"`, `"email_list"`, `"email_read"`, `"password"`, `"hacking"`, `"continue"`, `"keypad"`), `subdir`, `entity_handle`, `entity_name`.
+- `terminal_set_input`: replaces the active terminal's input line with `text` (UTF-8, safely clamped to `max_input`, control characters stripped, digits enforced when `hack_flags & 2`), places the caret at `caret` (`< 0` places it at the end), redraws the prompt row and marks the monitor dirty. Returns 1 or 0.
+- `terminal_screen`: copies visible screen rows separated by `'\n'` (UTF-8, trailing spaces trimmed; [output buffer rules](getting-started.md#output-buffers-buffer-capacity-size)). Returns 1 while a terminal is open, else 0.
+- `terminal_commands`: copies the commands currently accepted by the open terminal as `'\x1e'`-separated records of `command\x1fkind\x1flabel` (`kind`: `"builtin"`, `"subdir"`, `"function"`, `"email"`; never exposes passwords). Returns 1 while open, else 0.
+- `terminal_block_key`: blocks `key` only while a computer terminal is open (`BLSE_MSG_KEY_DOWN` / `BLSE_MSG_KEY_UP` still fire with context `"menu"`). Does not affect gameplay, the console, the Esc menu, or focused HUD inputs. Unblocked when the plugin unloads or is disabled.
+
+In split mode, `terminal_state`, `terminal_set_input`, `terminal_screen` and `terminal_block_key` are window-only (refused in `BLSE_SPLIT_WORLD`), while server-side terminal metadata (`mode`, `subdir`, `entity_handle`, `entity_name`, `terminal_commands`) is automatically mirrored from `BLSE_SPLIT_WORLD` to `BLSE_SPLIT_SCREEN`.
+
+## Additional UI replacement helpers (0.8)
+
+Check `BLSE_HOST_HAS(host, <field>)` before calling any of these (all are main-thread only; window/client queries are refused in `BLSE_SPLIT_WORLD` unless noted):
+
+```c
+int menu_set_alignment(void *context, const char *screen, const char *path, int align);
+int menu_set_model_center_x(void *context, const char *screen, const char *path, float center_x_norm);
+int menu_block_key(void *context, const char *key, int blocked);
+int menu_input_flags(void *context);
+int chargen_can_accept(void *context);
+int hud_cursor_image(void *context, const char *path);
+int game_hud_suppressed(void *context);
+int transition_defer(void *context, int enabled);
+int transition_commit(void *context);
+int player_name(void *context, char *buffer, size_t capacity, size_t *size);
+int subtitle_state(void *context, BLSE_SubtitleState *out);
+int sign_state(void *context, BLSE_SignState *out);
+int barter_state(void *context, BLSE_BarterState *out);
+int barter_action(void *context, int action, int entity_index);
+int close_sign(void *context);
+int set_inventory_cap(void *context, int slots_per_section);
+int music_while_paused(void *context, int on);
+int hud_live_state(void *context, BLSE_HudLiveState *out);
+```
+
+- `menu_set_alignment`: sets VGUI `Label`/`Button` content alignment (`0=nw .. 4=center .. 8=se`) and clears legacy dotted button focus boxes (saved and restored on reset/unload). Also `menu_set_colors(ctx, screen, "__title", &fg, NULL)` sets a `vgui2::Frame`'s title bar text colour.
+- `menu_set_model_center_x`: projects a `CStudiomodelPanel` 3D character model to normalized screen X (`0..1`).
+- `menu_block_key`: blocks `key` only in `"menu"` context (`BLSE_MSG_KEY_DOWN`/`UP` still fire with context `"menu"`); does not affect gameplay, the console, or focused HUD inputs. Cleared on plugin unload/crash.
+- `menu_input_flags`: returns a bitmask (`BLSE_MENU_INPUT_TEXT_FOCUS = 1`, `BLSE_MENU_INPUT_CAPTURE = 2`) while a VGUI menu has text entry focus or key-binding capture active.
+- `chargen_can_accept`: returns 1 when the open character creation sheet satisfies all point-pool and name requirements to start the game.
+- `hud_cursor_image`: loads a Windows `.cur` file from a game/mod path (`NULL` or `""` restores the system arrow) as the native hardware cursor in menus and cursor mode. Restored on plugin unload/crash.
+- `game_hud_suppressed`: non-zero bitmask while the game suppresses the HUD (`1` camera override/cutscene, `2` `HIDEHUD_ALL`, `4` cinematic bars, `8` `v_hidevgui`).
+- `transition_defer` / `transition_commit` & `BLSE_MSG_TRANSITION_REQUEST`: defers `Load Game` (`"load_game"`) and `ChangeLevel` (`"changelevel\0<map>\0<landmark>"`) up to 2.5 s so a UI plugin can fade out before calling `transition_commit()`. Released immediately if the plugin unloads or crashes.
+- `player_name`: copies the live player character name (`CPlayerState::netname`, UTF-8) into `buffer` (single-player / world process).
+- `subtitle_state`: reads up to 6 active ambient NPC subtitle lines (`CHudChatLine`) with fade alpha and RGB; pair with `BLSE_HUD_PART_SUBTITLES`.
+- `sign_state`: reads the active `CSignUI` tutorial popup or readable sign text, background path and fade alpha; pair with `BLSE_HUD_PART_POPUP`.
+- `barter_state` / `barter_action`: reads active Shop, Loot, or Hover-Loot (`BLSE_BARTER_MODE_*`) inventories and dispatches `BLSE_BARTER_ACTION_*` (`CLOSE`, `BUY`, `SELL`, `TAKE`, `GIVE`, `USE`); pair with `BLSE_HUD_PART_BARTER`.
+- `close_sign`: closes the open sign, note or tutorial popup the way the game does it (the game is unpaused and the player stops "using" the note). Useful to let Esc close a note before it opens the pause menu. Returns 1 if one was open and is closed.
+- `set_inventory_cap`: gives every character room for more items: 256 slots in each of the 7 inventory sections instead of the game's own (7 or 24 for the player, 32 for everybody else). Call it with `256` in `blse_plugin_load`, before a level runs: the game sends item slots to its window in a format that cannot change during a level. Returns the number of slots now active (1792, or 224 when nothing changed), or 0 when it will be applied later (called before the game's DLLs are ready) or is not available. Call it with `32` to only ask.
+  **Saved games:** they work both ways. Saves made without the expansion load normally with it, and while the game writes a save BLSE puts the items in the slots the game itself uses, so a save made *with* it also loads after the mod is removed. Only items beyond the game's own room for a section may not show up then; they are still in the save.
+- `music_while_paused`: normally all sounds except the menus' own stop while the Esc menu, a note or the console pauses the game. Call it with `1` and the music (the sound files in `sound/music/`: area themes, combat music, club music) keeps playing there. Everything else still stops: steps, voices, traffic. Call it with `0` to turn it off again; BLSE also does that when your plugin is unloaded. If several mods ask for it, it stays on until none does. Returns 1, or 0 when it is not available.
+- `hud_live_state`: reads the active crosshair interactable (`use_target`, `use_icon`), live feeding progress (`feeding_active`, `is_feeding`, `feeding_ratio`, `feeding_blood`, `feeding_max`), and aiming-down-sights state (`aiming_sights`: vanilla scope zoom `m_iFOV < 55` or compatible ADS mod such as `vtmb-ironsights.vtm`).
+- **Console overhaul bridge (bus topics):** a UI plugin can enable custom console capture by publishing `"1"`/`"0"` to `"console_ui.overhaul"` (owner-tracked; vanilla console is restored automatically on plugin unload/crash), report open state on `"console_ui.state"`, replay buffered lines via `"console_ui.sync"`, run commands via `"console_ui.exec"`, and request CVar/command completions via `"console_ui.complete_req"`. BLSE publishes `"blse.console.line"`, `"blse.console.clear"`, `"blse.console.toggle"`, `"blse.console.key"`, `"blse.console.char"`, and `"blse.console.complete_res"`.
 
 ## Split mode (0.7.2)
 

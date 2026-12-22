@@ -4,6 +4,7 @@
 #include "mod_files.h"
 #include "python_module.h"
 #include "script_loader.h"
+#include "split_link.h"
 #include <windows.h>
 #include <cstdlib>
 #include <cstring>
@@ -209,11 +210,38 @@ void install_mod_files_python(const py::Api& a, void (*logf)(const char*)) {
 }
 
 void run_mod_scripts(const py::Api& a, void (*logf)(const char*)) {
-    for (const auto& dir : mod_script_dirs()) {
-        const ScriptRun r = run_scripts(a, dir, logf);
+    const bool screen_proc = split_role() == split_screen;
+    for (const auto& entry : mod_script_dir_entries()) {
+        ScriptSplitPolicy policy = ScriptSplitPolicy::run_all;
+        const char* split_note = nullptr;
+        if (screen_proc) {
+            if (entry.split_aware == SplitAware::both) {
+                policy = ScriptSplitPolicy::run_all;
+                split_note = "split_aware = both";
+            } else if (entry.split_aware == SplitAware::world_only) {
+                policy = ScriptSplitPolicy::skip_all;
+                split_note = "split_aware = world";
+            } else if (directory_has_split_aware_script(entry.dir)) {
+                policy = ScriptSplitPolicy::run_all;
+                split_note = "split-aware script detected";
+            } else {
+                policy = ScriptSplitPolicy::skip_all;
+                split_note = "runs in the world process; set split_aware = 1 in mod.ini to run in both";
+            }
+        }
+        const ScriptRun r = run_scripts(a, entry.dir, logf, policy);
         if (logf && (r.run || r.failed || r.skipped)) {
-            char line[600];
-            sprintf_s(line, "mods: %.400ls: %u script(s) run, %u failed, %u skipped", dir.c_str(), r.run, r.failed, r.skipped);
+            char line[680];
+            if (policy == ScriptSplitPolicy::skip_all) {
+                sprintf_s(line, "mods: %.80s: %u script(s) skipped in the game window's process (%s)",
+                          entry.mod.c_str(), r.skipped, split_note ? split_note : "");
+            } else if (split_note) {
+                sprintf_s(line, "mods: %.400ls: %u script(s) run, %u failed, %u skipped (%s)",
+                          entry.dir.c_str(), r.run, r.failed, r.skipped, split_note);
+            } else {
+                sprintf_s(line, "mods: %.400ls: %u script(s) run, %u failed, %u skipped",
+                          entry.dir.c_str(), r.run, r.failed, r.skipped);
+            }
             logf(line);
         }
     }

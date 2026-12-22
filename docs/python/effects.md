@@ -28,7 +28,7 @@ blse.add_command('burn', burn, 'burn: sets the target on fire')
 - **The game's precache table holds 256 definitions** and the game stops (Host_Error) when a level adds one too many. BLSE never fills the last 16 places: when the table is that full, `fx_start` returns `0` and `blse.log` says so.
 - **Main thread only**, like all `blse` functions. Effects need a running level; screen effects and overlays may be started before (they show once a level runs).
 - **Unavailable on a game build BLSE does not recognize.** Then `blse.fx_available()` is `0`, `blse.fx_status()` says why, and nothing is drawn. The rest of BLSE keeps working.
-- **Limits**: 64 world and entity effects and 16 screen effects in all (every mod together), 16 screen overlays.
+- **Limits**: 512 world and entity effects (BLSE expands `client.dll`'s 128-slot particle pool to 640 total slots, leaving 128 slots of headroom for the game's own client effects; falls back to 64 on builds where pool expansion cannot install), 16 screen effects in all (every mod together), and 16 screen overlays.
 
 | Place | Example | Drawn | Level change | Load | Saved |
 |---|---|---|---|---|---|

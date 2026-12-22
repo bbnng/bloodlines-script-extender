@@ -72,5 +72,7 @@ struct NpcCombat {
     std::string npc_class, npc_name, target_class, target_name;
 };
 std::vector<NpcCombat> combat_npcs();
+// Asked for the combat state within the last 5 seconds (tick counts): the watch goes on without a subscriber.
+bool combat_query_recent(std::uint32_t now, std::uint32_t asked);
 }
 #endif

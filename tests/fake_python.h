@@ -262,6 +262,11 @@ inline Object* __cdecl BuildValue(const char* format, ...) {
         const char* b = va_arg(ap, const char*);
         result = tuple({str(a), str(b)});
     }
+    else if (!std::strcmp(format, "(ii)")) {
+        const int a = va_arg(ap, int);
+        const int b = va_arg(ap, int);
+        result = tuple({integer(a), integer(b)});
+    }
     else if (!std::strcmp(format, "(dd)")) {
         const double a = va_arg(ap, double);
         const double b = va_arg(ap, double);

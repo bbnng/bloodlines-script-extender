@@ -68,7 +68,7 @@ const BuildProfile known_profiles[] = {
      {exe_hash, engine_hash, python_hash, h("c546f4de2003624d72f54d03805e0dbe1d8157231adcc62368ff53fe6e48a76f")},
      {{}, engine_layout, python_layout, vampire_layout},
      {{}, engine_blocks, python_blocks, vampire_blocks}},
-    // Unofficial Patch 12.0 (2026-11-12): the same vampire.dll with 10 bytes changed, a jump at
+    // Unofficial Patch 12.0: the same vampire.dll with 10 bytes changed, a jump at
     // 0x1f463c and the file name "stats.txt" in .data at 0x571ee8 (now "nul"), neither used by BLSE.
     {analyzed_id,
      {exe_hash, engine_hash, python_hash, h("996e024577290cf0c91d74fcccd144089f1db2a1f8ef207844d1fa078939c3c8")},

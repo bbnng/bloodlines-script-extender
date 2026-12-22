@@ -29,8 +29,8 @@ blse.add_command('drink', drink, 'drink: use a blood pack')
 - **`show_text` and `hud_cursor` need a running level** (else `RuntimeError`). HUD elements can be set at any time; they are drawn while a level is shown (and, with `hud_in_menus`, also over menus, see [Screens and windows](screens.md)).
 - **HUD elements are not saved** and stay across loads and level changes until removed. Python's elements are removed when Python starts again with the engine: set them again when your script runs.
 - **Positions and sizes are fractions of the screen**, from 0 to 1: `(0, 0)` is the top left corner, `(1, 1)` the bottom right, `0.5` the middle. Font sizes are in pixels.
-- **Use ids of your own** (`'mymod_packs'`): all Python scripts share the same ids, and at most 64 elements exist at once (every mod and plugin together).
-- **Bad arguments raise `ValueError`** (an id that is too long, a position outside 0..1, a bad colour); a full overlay (64 elements) raises `RuntimeError`.
+- **Use ids of your own** (`'mymod_packs'`): all Python scripts share the same ids, and at most 1024 elements exist at once (every mod and plugin together; 64 before 0.8).
+- **Bad arguments raise `ValueError`** (an id that is too long, a position outside 0..1, a bad colour); a full overlay (1024 elements) raises `RuntimeError`.
 
 ## Words used on this page
 
@@ -95,6 +95,132 @@ hidden = blse.hide_game_hud()  # 1 if some mod has it hidden
 - **When requests end by themselves:** at every level end (also loading a save) and when Python starts again. Ask again in the new level if you still need it.
 - Returns `1`, or `0` if refused (logged): outside a running level, or not on the game's thread.
 - If a future game update moves the HUD's code, only the subtitles hide, and the log says so.
+- **Only for screens that take over:** hiding everything also stops the inventory (`I`), the character sheet (`C`), the quest log (`L`) and the weapon selection (`F1`–`F4`) from drawing, and hides the first-person hands and weapon. That is fine for a lock screen or a cut scene, but not for a HUD that replaces the game's during play. Use the parts form below for that.
+
+### Hiding only some parts (HUD replacements)
+
+(0.8) Give a second number, a mask of the parts to hide. Only those parts hide; the inventory, menus, weapon selection and first-person hands keep working.
+
+```python
+HEALTH, BLOOD, STEALTH, DISCIPLINE, AMMO = 0x1, 0x4, 0x8, 0x20, 0x2000
+blse.hide_game_hud(1, HEALTH | BLOOD | STEALTH | DISCIPLINE | AMMO)   # my mod draws these itself
+blse.hide_game_hud(0)                                                 # let go (full or parts)
+```
+
+| Part | Number | Part | Number |
+|---|---|---|---|
+| Health ankh | `0x1` | Use icon | `0x400` |
+| Equipped weapon picture | `0x2` | Info texts | `0x800` |
+| Blood pool | `0x4` | Lockpicking / hacking progress bar | `0x1000` |
+| Stealth meter | `0x8` | Ammunition counter | `0x2000` |
+| Money | `0x10` | Carried-object hand icon | `0x4000` |
+| Selected Discipline | `0x20` | Target name / health | `0x8000` |
+| Area icon | `0x40` | Quest timers | `0x10000` |
+| Feeding bar | `0x80` | Info bar notices | `0x20000` |
+| Dialogue box | `0x100` | Readable signs | `0x40000` |
+| Frenzy bar | `0x200` | Boss health bar | `0x100000` |
+| | | End credits | `0x200000` |
+| | | Weapon selection lists (0.8) | `0x400000` |
+| | | Ambient NPC subtitles (0.8) | `0x800000` |
+| | | Tutorial popups (0.8) | `0x1000000` |
+| | | Quest / Humanity InfoBar notices (0.8) | `0x2000000` |
+| | | Shop/Loot barter UI (0.8) | `0x4000000` |
+| | | Use icon: lootable containers (0.8) | `0x8000000` |
+| | | Use icon: talkable NPCs (0.8) | `0x10000000` |
+| | | Use icon: physics grab props (0.8) | `0x20000000` |
+
+- Your mod has one request: a newer call replaces it, full or parts. A part stays hidden while any mod asks for it, and if any mod asks for everything, everything hides.
+- Hiding the dialogue box (`0x100`) only stops the game from drawing it (0.8). The conversation goes on as usual and keys 1 to 4 still pick replies, but the player can't read anything, so only hide it if you draw the box yourself with `blse.dialog_state()` (below).
+- An unknown number is an error (`ValueError`).
+- The weapon selection lists (`0x400000`) are the lists F1, F2 and the mouse wheel open. Only the weapon lists hide: the Discipline list still shows. Choosing a weapon keeps working as usual; draw your own list with what `blse.weapon_selection()` tells you (below).
+
+### The weapon selection list and the selected Discipline
+
+(0.8) For a HUD that draws its own weapon list and Discipline icon. Call these every frame while drawing.
+
+**`blse.weapon_selection()`** tells you what the game's weapon selection list shows. It returns a dict, or `None` when no level is running:
+
+| Key | What it means |
+|---|---|
+| `open` | `1` while the list is up, `0` when it is closed |
+| `category` | which list: `0` Disciplines, `1` melee (F1), `2` ranged (F2), `3` thrown, `4` armor, `7` maintenance. It keeps its value after the list closes |
+| `items` | the classnames of the weapons in the list, top to bottom (only for categories 1 to 6), e.g. `['item_w_knife', 'item_w_katana']` |
+| `highlighted` | which entry of `items` the game has highlighted (0 is the first), `-1` if none. That is the weapon the player gets when the list closes |
+| `index` | in the Discipline list (category 0): the highlighted row |
+| `active` | the weapon in the player's hands, e.g. `'item_w_thirtyeight'` (`''` if none) |
+| `clip` | rounds in its clip, `-1` if it uses no ammunition (fists, melee weapons) |
+| `clip_size` | how many rounds its clip holds, `-1` if it uses no ammunition |
+| `reserve` | rounds carried for it besides the clip, `-1` if it uses no ammunition |
+
+**`blse.selected_discipline()`** tells you which Discipline the player has selected, the one the cast key uses. It returns `(name, level)`, for example `('celerity', 3)`. The name is the one in stats.txt, in lower case, and it is `''` when none is selected. It returns `None` when no level is running.
+
+```python
+import blse
+
+WEAPON_LIST = 0x400000
+
+def on_level(topic, data):
+    blse.hide_game_hud(1, WEAPON_LIST)   # my mod draws the weapon list itself
+
+def on_frame(topic, data):
+    ws = blse.weapon_selection()
+    if ws and ws['open'] and ws['items']:
+        for row in range(len(ws['items'])):
+            classname = ws['items'][row]
+            selected = row == ws['highlighted']
+            # ... draw an icon for classname, brighter if selected ...
+    disc = blse.selected_discipline()
+    if disc and disc[0]:
+        name, level = disc
+        # ... draw the icon for name ...
+
+blse.subscribe('blse.level_init', on_level)
+blse.subscribe('blse.game_frame', on_frame)
+```
+
+### The dialogue box
+
+(0.8) For a mod that draws its own dialogue box. Hide the game's with `blse.hide_game_hud(1, 0x100)`, then call these every frame while drawing.
+
+**`blse.dialog_state()`** tells you what the game's dialogue box shows. It returns a dict, or `None` when no level is running:
+
+| Key | What it means |
+|---|---|
+| `active` | `1` during a conversation, `0` otherwise |
+| `npc_text` | what the NPC is saying now |
+| `replies` | the player's replies, top to bottom: a list of `(text, kind, level)`. `kind` says what the reply uses: `0` nothing special, `1` Persuasion, `2` Intimidation, `3` Seduction, `4` Dominate, `5` Dementation, `6` another skill check, `7` Presence. The game colours those replies. `level` is the level the reply needs (the game shows it as dots before the text), `0` if none. A reply that ends the conversation without words reads `'....'` |
+| `replies_shown` | `1` while the player can see the replies, `0` after they picked one |
+| `picked_shown` | `1` while the game shows the reply the player picked, as the NPC answers |
+| `picked`, `picked_text`, `picked_kind`, `picked_level` | that reply: its number in the list (0 is the first; `-1` when none is shown), text, kind and level |
+| `history_shown` | `1` while the player has the conversation history open (mouse wheel) |
+| `malkavian` | `1` when the player is a Malkavian (the game shows their replies in a special font) |
+| `serial` | a number that changes whenever any of the texts change: compare it with the last one to start an animation |
+
+The texts are UTF-8.
+
+**`blse.dialog_pick(index)`** picks a reply, as keys 1 to 4 do: `0` is the first reply. While the picked reply is shown, it skips the rest of the NPC's line instead. Like the keys, a pick within half a second of the last one does nothing. It returns `1`, or `0` when no conversation is running.
+
+```python
+import blse
+
+DIALOGUE_BOX = 0x100
+
+def on_level(topic, data):
+    blse.hide_game_hud(1, DIALOGUE_BOX)   # my mod draws the dialogue box itself
+
+def on_frame(topic, data):
+    d = blse.dialog_state()
+    if not d or not d['active']:
+        return
+    # ... draw d['npc_text'] ...
+    if d['replies_shown']:
+        for number in range(len(d['replies'])):
+            text, kind, level = d['replies'][number]
+            pass  # ... draw "%d. %s" % (number + 1, text), coloured by kind ...
+
+blse.subscribe('blse.level_init', on_level)
+blse.subscribe('blse.game_frame', on_frame)
+```
 
 ```python
 def open_lock_screen():
@@ -119,6 +245,35 @@ if my_settings_say_no_hud():
     blse.hide_game_hud(1)             # the level already running when the script starts
 ```
 
+### The main menu and loading screens (0.8)
+
+**`blse.menu_backdrop(screen, image)`** shows a picture instead of what the game draws behind a screen. `screen` is `'game_menu'` (the main menu and the Esc menu: the picture replaces the 3D scene and the title; passing `'transparent'` hides the menu picture and 3D smoke so the live 3D world shows behind the pause menu), `'character'` / `'character_creation'` (the character sheet, also while a character is made, and the creation questionnaire; the screen's own panels stay on top, hide its background pictures with `menu_set_visible`) or `'loading'` (the loading screen: the picture covers the tip's background and the game's loading bar). `image` is an image file in your mod, for example `'materials/mymod/menu.jpg'` (PNG, JPG, ...). The picture fills the screen and keeps its shape. `''` takes your picture away again. If several mods set one, the last one wins. It returns `1`, or `0` for an unknown screen.
+
+The menu's buttons and the loading tip's text stay on top of the picture. Hide them with `blse.menu_set_visible` if you draw your own (the tip can still be read from the `TxtHelp` panel with `blse.menu_panels`). Set a new loading picture when `blse.menu_opened` reports `loading` to show a different one at each load.
+
+**`blse.loading_progress()`** returns how far the game has loaded, in percent, `0` when nothing loads, or `-1` while the loading screen is fading out after a load or with an `engine.dll` BLSE does not know.
+
+The event **`blse.ui_frame`** comes each time the screen is drawn, also at the main menu and while a level loads (when `blse.game_frame` does not come). Its data is `'1'` while a level runs, else `'0'`.
+
+```python
+import blse
+
+blse.menu_backdrop('game_menu', 'materials/mymod/menu.jpg')
+
+def on_open(topic, data):
+    cls, name = data.split('\0')
+    if name == 'loading':
+        blse.menu_backdrop('loading', 'materials/mymod/loading.jpg')
+
+def on_ui_frame(topic, data):
+    if 'loading' in blse.open_menus():
+        percent = blse.loading_progress()
+        # ... draw your own loading bar with the HUD overlay ...
+
+blse.subscribe('blse.menu_opened', on_open)
+blse.subscribe('blse.ui_frame', on_ui_frame)
+```
+
 ## HUD overlay
 
 Game models (`.mdl`) with their own camera and lights can be drawn in a rectangle of the overlay too: see [3D scenes](scenes.md).
@@ -138,7 +293,7 @@ blse.hud_set('blood', 'Blood packs: 2', 0.02, 0.9, '#FF4040')   # update in plac
 blse.hud_remove('blood')
 ```
 
-Up to 64 elements in all; text up to 255 bytes (UTF-8). Elements are hidden while a game screen is open (the game menu, inventory, character screen, dialogs; not the console) and are not saved: they stay until removed, also across loads and level changes. Elements from Python are cleared on an engine restart; set them again when your script runs.
+Up to 1024 elements in all (64 before 0.8); text up to 4095 bytes (UTF-8; 255 before 0.8), and a line break (`'\n'`) starts a new line. Elements are hidden while a game screen is open (the game menu, inventory, character screen, dialogs; not the console) and are not saved: they stay until removed, also across loads and level changes. Elements from Python are cleared on an engine restart; set them again when your script runs.
 
 ### `blse.hud_set`
 
@@ -149,13 +304,13 @@ blse.hud_set(id, text, x, y[, color[, size[, align[, valign]]]])   # -> 1
 Shows a text on the overlay, or changes one already shown with this `id`. Use it for anything the player should see for longer: a counter, a timer, a label on a panel.
 
 - `id` (str): the element's name, 1 to 63 characters. An element of another kind with this id (a box, an image) becomes a text.
-- `text` (str): the text, UTF-8, up to 255 bytes. A text starting with `$` is translated ([translations](data.md#translated-strings), b0.5.43).
+- `text` (str): the text, UTF-8, up to 4095 bytes (255 before 0.8). A text starting with `$` is translated ([translations](data.md#translated-strings), b0.5.43).
 - `x`, `y` (float): where it is drawn, fractions of the screen, 0 to 1. By default the top left corner of the text; see `align` and `valign`.
 - `color` (str, optional): `'#RRGGBB'` or `'#RRGGBBAA'`; default white `'#FFFFFF'`.
 - `size` (int, optional): the font height in pixels, 8 to 96; default 24.
 - `align` (str, optional): `'left'`, `'center'` or `'right'`: which part of the text `x` gives. Left out: unchanged (`'left'` for a new element).
 - `valign` (str, optional, b0.5.26): `'top'`, `'middle'` or `'bottom'`: which part of the text `y` gives. Left out: unchanged (`'top'` for a new element).
-- Returns `1`. Raises `ValueError` for a bad id, text, position, size, colour or alignment, and `RuntimeError` when 64 elements exist already or the overlay is not available.
+- Returns `1`. Raises `ValueError` for a bad id, text, position, size, colour or alignment, and `RuntimeError` when 1024 elements exist already or the overlay is not available.
 
 ```python
 blse.hud_set('mymod_title', 'Elysium', 0.5, 0.1, '#C0A060', 40, 'center')
@@ -219,7 +374,7 @@ if size:
 | `blse.hud_image(id, material, x, y, w, h[, color])` | The material file `materials/<material>.vmt` stretched over the rectangle, e.g. `'interface/mainmenu/vtm_title'`, tinted by `color` (default white = unchanged). Mods can ship their own `.vmt`/`.vtf` (an `UnlitGeneric` material with `$translucent`, `$vertexcolor` and `$vertexalpha`, like the game's interface materials). A missing material is drawn as the game's error texture. Up to 32 different materials at once. Returns 1 |
 | `blse.hud_clickable(id[, on])` | Makes any element clickable (or not, `on=0`); 1 if it exists |
 | `blse.hud_cursor([on[, pointer]])` | Cursor mode on (default) or off. While it is on (for any mod), the mouse stops turning the view, a pointer is drawn (`pointer=0`: none, 0.7), mouse buttons do not reach the game, and clicks are published as `blse.hud_click`. Ends at every level change. Raises `RuntimeError` when no level runs |
-| `blse.hud_click` | `id, button, x, y, owner = data.split('\0')`: a click (`MOUSE1`..`MOUSE3`; the wheel as `MWHEELUP` / `MWHEELDOWN`, e.g. to scroll a list) at `x`, `y` (fractions of the screen) on the topmost clickable element `id` (`''` for none) of `owner` (`'python'` or a plugin's name) |
+| `blse.hud_click` | `id, button, x, y, owner = data.split('\0')`: a click (`MOUSE1`..`MOUSE3`; the wheel as `MWHEELUP` / `MWHEELDOWN`, e.g. to scroll a list) at `x`, `y` (fractions of the screen) on the topmost clickable element `id` (`''` for none) of `owner` (`'python'` or a plugin's name). Since 0.8 also over game screens and menus, for clicks on elements shown there with `hud_in_menus` |
 
 Elements are drawn in the order they were first created, so later ones are on top; setting an id again keeps its place, even when its kind changes (`hud_set` on a box id turns it into text). The clickable area of a text element is its drawn size.
 
@@ -340,19 +495,21 @@ blse.subscribe('blse.hud_hover', on_hover)
 
 ### Lines, shapes, rotation and fonts
 
-Since b0.5.49, drawn with the game's own surface functions (`DrawLine` and `DrawTexturedPolygon`), so a mod can draw a wheel, a gauge or an arrow in code. Shapes are elements like the others: same ids, drawing order, `hud_remove`, `hud_clickable`, `hud_in_menus`. Their points are fractions of the screen and may lie between -1 and 2, so a shape can reach past the screen's edges (the surface clips it). Nothing is drawn or made unless a mod creates such an element.
+Drawn through Direct3D 9 with 1-pixel anti-aliased edges (and 2× supersampled text for `hud_set` and `hud_input`), falling back automatically to the game's surface functions if Direct3D 9 is unavailable. Shapes are elements like the others: same ids, drawing order, `hud_remove`, `hud_clickable`, `hud_in_menus`. Their points are fractions of the screen and may lie between -1 and 2, so a shape can reach past the screen's edges. Nothing is drawn or made unless a mod creates such an element.
 
 | Function | |
 |---|---|
 | `blse.hud_line(id, x0, y0, x1, y1[, color[, width]])` | A line from `(x0, y0)` to `(x1, y1)`. `color` default white, `width` 1..32 pixels (default 1). Returns 1 |
-| `blse.hud_polygon(id, points[, color[, border]])` | A filled **convex** polygon: `points` a list of `(x, y)` pairs, 3..128. `color` the fill (default white; alpha `00` = none), `border` a 1-pixel outline (default none). Concave shapes are drawn wrong (the surface fills them as a fan from the first point): split them, or use `hud_strip`. Returns 1 |
+| `blse.hud_polygon(id, points[, color[, border]])` | A filled **convex** polygon: `points` a list of `(x, y)` pairs, 3..128. `color` the fill (default white; alpha `00` = none), `border` a 1-pixel outline (default none). Concave shapes are drawn wrong: split them, or use `hud_strip`. Returns 1 |
 | `blse.hud_strip(id, points[, color[, border]])` | A strip of quads, for rings, arcs and thick curves: an even number of points (4..128) taken in pairs, typically (outer, inner); each two neighbouring pairs make a quad. The border runs along the outer points and back along the inner ones. Returns 1 |
-| `blse.hud_rotate(id, degrees)` | Turns a box or an image around its centre, clockwise (`0` = upright). Kept when the element is set again (so you can move it every frame and turn it once). 1, or 0 for other kinds |
+| `blse.hud_circle(id, cx, cy, radius[, color[, border]])` | An anti-aliased circle centred at `(cx, cy)` with `radius` as a fraction of screen height (`0..2`, so circles stay round on any aspect ratio). `color` default white, `border` optional 1-pixel outline. Returns 1 |
+| `blse.hud_ring(id, cx, cy, radius, inner_radius[, color[, border[, start_angle[, end_angle]]]])` | An anti-aliased ring or arc centred at `(cx, cy)` with `radius` and `inner_radius` as fractions of screen height (`0 < inner_radius < radius <= 2`). Angles are in degrees (`0` = up, clockwise; default `0` to `360` for a full closed ring). Returns 1 |
+| `blse.hud_rotate(id, degrees)` | Turns a box, an image or (0.8) a sprite around its centre, clockwise (`0` = upright). Kept when the element is set again (so you can move it every frame and turn it once). 1, or 0 for other kinds |
 | `blse.hud_font(id, face[, weight[, options]])` | The font of a text element or input: a Windows font face (`'Georgia'`, `'Courier New'`) or one the game installed, `weight` 100..900 (default 400; the default font is Tahoma 700), `options` any of `'italic'`, `'underline'`, `'strikeout'` (space-separated; the two lines are drawn by BLSE in the text's color, on text elements only: inputs show italic only). The size stays the element's `size`. `face` `None` or `''` gives the default font back. Kept when the text is set again. A face Windows does not know falls back to a default face (Windows' choice). 1, or 0 if it is not a text element or input |
 
-Clicks on shapes hit the shape itself (a polygon's inside, a strip's quads, a line within a few pixels, a turned box or image by its turned outline), not their bounding box. `hud_size` gives a shape's bounding box. `blse.screen_size()` (b0.5.49) returns `(width, height)` in pixels as the overlay last drew (`None` before the first frame): positions are fractions of a screen that is usually not square, so multiply a round shape's x offsets by `height / width`.
+Clicks on shapes hit the shape itself (a polygon's inside, a strip's quads, a circle's disc, a ring or arc's band, a line within a few pixels, a turned box or image by its turned outline), not their bounding box. `hud_size` gives a shape's bounding box (for circles and rings, aspect-adjusted to screen fractions). `blse.screen_size()` (b0.5.49) returns `(width, height)` in pixels as the overlay last drew (`None` before the first frame): positions are fractions of a screen that is usually not square, so multiply a custom shape's x offsets by `height / width`.
 
-Fonts are made through the game's surface once it has drawn a frame and kept (up to 64 face/size/weight/option combinations, shared with `menu_set_font`); each font is an ANSI font (characters 0-255), like the default one. Until it can be made, or if it cannot be made, the text uses the default font.
+When Direct3D 9 is active, overlay text (`hud_set` and `hud_input`) is drawn from a glyph atlas (0.8): each character is drawn once with ClearType at twice the size, shrunk, and kept in a texture page (up to four 1024×1024 pages; when all are full, the page used longest ago is cleared and refilled). Changing numbers (health, ammunition, timers) and long tables therefore cost no font work at all once their characters were seen, and boxes and text on the same page are drawn together in one call. Full Unicode; when falling back to VGUI, fonts are ANSI (characters 0-255) and capped at 64 combinations shared with `menu_set_font`. In cursor mode, BLSE draws a 4×4 supersampled vector pointer on top of both HUD elements and plugins' `BLSE_DRAW_AFTER_OVERLAY` draws (unless hidden with `hud_cursor`).
 
 A ring segment (an arc of a radial menu) as a strip, and a wheel built from such segments (Python 2.1, no `math` needed beyond `sin`/`cos`):
 
@@ -422,6 +579,26 @@ blse.hud_strip(id, points[, color[, border]])     # -> 1
 blse.hud_polygon('mymod_arrow', [(0.5, 0.40), (0.52, 0.44), (0.48, 0.44)], '#FFD040')
 ```
 
+#### `blse.hud_circle` and `blse.hud_ring`
+
+```python
+blse.hud_circle(id, cx, cy, radius[, color[, border]])   # -> 1
+blse.hud_ring(id, cx, cy, radius, inner_radius[, color[, border[, start_angle[, end_angle]]]])   # -> 1
+```
+
+Anti-aliased circles, full rings and arcs. Radii are fractions of the screen height (`0 < inner_radius < radius <= 2`), so shapes stay round on every aspect ratio without manual scaling.
+
+- `cx`, `cy`: centre as fractions of the screen (-1 to 2).
+- `color` (str, optional): fill, default white; alpha `00` for none.
+- `border` (str, optional): 1-pixel anti-aliased outline; `None` or `''` for none.
+- `start_angle`, `end_angle` (float, optional, `hud_ring` only): degrees, `0` is straight up (12 o'clock) increasing clockwise; default `0` to `360` (a seamless closed ring). Equal angles draw nothing (useful for animated progress rings at 0%).
+- Returns `1`. Raises `ValueError` for bad values, `RuntimeError` when the overlay is full or not available.
+
+```python
+blse.hud_ring('mymod_gauge', 0.5, 0.5, 0.12, 0.09, '#C02020E0', '#FFFFFF80', 0, 270)
+blse.hud_circle('mymod_dot', 0.5, 0.5, 0.01, '#FFFFFF')
+```
+
 #### `blse.hud_rotate`
 
 ```python
@@ -467,6 +644,80 @@ size = blse.screen_size()
 if size:
     aspect = size[1] / float(size[0])     # 0.75 at 4:3
 ```
+
+### Layers, clipping, rounded boxes, gradients, wrapped text and image files
+
+(0.8) What a whole interface (a HUD with a compass, an inventory, a journal, menus, tooltips) needs from the overlay. Like the rest of the overlay these work on any element id; every setting is kept when the element is set again.
+
+| Function | |
+|---|---|
+| `blse.hud_z(id, z)` | The element's layer, `-10000..10000` (default `0`). Higher layers are drawn on top and clicked first; within a layer, the element made first is below. Raise a tooltip, a dropdown or a dialog box over a panel without removing and making elements again. 1, or 0 if Python has no such element |
+| `blse.hud_clip(id[, x, y, w, h])` | Only the part of the element inside the rectangle (fractions of the screen) is drawn **and clicked**: give every row of a scrolling list the list's rectangle, and rows scrolled out of it vanish and cannot be clicked (a click there goes to what is below). Without a rectangle the clip is removed. 1 or 0 |
+| `blse.hud_corner_radius(id, radius)` | Rounded corners for a box (or a text field): `radius` as a fraction of screen height, `0..0.5` (`0` square). Anti-aliased; clicks follow the rounded shape. 1 or 0 |
+| `blse.hud_gradient(id, color2[, direction])` | A box's fill blends from its own color to `color2`: `'vertical'` (default: top to bottom) or `'horizontal'` (left to right). `color2` `None` or `''`: one color again. 1 or 0 |
+| `blse.hud_wrap(id, max_width[, line_spacing])` | A text element wraps at spaces to `max_width` (a fraction of the screen's width; `0`: only at line breaks), lines `line_spacing` apart (`0.5..4`, default `1` = the font's line height). Each line is aligned as `hud_align` says; `hud_size` gives the whole block. 1 or 0 |
+| `blse.hud_measure_text(text[, size[, face[, weight[, options[, max_width[, line_spacing]]]]]])` | `(w, h)`: the size `text` would take as a text element (fractions of the screen), measured as it is drawn, before any element exists, for layouts. `size` default 24, `face` `None` (the default Tahoma bold), `weight` `0` (the face's default) or 100..900, `options` as `hud_font`, wrapping as `hud_wrap`. `None` before the first drawn frame (the screen size is not known yet) |
+| `blse.hud_sprite(id, path, x, y, w, h[, color])` | An image file drawn directly by Direct3D 9: `path` in the game's file system (your mod's folder first, then the game's folders and `.vpk` packs), a `.png`, `.bmp`, `.jpg`/`.jpeg`, `.gif`, `.tif`/`.tiff` or `.tga` up to 4096×4096. No `.vmt`/`.vtf` needed. `color` tints it (default white). Returns 1 |
+| `blse.hud_sprite_uv(id, u0, v0, u1, v1)` | The part of the sprite's image drawn, as fractions of the image (`-4..4`; `u1 < u0` mirrors): one sheet of 64 icons is one file and one texture. Set back to the whole image when the path changes. 1 or 0 |
+| `blse.hud_image_size(path)` | `(w, h)`: an image file's size in pixels (its header is read once and remembered), or `None` |
+| `blse.hud_cursor_pos()` | `(x, y)`: the mouse in the game window as fractions, also outside cursor mode (drag and drop, custom hover effects), or `None` |
+
+```python
+import blse
+# A rounded card with a gradient, a title, and a wrapped description under it.
+blse.hud_box('card', 0.30, 0.20, 0.40, 0.30, '#202028F0', '#FFFFFF30')
+blse.hud_corner_radius('card', 0.012)
+blse.hud_gradient('card', '#08080CF0')
+blse.hud_set('card_title', 'Ankaran Sarcophagus', 0.32, 0.22, '#E0C080', 28)
+blse.hud_set('card_text', 'Speak with Beckett at the museum. He knows more about the sarcophagus than he lets on.', 0.32, 0.27, '#D0D0D0', 18)
+blse.hud_wrap('card_text', 0.36, 1.2)
+# A tooltip above everything else.
+blse.hud_box('tip', 0.5, 0.6, 0.2, 0.05, '#000000E0')
+blse.hud_z('tip', 100)
+blse.hud_set('tip_text', 'Heals 20 health', 0.51, 0.61, '#FFFFFF', 18)
+blse.hud_z('tip_text', 100)
+```
+
+A scrolling list: draw the rows at `top - scroll`, clip each to the list, and scroll with the wheel (`blse.hud_click` reports `MWHEELUP` / `MWHEELDOWN`):
+
+```python
+LIST = (0.1, 0.2, 0.3, 0.5)   # x, y, w, h
+ROW = 0.04
+def draw_list(items, scroll):
+    for i in range(len(items)):
+        y = LIST[1] + i * ROW - scroll
+        rid = 'row%d' % i
+        blse.hud_box(rid, LIST[0], max(0.0, min(1.0, y)), LIST[2], ROW - 0.004, '#30303CE0')
+        blse.hud_clip(rid, LIST[0], LIST[1], LIST[2], LIST[3])
+        blse.hud_clickable(rid)
+        blse.hud_set(rid + 't', items[i], LIST[0] + 0.01, max(0.0, min(1.0, y + 0.008)), '#FFFFFF', 18)
+        blse.hud_clip(rid + 't', LIST[0], LIST[1], LIST[2], LIST[3])
+```
+
+Sprites from an icon sheet (a 8×8 grid of 64×64 icons in one 512×512 PNG in your mod):
+
+```python
+def icon(id, n, x, y, size):
+    blse.hud_sprite(id, 'materials/mymod/icons.png', x, y, size * 0.5625, size)   # square on 16:9
+    u, v = (n % 8) / 8.0, (n / 8) / 8.0
+    blse.hud_sprite_uv(id, u, v, u + 0.125, v + 0.125)
+```
+
+Details:
+
+- **Drawing.** Layers, clipping, rounded corners, gradients, wrapping and sprites are exact with Direct3D 9 (the normal case). Without it (the overlay falls back to the game's own surface): sprites are not drawn; gradients use the first color; clipped elements wholly outside their clip are skipped, upright boxes and images are cut to it, and other elements are drawn whole; rounded boxes are drawn without anti-aliasing.
+- **Sprites** are read and made into textures (with smaller copies for sharp downscaling) the first time they are drawn, then kept: up to 64 images or 96 MB, the ones not drawn for longest go first. A file that is missing or not an image is logged once (`BLSE.log`) and not drawn. Mixing sprites with boxes and text in a long list only costs a texture switch per sprite.
+- **Measuring** uses the same character widths and line breaking as drawing, so a layout made with `hud_measure_text` matches what is drawn. The default font is always Tahoma bold whatever `weight` says (as for `hud_set`); a named face uses `weight` (default 400).
+- **Text with line breaks.** Since 0.8 a `'\n'` in a text element starts a new line (with or without `hud_wrap`); `hud_align` aligns each line, `hud_size` reports the whole block.
+
+### Building a whole interface: inventory, journal, menus
+
+BLSE gives the building blocks; widgets, layouts and themes belong in the interface mod.
+
+- **Replacing a game screen.** `blse.menu_block('inventory')` (or `'character'`, `'journal'`, `'map'`, `'hotkeys'`, `'game_menu'`; see [Screens and windows](screens.md)) keeps the key from opening the game's screen and sends `blse.menu_blocked`: open your own screen there with `blse.hud_cursor(1)` and your elements. To close it with Escape, also block `'game_menu'` while your screen is open and close on `blse.key_down` `'ESCAPE'` (context `'game'`); unblock it afterwards. `blse.hide_game_hud(1)` hides the game's own HUD meanwhile, `blse.time_scale(0.001)` (see [Game speed](world.md#game-speed)) nearly stops the world behind a pause screen.
+- **Mouse.** In cursor mode `blse.hud_click` reports the buttons (`MOUSE1`..`MOUSE3`) and the wheel on the clickable element under the pointer, `blse.hud_hover` the element under the pointer, `blse.mouse_move` every movement, and `blse.key_up` the button's release (dragging). `blse.hud_cursor_pos()` reads the pointer at any time; `blse.is_key_down('SHIFT')`, `'CTRL'`, `'ALT'` and `'MOUSE1'` read modifiers and buttons. Double clicks: compare the time of two `MOUSE1` clicks on the same element (e.g. 0.4 s).
+- **Over menus and the main menu.** Elements with `blse.hud_in_menus` are drawn over game screens, the Esc menu and the main menu, and since 0.8 clicks and hover on them are reported there too (`blse.hud_click`, `blse.hud_hover`): only clicks that hit such an element, and the game's own interface gets the click as well. Text fields take typing only in play.
+- **Game data** for the screens is already there: the inventory and items (`blse.inventory`, `item_info`, `item_count`, `give_item`, `equip_item`, `drop_item`, [Items](items.md)), stats such as blood, health and humanity (`blse.stat_change`, and the game's own player object from `__main__.FindPlayer()` in Python), quest changes (`blse.quest_changed`), Disciplines (`blse.discipline_activated` / `_ended`), combat and stealth (`blse.combat_state`, `blse.stealth_state`), conversations ([Dialogue](dialogue.md)), the camera for a compass (`blse.camera_view()`: the view's yaw; `blse.entity_position` for markers).
 
 ### Text entry fields
 
@@ -555,9 +806,9 @@ def on_submit(topic, data):
 blse.subscribe('blse.hud_text_submit', on_submit)
 ```
 
-## Split mode (0.7.2)
+## Split mode (0.8)
 
-- **HUD overlay, menus, windows and 3D scenes** are window-only: calling them from the world process returns `0` / `None` with one explanation in `blse_server.log`.
-- **Camera overrides, sounds and hiding the game's HUD** work from the world process too: `set_camera_view`, `clear_camera_view`, `set_camera_mode`, `play_sound`, `play_sound_at`, `play_sound_on`, `stop_sound` and `hide_game_hud` are bridged to the game window automatically (matching sounds played by both copies within 1 second play once). Inside an event that runs in both copies for the same trigger (a key press, HUD click, menu event or typed command), camera calls from the world copy do not override the window copy; if a camera move depends on world data (such as an entity's position), send it to the window copy with `blse.split_send` or apply it from a world-only event such as `blse.game_frame`.
+- **HUD overlay, menus, windows and 3D scenes** work as in single player: your script runs in the world process, and BLSE shows what it makes in the game window (0.8). [Two game processes](process-split.md) lists the functions and the few differences.
+- **Camera overrides, sounds and hiding the game's HUD** work from the world process: `set_camera_view`, `clear_camera_view`, `set_camera_mode`, `play_sound`, `play_sound_at`, `play_sound_on`, `stop_sound` and `hide_game_hud` are bridged to the game window automatically (matching sounds played by both copies within 1 second play once). Only for scripts that run in both processes: inside an event that runs in both copies for the same trigger (a key press, HUD click, menu event or typed command), camera calls from the world copy do not override the window copy; if a camera move depends on world data (such as an entity's position), send it to the window copy with `blse.split_send` or apply it from a world-only event such as `blse.game_frame`.
 - **`show_text`** is world-only: in the game window's process it returns `0` (the world copy of the script shows the text).
-- **Camera queries (`camera_view`, `camera_mode`) and `hud_input_text`** stay window-only: in the world process `camera_view` returns `None`, `camera_mode` returns `-1`, and `hud_input_text` raises `ValueError`. See [Two game processes](process-split.md).
+- **Camera queries (`camera_view`, `camera_mode`)** stay window-only: in the world process `camera_view` returns `None` and `camera_mode` returns `-1`. See [Two game processes](process-split.md).

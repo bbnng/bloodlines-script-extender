@@ -19,7 +19,10 @@
 #include "entity_events.h"
 #include "hud_text.h"
 #include "menus.h"
+#include "console_ui.h"
+#include "terminal.h"
 #include "hud_overlay.h"
+#include "hud_d3d9.h"
 #include "scene_view.h"
 #include "fx.h"
 #include "fx_screen.h"
@@ -49,6 +52,9 @@
 #include "skill_attempts.h"
 #include "time_scale.h"
 #include "game_hud.h"
+#include "weapon_select.h"
+#include "dialog_hud.h"
+#include "screen_backdrop.h"
 #include "world.h"
 #include "companions.h"
 #include "translations.h"
@@ -68,6 +74,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -1890,6 +1897,33 @@ static void test_entity_clear_failures() {
     entity_data_test_level(false); set_entity_data_store(nullptr); set_entity_list(nullptr);
 }
 static void test_inventory() {
+    SECTION("inventory slots in saves");
+    {
+        // The player: sections of 7/7/7/7/24/24/7 slots, each one's items together.
+        const std::vector<int> p = game_inventory_layout({0, 1, 256, 1024, 1026, 1280, 1536}, true);
+        CHECK((p == std::vector<int>{0, 1, 7, 28, 29, 52, 76}));
+        // Nine items in a section of seven: the last two go behind the player's sections.
+        std::vector<int> many;
+        for (int i = 0; i < 9; ++i) many.push_back(i);
+        many.push_back(256);
+        const std::vector<int> q = game_inventory_layout(many, true);
+        CHECK(q[6] == 6 && q[7] == 223 && q[8] == 222 && q[9] == 7);
+        // Others: the first 32 of a section stay where they are, further ones take free slots.
+        const std::vector<int> n = game_inventory_layout({0, 31, 32, 256 + 5, 6 * 256 + 31}, false);
+        CHECK((n == std::vector<int>{0, 31, 222, 37, 223}));
+        // Every slot is used once and nothing gets lost up to the game's 224 slots.
+        for (const bool player : {false, true}) {
+            std::vector<int> full;
+            for (int s = 0; s < 7; ++s)
+                for (int i = 0; i < 60; ++i) full.push_back(s * 256 + i);
+            const std::vector<int> got = game_inventory_layout(full, player);
+            std::vector<int> count(224, 0);
+            int placed = 0;
+            for (const int s : got)
+                if (s >= 0) { CHECK(s < 224); ++count[static_cast<std::size_t>(s)]; ++placed; }
+            CHECK(placed == 224 && *std::max_element(count.begin(), count.end()) == 1);
+        }
+    }
     SECTION("game entities and inventory");
     static FakeEntity player, sword, pack, npc;
     std::memset(fake_list, 0, sizeof(fake_list));
@@ -2141,13 +2175,13 @@ static void test_hud_overlay() {
     CHECK(hud.set(1, "u", "\xC3\xA9t\xC3\xA9", 0, 0, 0xFFFFFFFFu, 24) == HudSet::ok && hud.elements()[2].text == L"\u00e9t\u00e9"); // UTF-8
     for (const char* bad : {"", "\x01"}) CHECK(hud.set(1, bad, "x", 0, 0, 0, 24) == HudSet::invalid);
     CHECK(hud.set(1, std::string(64, 'a').c_str(), "x", 0, 0, 0, 24) == HudSet::invalid);
-    CHECK(hud.set(1, "a", std::string(256, 'x').c_str(), 0, 0, 0, 24) == HudSet::invalid && hud.set(1, "a", nullptr, 0, 0, 0, 24) == HudSet::invalid);
+    CHECK(hud.set(1, "a", std::string(max_hud_text_bytes + 1, 'x').c_str(), 0, 0, 0, 24) == HudSet::invalid && hud.set(1, "a", nullptr, 0, 0, 0, 24) == HudSet::invalid);
     CHECK(hud.set(1, "a", "x", -0.1f, 0, 0, 24) == HudSet::invalid && hud.set(1, "a", "x", 0, 1.5f, 0, 24) == HudSet::invalid);
     CHECK(hud.set(1, "a", "x", 0, 0, 0, 7) == HudSet::invalid && hud.set(1, "a", "x", 0, 0, 0, 97) == HudSet::invalid);
     const float nan = std::numeric_limits<float>::quiet_NaN();
     CHECK(hud.set(1, "a", "x", nan, 0, 0, 24) == HudSet::invalid);
     CHECK(hud.remove(1, "u") && !hud.remove(1, "u") && !hud.remove(3, "status") && hud.elements().size() == 2);
-    for (int i = 0; i < 70; ++i) hud.set(5, std::to_string(i).c_str(), "x", 0, 0, 0, 24);
+    for (int i = 0; i < static_cast<int>(max_hud_elements) + 6; ++i) hud.set(5, std::to_string(i).c_str(), "x", 0, 0, 0, 24);
     CHECK(hud.elements().size() == max_hud_elements && hud.set(5, "more", "x", 0, 0, 0, 24) == HudSet::full);
     hud.remove_owner(5);
     CHECK(hud.elements().size() == 2);
@@ -2315,6 +2349,888 @@ static void test_hud_shapes() {
           offsetof(BLSE_HostAPI, hud_rotate) == offsetof(BLSE_HostAPI, hud_polygon) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, hud_font) == offsetof(BLSE_HostAPI, hud_rotate) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, list_sequences) == offsetof(BLSE_HostAPI, hud_font) + sizeof(void*));
+}
+
+static void test_hud_d3d9_and_circles() {
+    SECTION("HUD D3D9 anti-aliased shapes, circles, rings and 2x supersampled text");
+    auto close_to = [](float a, float b) { return std::fabs(a - b) < 1e-3f; };
+    auto valid_aa_mesh = [](const std::vector<HudD3D9ColorVertex>& v, std::uint32_t expected_argb, bool expect_feather) {
+        if (v.empty() || (v.size() % 3) != 0) return false;
+        const std::uint32_t rgb = expected_argb & 0x00FFFFFFu;
+        bool has_solid = false, has_clear = false;
+        for (const auto& p : v) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(p.rhw)) return false;
+            if ((p.color & 0x00FFFFFFu) != rgb) return false;
+            const std::uint32_t a = p.color >> 24;
+            if (a == (expected_argb >> 24)) has_solid = true;
+            else if (a == 0) has_clear = true;
+            else return false;
+        }
+        return has_solid && (!expect_feather || has_clear);
+    };
+
+    // Color conversion: 0xRRGGBBAA + opacity -> 0xAARRGGBB.
+    CHECK(hud_d3d9_color(0x112233FFu, 255) == 0xFF112233u);
+    CHECK(hud_d3d9_color(0xFF804080u, 255) == 0x80FF8040u);
+    CHECK(hud_d3d9_color(0xAABBCCFFu, 0) == 0x00AABBCCu);
+    CHECK((hud_d3d9_color(0xAABBCCFFu, 128) >> 24) == 128);
+
+    // AA lines (1px hairline and thick), plus zero-length guard.
+    std::vector<HudD3D9ColorVertex> v;
+    const std::uint32_t red = hud_d3d9_color(0xE02020FFu, 255);
+    hud_aa_line(v, 10, 20, 110, 70, 1.0f, red);
+    CHECK(valid_aa_mesh(v, red, true));
+    v.clear();
+    hud_aa_line(v, 10, 20, 110, 70, 6.0f, red);
+    CHECK(valid_aa_mesh(v, red, true));
+    v.clear();
+    hud_aa_line(v, 50, 50, 50, 50, 4.0f, red);
+    CHECK(v.empty());
+
+    // AA convex polygon (both CW and CCW winding) + tiny polygon safety.
+    const float cw_tri[6] = {100, 100, 200, 120, 140, 220};
+    const float ccw_tri[6] = {100, 100, 140, 220, 200, 120};
+    v.clear(); hud_aa_polygon_fill(v, cw_tri, 3, red);
+    CHECK(valid_aa_mesh(v, red, true));
+    v.clear(); hud_aa_polygon_fill(v, ccw_tri, 3, red);
+    CHECK(valid_aa_mesh(v, red, true));
+    const float tiny_tri[6] = {10, 10, 10.4f, 10, 10, 10.4f};
+    v.clear(); hud_aa_polygon_fill(v, tiny_tri, 3, red);
+    CHECK(valid_aa_mesh(v, red, true));
+
+    // AA polyline (closed and open).
+    v.clear(); hud_aa_polyline(v, cw_tri, 3, 1.0f, red, true);
+    CHECK(valid_aa_mesh(v, red, true));
+    v.clear(); hud_aa_polyline(v, cw_tri, 3, 3.0f, red, false);
+    CHECK(valid_aa_mesh(v, red, true));
+
+    // AA quad strip: open arc wedge AND closed ring strip.
+    const float open_strip[12] = {100, 100, 100, 120, 150, 105, 145, 125, 200, 120, 190, 140};
+    v.clear(); hud_aa_strip_fill(v, open_strip, 6, red);
+    CHECK(valid_aa_mesh(v, red, true));
+    std::vector<float> closed_strip;
+    for (int i = 0; i <= 16; ++i) {
+        const float a = 6.2831853f * i / 16.0f;
+        closed_strip.push_back(200 + 60 * std::cos(a)); closed_strip.push_back(200 + 60 * std::sin(a));
+        closed_strip.push_back(200 + 40 * std::cos(a)); closed_strip.push_back(200 + 40 * std::sin(a));
+    }
+    v.clear(); hud_aa_strip_fill(v, closed_strip.data(), static_cast<int>(closed_strip.size() / 2), red);
+    CHECK(valid_aa_mesh(v, red, true));
+
+    // AA circles and rings (full closed ring, clockwise arc, counter-clockwise arc, zero-span arc).
+    v.clear(); hud_aa_circle_fill(v, 300, 300, 40, red);
+    CHECK(valid_aa_mesh(v, red, true));
+    v.clear(); hud_aa_circle_border(v, 300, 300, 40, red);
+    CHECK(valid_aa_mesh(v, red, true));
+    v.clear(); hud_aa_ring_fill(v, 300, 300, 60, 40, 0, 360, red);
+    CHECK(valid_aa_mesh(v, red, true));
+    v.clear(); hud_aa_ring_border(v, 300, 300, 60, 40, 0, 360, red);
+    CHECK(valid_aa_mesh(v, red, true));
+    v.clear(); hud_aa_ring_fill(v, 300, 300, 60, 40, 0, 120, red);
+    CHECK(valid_aa_mesh(v, red, true));
+    v.clear(); hud_aa_ring_fill(v, 300, 300, 60, 40, 120, 0, red);
+    CHECK(valid_aa_mesh(v, red, true));
+    v.clear(); hud_aa_ring_border(v, 300, 300, 60, 40, 30, 150, red);
+    CHECK(valid_aa_mesh(v, red, true));
+    v.clear(); hud_aa_ring_fill(v, 300, 300, 60, 40, 45, 45, red);
+    CHECK(v.empty());
+
+    // 2x supersampled GDI text rasterization (default Tahoma, named italic face, Unicode).
+    {
+        int bw = 0, bh = 0, tw = 0, th = 0;
+        std::vector<std::uint8_t> alpha;
+        CHECK(hud_d3d9_rasterize_text_for_tests(L"Bloodlines", "", 24, 700, false, bw, bh, tw, th, alpha));
+        CHECK(bw > 0 && bh > 0 && tw > 20 && th >= 16 && th <= 32 && alpha.size() == static_cast<std::size_t>(bw) * bh);
+        bool has_aa_gray = false, has_strong = false;
+        for (std::uint8_t a : alpha) {
+            if (a > 10 && a < 245) has_aa_gray = true;
+            if (a >= 200) has_strong = true;
+        }
+        CHECK(has_aa_gray && has_strong);
+        CHECK(hud_d3d9_rasterize_text_for_tests(L"Elysium", "Georgia", 28, 400, true, bw, bh, tw, th, alpha));
+        CHECK(tw > 20 && th >= 18 && th <= 38);
+        CHECK(hud_d3d9_rasterize_text_for_tests(L"\u00C9lys\u00E9e \u2014 \u0422\u0435\u0441\u0442", "Tahoma", 20, 400, false, bw, bh, tw, th, alpha));
+        CHECK(tw > 20 && th > 10);
+        // Empty text produces nothing.
+        CHECK(!hud_d3d9_rasterize_text_for_tests(L"", "", 24, 700, false, bw, bh, tw, th, alpha));
+    }
+
+    // Device-loss cleanup safety and resource count tracking.
+    hud_d3d9_release_resources();
+    {
+        std::size_t d3d_tex = 99, d3d_fonts = 0;
+        hud_d3d9_resource_counts(d3d_tex, d3d_fonts);
+        CHECK(d3d_tex == 0 && d3d_fonts >= 1);
+    }
+
+    // HudOverlay circle & ring store, aspect-aware size_of, and exact hit-testing.
+    HudOverlay hud;
+    hud.set_screen_size(1000, 500); // 2:1 aspect: 0.2 of height = 100 px = 0.1 of width
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(hud.set_circle(1, "c", 0.5f, 0.5f, 0.2f, 0xFF0000FFu, 0xFFFFFFFFu) == HudSet::ok &&
+          hud.find(1, "c")->kind == HudKind::circle);
+    float w = 0, h = 0;
+    CHECK(hud.size_of(1, "c", w, h) && close_to(w, 0.2f) && close_to(h, 0.4f));
+    CHECK(hud.set_circle(1, "c", 0.5f, 0.5f, 0.0f, 0xFFu, 0) == HudSet::invalid);
+    CHECK(hud.set_circle(1, "c", 0.5f, 0.5f, 2.5f, 0xFFu, 0) == HudSet::invalid);
+    CHECK(hud.set_circle(1, "c", 0.5f, 0.5f, nan, 0xFFu, 0) == HudSet::invalid);
+    CHECK(!hud.set_rotation(1, "c", 30.0f) && !hud.set_font(1, "c", "Georgia", 400, 0));
+
+    std::string id;
+    Owner owner = 0;
+    CHECK(hud.set_clickable(1, "c", true));
+    // Circle at (500, 250) with radius 100 px: (590, 250) -> x=0.59 hits; (610, 250) -> x=0.61 misses.
+    CHECK(hud.hit_test(0.5f, 0.5f, id, owner) && id == "c" && owner == 1);
+    CHECK(hud.hit_test(0.59f, 0.5f, id, owner) && id == "c");
+    CHECK(!hud.hit_test(0.61f, 0.5f, id, owner));
+    CHECK(hud.hit_test(0.5f, 0.69f, id, owner) && id == "c");
+    CHECK(!hud.hit_test(0.5f, 0.71f, id, owner));
+    CHECK(hud.remove(1, "c"));
+
+    // Ring: center (500, 250), outer 100 px (0.2), inner 50 px (0.1).
+    CHECK(hud.set_ring(1, "r", 0.5f, 0.5f, 0.2f, 0.1f, 0x00FF00FFu, 0xFFFFFFFFu, 0.0f, 360.0f) == HudSet::ok &&
+          hud.find(1, "r")->kind == HudKind::ring);
+    CHECK(hud.size_of(1, "r", w, h) && close_to(w, 0.2f) && close_to(h, 0.4f));
+    CHECK(hud.set_ring(1, "r", 0.5f, 0.5f, 0.2f, 0.2f, 0xFFu, 0, 0, 360) == HudSet::invalid);
+    CHECK(hud.set_ring(1, "r", 0.5f, 0.5f, 0.2f, 0.0f, 0xFFu, 0, 0, 360) == HudSet::invalid);
+    CHECK(hud.set_ring(1, "r", 0.5f, 0.5f, 0.2f, 0.1f, 0xFFu, 0, nan, 360) == HudSet::invalid);
+    CHECK(hud.set_clickable(1, "r", true));
+    CHECK(!hud.hit_test(0.5f, 0.5f, id, owner));       // inside the hole
+    CHECK(hud.hit_test(0.575f, 0.5f, id, owner) && id == "r"); // 75 px right (in [50, 100])
+    CHECK(!hud.hit_test(0.61f, 0.5f, id, owner));      // 110 px right (outside)
+
+    // Partial arc 0..90 deg (top-right quadrant): 45 deg = (+53, -53) px -> (0.553, 0.394) hits;
+    // 135 deg = (+53, +53) px -> (0.553, 0.606) misses.
+    CHECK(hud.set_ring(1, "r", 0.5f, 0.5f, 0.2f, 0.1f, 0x00FF00FFu, 0, 0.0f, 90.0f) == HudSet::ok);
+    CHECK(hud.hit_test(0.553f, 0.394f, id, owner) && id == "r");
+    CHECK(!hud.hit_test(0.553f, 0.606f, id, owner));
+    CHECK(!hud.hit_test(0.447f, 0.394f, id, owner));
+    // Counter-clockwise arc 90..0 covers the same top-right quadrant.
+    CHECK(hud.set_ring(1, "r", 0.5f, 0.5f, 0.2f, 0.1f, 0x00FF00FFu, 0, 90.0f, 0.0f) == HudSet::ok);
+    CHECK(hud.hit_test(0.553f, 0.394f, id, owner) && id == "r");
+    CHECK(!hud.hit_test(0.553f, 0.606f, id, owner));
+    // Zero-span arc is valid (for 0% progress rings) and never hits.
+    CHECK(hud.set_ring(1, "r", 0.5f, 0.5f, 0.2f, 0.1f, 0x00FF00FFu, 0, 45.0f, 45.0f) == HudSet::ok);
+    CHECK(!hud.hit_test(0.553f, 0.394f, id, owner));
+
+    // Python bindings: blse.hud_circle and blse.hud_ring.
+    fake::reset();
+    py::Api api = fake::api();
+    MessageBus bus;
+    {
+        PythonModule mod(api, bus, {"0.8", nullptr}, capture);
+        CHECK(mod.install());
+        HudOverlay ph;
+        mod.set_hud(&ph);
+        using fake::real;
+        Object* r = fake::call("hud_circle", {fake::str("dot"), real(0.5), real(0.5), real(0.05), fake::str("#C02020E0"), fake::str("#FFFFFF")});
+        CHECK(as_int(r) == 1 && ph.find(python_owner, "dot") && ph.find(python_owner, "dot")->kind == HudKind::circle &&
+              close_to(ph.find(python_owner, "dot")->radius, 0.05f) && ph.find(python_owner, "dot")->color == 0xC02020E0u &&
+              ph.find(python_owner, "dot")->border == 0xFFFFFFFFu);
+        py::decref(r);
+        CHECK(!fake::call("hud_circle", {fake::str("bad"), real(0.5), real(0.5), real(0.0)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        r = fake::call("hud_ring", {fake::str("arc"), real(0.5), real(0.5), real(0.15), real(0.1), fake::str("#303030A0"), fake::str("#FFFFFF80"), real(10.0), real(190.0)});
+        CHECK(as_int(r) == 1 && ph.find(python_owner, "arc") && ph.find(python_owner, "arc")->kind == HudKind::ring &&
+              close_to(ph.find(python_owner, "arc")->radius, 0.15f) && close_to(ph.find(python_owner, "arc")->inner_radius, 0.1f) &&
+              close_to(ph.find(python_owner, "arc")->start_angle, 10.0f) && close_to(ph.find(python_owner, "arc")->end_angle, 190.0f));
+        py::decref(r);
+        r = fake::call("hud_ring", {fake::str("full"), real(0.5), real(0.5), real(0.15), real(0.1)});
+        CHECK(as_int(r) == 1 && close_to(ph.find(python_owner, "full")->start_angle, 0.0f) && close_to(ph.find(python_owner, "full")->end_angle, 360.0f));
+        py::decref(r);
+        CHECK(!fake::call("hud_ring", {fake::str("bad"), real(0.5), real(0.5), real(0.1), real(0.15)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        mod.set_hud(nullptr);
+    }
+    fake::reset();
+
+    // C plugin API layout: hud_circle and hud_ring appended after remove_client_bone_callback.
+    CHECK(offsetof(BLSE_HostAPI, hud_circle) == offsetof(BLSE_HostAPI, remove_client_bone_callback) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_ring) == offsetof(BLSE_HostAPI, hud_circle) + sizeof(void*));
+}
+
+// ---------------------------------------------------------------- interface building blocks (0.8)
+namespace uifw {
+// Records what the glyph atlas asks of its textures.
+struct FakeAtlasBackend : HudGlyphAtlasBackend {
+    int pages = 0, uploads = 0, evict_calls = 0, clears = 0;
+    bool fail_create = false;
+    std::vector<std::vector<std::uint8_t>> texels; // page images (alpha), for checks
+    int size = 0;
+    bool create_page(int page, int page_size) override {
+        if (fail_create || page != pages) return false;
+        ++pages;
+        size = page_size;
+        texels.emplace_back(static_cast<std::size_t>(page_size) * page_size, static_cast<std::uint8_t>(0));
+        for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i) texels.back()[static_cast<std::size_t>(j) * page_size + i] = 255;
+        return true;
+    }
+    bool upload(int page, int x, int y, int w, int h, const std::uint8_t* alpha) override {
+        ++uploads;
+        if (page < 0 || page >= pages || x < 0 || y < 0 || x + w > size || y + h > size) return false;
+        auto& t = texels[static_cast<std::size_t>(page)];
+        for (int j = 0; j < h; ++j)
+            for (int i = 0; i < w; ++i) {
+                // Packed glyphs never overlap each other or the white block.
+                if (t[static_cast<std::size_t>(y + j) * size + x + i] != 0) return false;
+                t[static_cast<std::size_t>(y + j) * size + x + i] = alpha[static_cast<std::size_t>(j) * w + i] ? alpha[static_cast<std::size_t>(j) * w + i] : 1;
+            }
+        return true;
+    }
+    void before_evict(int) override { ++evict_calls; }
+    void clear_page(int page) override {
+        ++clears;
+        auto& t = texels[static_cast<std::size_t>(page)];
+        std::fill(t.begin(), t.end(), static_cast<std::uint8_t>(0));
+        for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i) t[static_cast<std::size_t>(j) * size + i] = 255;
+    }
+};
+// A binary file system for image files.
+struct ImgFile { const char* name; std::vector<unsigned char> data; std::size_t at; };
+std::vector<ImgFile> files;
+int opens = 0;
+void* open(const char* path) {
+    for (auto& f : files) if (!_stricmp(f.name, path)) { f.at = 0; ++opens; return &f; }
+    return nullptr;
+}
+void close(void*) {}
+int read(void* buffer, int size, void* h) {
+    auto* f = static_cast<ImgFile*>(h);
+    const std::size_t left = f->data.size() - f->at;
+    const int n = static_cast<int>(left < static_cast<std::size_t>(size) ? left : static_cast<std::size_t>(size));
+    std::memcpy(buffer, f->data.data() + f->at, static_cast<std::size_t>(n));
+    f->at += static_cast<std::size_t>(n);
+    return n;
+}
+unsigned size(void* h) { return static_cast<unsigned>(static_cast<ImgFile*>(h)->data.size()); }
+const char* find_first(const char*, int* handle) { *handle = 1; return nullptr; }
+const char* find_next(int) { return nullptr; }
+void find_close(int) {}
+// A 3x2 RGBA PNG: red, half-transparent green, transparent blue / white, black, 0x102040C8.
+const unsigned char png[] = {
+    0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x02,0x08,0x06,
+    0x00,0x00,0x00,0x9D,0x74,0x66,0x1A,0x00,0x00,0x00,0x20,0x49,0x44,0x41,0x54,0x78,0x9C,0x63,0xF8,0xCF,0xC0,0xF0,0x9F,0xE1,0x3F,0x43,
+    0x03,0x88,0x62,0xF8,0xFF,0xFF,0xFF,0x7F,0x06,0x06,0x86,0xFF,0x02,0x0A,0x0E,0x27,0x00,0x8B,0x81,0x0A,0xB0,0xA8,0xF1,0x23,0xCB,0x00,
+    0x00,0x00,0x00,0x49,0x45,0x4E,0x44,0xAE,0x42,0x60,0x82};
+// A 32-bit top-down BMP (BITMAPINFOHEADER, BI_RGB): w x h of `pixel(x, y)` (0xAARRGGBB).
+std::vector<unsigned char> bmp(int w, int h, std::uint32_t (*pixel)(int, int)) {
+    std::vector<unsigned char> b(54 + static_cast<std::size_t>(w) * h * 4, 0);
+    auto put32 = [&](std::size_t at, std::uint32_t v) { for (int i = 0; i < 4; ++i) b[at + i] = static_cast<unsigned char>(v >> (8 * i)); };
+    b[0] = 'B'; b[1] = 'M';
+    put32(2, static_cast<std::uint32_t>(b.size())); put32(10, 54); put32(14, 40);
+    put32(18, static_cast<std::uint32_t>(w)); put32(22, static_cast<std::uint32_t>(-h));
+    b[26] = 1; b[28] = 24; // 24 bits (WIC reads 32-bit BI_RGB BMPs as opaque anyway)
+    b.resize(54 + static_cast<std::size_t>(((w * 3 + 3) & ~3)) * h, 0);
+    put32(2, static_cast<std::uint32_t>(b.size()));
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const std::uint32_t p = pixel(x, y);
+            const std::size_t at = 54 + static_cast<std::size_t>(y) * ((w * 3 + 3) & ~3) + static_cast<std::size_t>(x) * 3;
+            b[at] = static_cast<unsigned char>(p); b[at + 1] = static_cast<unsigned char>(p >> 8); b[at + 2] = static_cast<unsigned char>(p >> 16);
+        }
+    return b;
+}
+std::uint32_t bmp_pixel(int x, int y) { return 0xFF000000u | (static_cast<std::uint32_t>(x * 40) << 16) | (static_cast<std::uint32_t>(y * 40) << 8) | 0x11u; }
+// TGA images: uncompressed 24-bit stored bottom row first, and RLE 32-bit top row first.
+std::vector<unsigned char> tga24() {
+    std::vector<unsigned char> t(18, 0);
+    t[2] = 2; t[12] = 2; t[14] = 2; t[16] = 24; t[17] = 0; // 2 x 2, bottom-up
+    const unsigned char rows[2][6] = {{0, 0, 255, 0, 255, 0}, {255, 0, 0, 255, 255, 255}}; // stored: bottom row (red, green), top row (blue, white)
+    for (const auto& r : rows) t.insert(t.end(), r, r + 6);
+    return t;
+}
+std::vector<unsigned char> tga32_rle() {
+    std::vector<unsigned char> t(18, 0);
+    t[2] = 10; t[12] = 3; t[14] = 1; t[16] = 32; t[17] = 0x28; // 3 x 1, top-down, 8 alpha bits
+    const unsigned char run[] = {0x81, 10, 20, 30, 128};          // 2 pixels B=10 G=20 R=30 A=128
+    const unsigned char raw[] = {0x00, 1, 2, 3, 255};              // 1 raw pixel
+    t.insert(t.end(), run, run + sizeof(run));
+    t.insert(t.end(), raw, raw + sizeof(raw));
+    return t;
+}
+}
+
+static void test_hud_ui_framework() {
+    SECTION("UI framework: glyph atlas, text layout, layers, clipping, rounded and gradient boxes, sprites");
+    // ---- Shelf packer: the white block first, rows, a full page.
+    {
+        HudAtlasPacker p(64);
+        int x = -1, y = -1;
+        CHECK(p.place(10, 8, x, y) && x == 5 && y == 0);       // after the 4x4 white block and a 1-pixel gap
+        CHECK(p.place(40, 12, x, y) && x == 16 && y == 0);
+        CHECK(p.place(20, 5, x, y) && x == 0 && y == 13);      // a new row below the tallest in the first
+        CHECK(!p.place(65, 4, x, y) && !p.place(0, 4, x, y) && !p.place(4, -1, x, y));
+        int placed = 0;
+        while (p.place(10, 10, x, y)) ++placed;
+        CHECK(placed > 10 && placed < 40);                     // until the page is full
+        p.reset();
+        CHECK(p.place(10, 8, x, y) && x == 5 && y == 0);
+    }
+    // ---- Glyph atlas through a recording backend.
+    {
+        uifw::FakeAtlasBackend backend;
+        HudGlyphAtlas atlas(1024, 4);
+        const int f = atlas.font("", 24, 700, false);
+        CHECK(f >= 1 && atlas.font("", 24, 700, false) == f && atlas.font("TAHOMA", 24, 700, false) == f);
+        const int fi = atlas.font("", 24, 700, true);
+        CHECK(fi >= 1 && fi != f && atlas.font("Georgia", 28, 400, false) > 0);
+        CHECK(!atlas.font("", 0, 700, false) && !atlas.font("", 24, 0, false) && !atlas.font(std::string(64, 'a'), 24, 400, false));
+        CHECK(atlas.line_height(f) >= 20 && atlas.line_height(f) <= 30 && atlas.line_height(999) == 0);
+        CHECK(atlas.advance2(f, 'A') > 10 && atlas.advance2(f, '\n') == 0 && atlas.advance2(f, 'i') < atlas.advance2(f, 'W'));
+        CHECK(!atlas.glyph(f, 'A', 0)); // no backend: nothing drawn, no crash
+        atlas.set_backend(&backend);
+        const HudGlyph* a0 = atlas.glyph(f, 'A', 0);
+        CHECK(a0 && a0->page == 0 && a0->w > 5 && a0->h > 5 && a0->adv2 == atlas.advance2(f, 'A') && backend.pages == 1 && backend.uploads == 1);
+        CHECK(a0 && a0->x >= 5 && a0->oy >= 0 && a0->oy + a0->h <= atlas.line_height(f) + 2);
+        const HudGlyph* again = atlas.glyph(f, 'A', 0);
+        CHECK(again == a0 && backend.uploads == 1);            // cached: no GDI, no upload
+        const HudGlyph* a1 = atlas.glyph(f, 'A', 1);
+        CHECK(a1 && a1 != a0 && backend.uploads == 2);         // the half-pixel phase is its own glyph
+        const HudGlyph* space = atlas.glyph(f, ' ', 0);
+        CHECK(space && space->w == 0 && space->page == -1 && space->adv2 > 0 && backend.uploads == 2);
+        CHECK(atlas.glyph(f, 0x0416, 0) && atlas.glyph(f, 0x00C9, 1) && atlas.glyph(f, 0x1F600, 0)); // Cyrillic, accents, a pair
+        CHECK(atlas.glyph_count() == 6 && atlas.page_count() == 1 && atlas.evictions() == 0);
+        // Many glyphs on tiny pages: pages are reused least recently used first, never more than 2.
+        uifw::FakeAtlasBackend tiny_backend;
+        HudGlyphAtlas tiny(64, 2);
+        tiny.set_backend(&tiny_backend);
+        const int big = tiny.font("", 40, 700, false);
+        int drawn = 0;
+        for (std::uint32_t c = 'A'; c <= 'Z'; ++c) {
+            tiny.next_frame();
+            if (tiny.glyph(big, c, 0)) ++drawn;
+        }
+        CHECK(drawn == 26 && tiny.page_count() == 2 && tiny_backend.pages == 2 && tiny.evictions() > 0 && tiny_backend.evict_calls == static_cast<int>(tiny.evictions()) &&
+              tiny_backend.clears == static_cast<int>(tiny.evictions()));
+        CHECK(tiny.glyph_count() < 26);                        // the evicted pages' glyphs are forgotten ...
+        const std::size_t before = tiny.uploads();
+        CHECK(tiny.glyph(big, 'A', 0) && tiny.uploads() == before + 1); // ... and made again when needed
+        // The direct ASCII cache never hands out a glyph on an evicted or missing page.
+        for (int round = 0; round < 3; ++round) {
+            for (std::uint32_t c = 'A'; c <= 'Z'; ++c) {
+                tiny.next_frame();
+                const HudGlyph* g = tiny.glyph(big, c, round & 1);
+                CHECK(g && g->page >= 0 && g->page < tiny.page_count());
+            }
+        }
+        CHECK(tiny.glyph_count() <= 52 && tiny.page_count() == 2);
+        tiny.drop_pages();
+        CHECK(tiny.glyph_count() == 0 && tiny.page_count() == 0 && tiny.font_count() == 1);
+        // A different backend forgets the cached ASCII glyphs (spaces included); advances stay.
+        {
+            uifw::FakeAtlasBackend first, second;
+            HudGlyphAtlas sw(1024, 2);
+            sw.set_backend(&first);
+            const int sf = sw.font("", 20, 700, false);
+            const int adv_a = sw.advance2(sf, 'a');
+            CHECK(sw.glyph(sf, 'a', 0) && sw.glyph(sf, ' ', 0) && sw.glyph_count() == 2);
+            sw.set_backend(&second);
+            CHECK(sw.glyph_count() == 0 && sw.advance2(sf, 'a') == adv_a);
+            const HudGlyph* g = sw.glyph(sf, 'a', 0);
+            CHECK(g && g->page == 0 && second.uploads == 1 && sw.glyph_count() == 1);
+            const std::uint32_t gen = sw.generation();
+            sw.reset();
+            CHECK(sw.generation() != gen && sw.glyph_count() == 0 && sw.font_count() == 0);
+        }
+        // A failing backend: no page, no glyph, no crash.
+        uifw::FakeAtlasBackend broken;
+        broken.fail_create = true;
+        HudGlyphAtlas failing(256, 2);
+        failing.set_backend(&broken);
+        const int ff = failing.font("", 20, 400, false);
+        CHECK(!failing.glyph(ff, 'x', 0) && !failing.ensure_page() && failing.page_count() == 0);
+        atlas.reset();
+        CHECK(atlas.font_count() == 0 && atlas.glyph_count() == 0);
+    }
+    // ---- Glyphs from the atlas line up as the whole line would: same width, nearly the same ink.
+    {
+        HudGlyph g;
+        std::vector<std::uint8_t> alpha;
+        CHECK(hud_rasterize_glyph_for_tests('B', "", 24, 700, false, 0, g, alpha) && g.w > 0 && alpha.size() == static_cast<std::size_t>(g.w) * g.h);
+        CHECK(hud_rasterize_glyph_for_tests(' ', "", 24, 700, false, 0, g, alpha) && g.w == 0 && alpha.empty() && g.adv2 > 0);
+        int bw = 0, bh = 0, tw = 0, th = 0;
+        std::vector<std::uint8_t> line;
+        const std::wstring word = L"Bloodlines";
+        CHECK(hud_d3d9_rasterize_text_for_tests(word, "", 24, 700, false, bw, bh, tw, th, line));
+        long line_ink = 0, glyph_ink = 0;
+        for (const std::uint8_t a : line) line_ink += a;
+        int pen2 = 2; // the line renderer's 2-half-pixel margin
+        int sum2 = 0;
+        for (const wchar_t c : word) {
+            CHECK(hud_rasterize_glyph_for_tests(static_cast<std::uint32_t>(c), "", 24, 700, false, pen2 & 1, g, alpha));
+            for (const std::uint8_t a : alpha) glyph_ink += a;
+            pen2 += g.adv2;
+            sum2 += g.adv2;
+        }
+        CHECK((sum2 + 1) / 2 == tw);                           // measuring and drawing agree with the old renderer
+        CHECK(line_ink > 0 && std::labs(glyph_ink - line_ink) * 10 < line_ink);
+    }
+    // ---- Layout: line breaks, wrapping after spaces, long words, trailing spaces, pairs kept whole.
+    {
+        HudGlyphAtlas& atlas = hud_glyph_atlas();
+        const int f = atlas.font("", 20, 700, false);
+        std::vector<HudTextLine> lines;
+        auto adv = [&](const std::wstring& s) { int w = 0; for (const wchar_t c : s) w += atlas.advance2(f, c); return w; };
+        auto text_of = [&](const std::wstring& s, const HudTextLine& l) { return s.substr(static_cast<std::size_t>(l.start), static_cast<std::size_t>(l.end - l.start)); };
+        const std::wstring hello = L"Hello world";
+        CHECK(hud_layout_text(atlas, f, hello.c_str(), static_cast<int>(hello.size()), 0, lines) == adv(hello) && lines.size() == 1 &&
+              lines[0].start == 0 && lines[0].end == 11);
+        const std::wstring two = L"Blood\nPool  ";
+        hud_layout_text(atlas, f, two.c_str(), static_cast<int>(two.size()), 0, lines);
+        CHECK(lines.size() == 2 && text_of(two, lines[0]) == L"Blood" && text_of(two, lines[1]) == L"Pool" && lines[1].width2 == adv(L"Pool"));
+        const std::wstring para = L"The Prince of Los Angeles awaits you";
+        const int room = adv(L"The Prince of ") + 2; // "The Prince of" fits, "Los" does not
+        const int widest = hud_layout_text(atlas, f, para.c_str(), static_cast<int>(para.size()), room, lines);
+        CHECK(lines.size() >= 3 && text_of(para, lines[0]) == L"The Prince of" && lines[0].width2 == adv(L"The Prince of"));
+        bool fits = true;
+        for (const auto& l : lines) fits = fits && l.width2 <= room && (l.end == l.start || para[static_cast<std::size_t>(l.end - 1)] != L' ');
+        CHECK(fits && widest <= room);
+        const std::wstring longword = L"Antediluvian";
+        hud_layout_text(atlas, f, longword.c_str(), static_cast<int>(longword.size()), adv(L"Ante"), lines);
+        CHECK(lines.size() >= 3 && lines[0].end - lines[0].start >= 1);
+        std::wstring joined;
+        for (const auto& l : lines) joined += text_of(longword, l);
+        CHECK(joined == longword);                             // broken before the letter that does not fit, nothing lost
+        const std::wstring pair = L"ab\U0001F600cd";
+        hud_layout_text(atlas, f, pair.c_str(), static_cast<int>(pair.size()), 1, lines); // every character on its own line
+        bool whole = true;
+        for (const auto& l : lines) whole = whole && !(pair[static_cast<std::size_t>(l.start)] >= 0xDC00 && pair[static_cast<std::size_t>(l.start)] <= 0xDFFF);
+        CHECK(whole && lines.size() == 5);
+        const std::wstring blank = L"a\n\nb";
+        hud_layout_text(atlas, f, blank.c_str(), static_cast<int>(blank.size()), 0, lines);
+        CHECK(lines.size() == 3 && lines[1].width2 == 0);
+        // Trailing spaces overflowing max_width do not create a ghost empty line or double a following newline.
+        const std::wstring trail = L"Hello   ";
+        hud_layout_text(atlas, f, trail.c_str(), static_cast<int>(trail.size()), adv(L"Hello") + 1, lines);
+        CHECK(lines.size() == 1 && text_of(trail, lines[0]) == L"Hello");
+        const std::wstring trail_nl = L"Hello   \nHi";
+        hud_layout_text(atlas, f, trail_nl.c_str(), static_cast<int>(trail_nl.size()), adv(L"Hello") + 1, lines);
+        CHECK(lines.size() == 2 && text_of(trail_nl, lines[0]) == L"Hello" && text_of(trail_nl, lines[1]) == L"Hi");
+        const std::wstring trail_nl2 = L"Hello   \n\nHi";
+        hud_layout_text(atlas, f, trail_nl2.c_str(), static_cast<int>(trail_nl2.size()), adv(L"Hello") + 1, lines);
+        CHECK(lines.size() == 3 && text_of(trail_nl2, lines[0]) == L"Hello" && lines[1].width2 == 0 && text_of(trail_nl2, lines[2]) == L"Hi");
+        CHECK(hud_layout_text(atlas, f, L"", 0, 0, lines) == 0 && lines.empty());
+        CHECK(hud_line_advance(20, 1.5f) == 30 && hud_line_advance(20, 0.0f) == 20 && hud_line_advance(1, 0.5f) == 1);
+        // Measuring: one line as the old whole-line renderer, blocks with line spacing.
+        int w = 0, h = 0, n = 0, bw = 0, bh = 0, tw = 0, th = 0;
+        std::vector<std::uint8_t> alpha;
+        CHECK(hud_measure_text_px(L"Blood: 10", "", 24, 700, false, 0, 1.0f, w, h, &n) && n == 1);
+        CHECK(hud_d3d9_rasterize_text_for_tests(L"Blood: 10", "", 24, 700, false, bw, bh, tw, th, alpha) && w == tw && h == th);
+        CHECK(hud_measure_text_px(L"one\ntwo\nthree", "", 24, 700, false, 0, 1.5f, w, h, &n) && n == 3 && h == th + 2 * hud_line_advance(th, 1.5f));
+        CHECK(hud_measure_text_px(L"", "", 24, 700, false, 0, 1.0f, w, h, &n) && w == 0 && h == 0 && n == 0);
+        // The public measure: UTF-8, defaults, validation.
+        int pw = 0, ph = 0, plines = 0;
+        CHECK(hud_measure_text("Blood: 10", 24, nullptr, 0, 0, 0, 1.0f, pw, ph, &plines) && pw == tw && ph == th && plines == 1);
+        CHECK(hud_measure_text("The Prince of Los Angeles awaits you", 20, "", 0, 0, 120, 1.0f, pw, ph, &plines) && plines >= 2 && pw <= 120);
+        CHECK(hud_measure_text("\xC3\x89lys\xC3\xA9" "e", 20, "Georgia", 400, BLSE_FONT_ITALIC, 0, 1.0f, pw, ph) && pw > 20);
+        CHECK(!hud_measure_text(nullptr, 24, nullptr, 0, 0, 0, 1, pw, ph) && !hud_measure_text("x", 7, nullptr, 0, 0, 0, 1, pw, ph) &&
+              !hud_measure_text("x", 24, "bad/face", 0, 0, 0, 1, pw, ph) && !hud_measure_text("x", 24, nullptr, 50, 0, 0, 1, pw, ph) &&
+              !hud_measure_text("x", 24, nullptr, 0, 8, 0, 1, pw, ph) && !hud_measure_text("x", 24, nullptr, 0, 0, -1, 1, pw, ph) &&
+              !hud_measure_text("x", 24, nullptr, 0, 0, 0, 5.0f, pw, ph) &&
+              !hud_measure_text(std::string(max_hud_text_bytes + 1, 'x').c_str(), 24, nullptr, 0, 0, 0, 1, pw, ph));
+    }
+    // ---- Rounded boxes and gradients (geometry).
+    {
+        std::vector<float> o;
+        hud_rounded_rect_outline(100, 40, 0, o);
+        CHECK(o.size() == 8 && o[0] == -50 && o[1] == -20 && o[4] == 50 && o[5] == 20);
+        hud_rounded_rect_outline(100, 40, 10, o);
+        const int n = static_cast<int>(o.size() / 2);
+        float area2 = 0, max_x = -1e9f, max_y = -1e9f;
+        bool inside = true;
+        for (int i = 0; i < n; ++i) {
+            const int j = (i + 1) % n;
+            area2 += o[2 * i] * o[2 * j + 1] - o[2 * j] * o[2 * i + 1];
+            inside = inside && std::fabs(o[2 * i]) <= 50.001f && std::fabs(o[2 * i + 1]) <= 20.001f;
+            max_x = (std::max)(max_x, o[2 * i]);
+            max_y = (std::max)(max_y, o[2 * i + 1]);
+        }
+        CHECK(n > 12 && inside && area2 > 0 && std::fabs(max_x - 50) < 1e-3f && std::fabs(max_y - 20) < 1e-3f); // clockwise on screen
+        CHECK(std::fabs(area2 / 2 - (100.0f * 40 - (4 - 3.14159f) * 100)) < 40);                                // corners cut by quarter circles
+        hud_rounded_rect_outline(20, 10, 50, o);              // the radius is clamped to half the smaller side
+        bool clamped = true;
+        for (std::size_t i = 0; i + 1 < o.size(); i += 2) clamped = clamped && std::fabs(o[i]) <= 10.001f && std::fabs(o[i + 1]) <= 5.001f;
+        CHECK(clamped && o.size() > 8);
+        hud_rounded_rect_outline(0, 10, 2, o);
+        CHECK(o.empty());
+
+        CHECK(hud_lerp_color(0xFF000000u, 0xFFFFFFFFu, 0.5f) == 0xFF808080u && hud_lerp_color(0x10203040u, 0xFFFFFFFFu, 0.0f) == 0x10203040u &&
+              hud_lerp_color(0x10203040u, 0xFFFFFFFFu, 1.0f) == 0xFFFFFFFFu);
+        std::vector<HudD3D9ColorVertex> v;
+        const std::uint32_t red = 0xFFFF0000u, blue = 0xFF0000FFu;
+        const std::uint32_t vertical[4] = {red, red, blue, blue};
+        hud_gradient_rect(v, 10, 10, 110, 60, vertical);
+        CHECK(v.size() == 6 && v[0].color == red && v[2].color == blue && v[0].x == 9.5f);
+        v.clear();
+        hud_aa_box_fill(v, 200, 100, 120, 60, 12, 0, vertical);
+        bool finite = true, clear_edge = false;
+        float top_y = 1e9f, bottom_y = -1e9f;
+        std::uint32_t top_c = 0, bottom_c = 0;
+        for (const auto& p : v) {
+            finite = finite && std::isfinite(p.x) && std::isfinite(p.y);
+            if ((p.color >> 24) == 0) { clear_edge = true; continue; }
+            if (p.y < top_y) { top_y = p.y; top_c = p.color; }
+            if (p.y > bottom_y) { bottom_y = p.y; bottom_c = p.color; }
+        }
+        CHECK(!v.empty() && v.size() % 3 == 0 && finite && clear_edge);
+        CHECK(((top_c >> 16) & 0xFF) > 0xF0 && (top_c & 0xFF) < 0x10 && ((bottom_c >> 16) & 0xFF) < 0x10 && (bottom_c & 0xFF) > 0xF0);
+        v.clear();
+        const std::uint32_t solid[4] = {red, red, red, red};
+        hud_aa_box_fill(v, 200, 100, 120, 60, 0, 30, solid);  // turned, square
+        CHECK(!v.empty() && v.size() % 3 == 0);
+        v.clear();
+        hud_aa_box_border(v, 200, 100, 120, 60, 12, 15, red);
+        CHECK(!v.empty() && v.size() % 3 == 0);
+        v.clear();
+        const std::uint32_t none[4] = {0, 0, 0, 0};
+        hud_aa_box_fill(v, 200, 100, 120, 60, 12, 0, none);
+        hud_aa_box_border(v, 200, 100, 0, 60, 12, 0, red);
+        CHECK(v.empty());
+        // Clicks follow the rounded shape (also turned).
+        CHECK(point_in_rounded_rect(100, 100, 100, 50, 20, 0, 100, 100) && point_in_rounded_rect(100, 100, 100, 50, 20, 0, 52, 100));
+        CHECK(!point_in_rounded_rect(100, 100, 100, 50, 20, 0, 51, 76));  // the cut corner
+        CHECK(point_in_rounded_rect(100, 100, 100, 50, 0, 0, 51, 76));    // square: the corner is in
+        CHECK(!point_in_rounded_rect(100, 100, 100, 50, 20, 0, 151, 100));
+        CHECK(point_in_rounded_rect(100, 100, 100, 20, 5, 90, 100, 145) && !point_in_rounded_rect(100, 100, 100, 20, 5, 90, 145, 100));
+        HudGradient g = HudGradient::none;
+        CHECK(parse_gradient("Vertical", g) && g == HudGradient::vertical && parse_gradient("horizontal", g) && g == HudGradient::horizontal &&
+              parse_gradient("none", g) && g == HudGradient::none && !parse_gradient("diagonal", g) && !parse_gradient(nullptr, g));
+    }
+    // ---- Layers, clipping, element limits and the new setters.
+    {
+        HudOverlay hud;
+        hud.set_screen_size(1000, 500);
+        std::string id;
+        Owner owner = 0;
+        CHECK(hud.set_box(1, "panel", 0.1f, 0.1f, 0.5f, 0.5f, 0x202020FFu, 0) == HudSet::ok);
+        CHECK(hud.set_box(1, "tooltip", 0.2f, 0.2f, 0.1f, 0.1f, 0xFFFFFFFFu, 0) == HudSet::ok);
+        CHECK(hud.set_box(2, "other", 0.2f, 0.2f, 0.1f, 0.1f, 0xFF0000FFu, 0) == HudSet::ok);
+        for (const char* e : {"panel", "tooltip"}) CHECK(hud.set_clickable(1, e, true));
+        CHECK(hud.set_clickable(2, "other", true));
+        auto order_ids = [&]() {
+            std::string s;
+            for (const std::size_t i : hud.draw_order()) s += hud.elements()[i].id + " ";
+            return s;
+        };
+        CHECK(order_ids() == "panel tooltip other ");          // creation order while all layers are 0
+        CHECK(hud.hit_test(0.25f, 0.25f, id, owner) && id == "other" && owner == 2);
+        CHECK(hud.set_z(1, "tooltip", 100) && order_ids() == "panel other tooltip ");
+        CHECK(hud.hit_test(0.25f, 0.25f, id, owner) && id == "tooltip" && owner == 1);
+        CHECK(hud.set_z(1, "panel", 100) && order_ids() == "other panel tooltip "); // equal layers keep creation order
+        CHECK(hud.set_z(1, "panel", -5) && order_ids() == "panel other tooltip ");
+        CHECK(!hud.set_z(1, "missing", 1) && !hud.set_z(1, "panel", max_hud_z + 1) && !hud.set_z(1, "panel", min_hud_z - 1));
+        CHECK(hud.set(1, "panel", "now text", 0.1f, 0.1f, 0xFFFFFFFFu, 20) == HudSet::ok && hud.find(1, "panel")->z == -5); // kept when set again
+        CHECK(hud.set_box(1, "panel", 0.1f, 0.1f, 0.5f, 0.5f, 0x202020FFu, 0) == HudSet::ok);
+        CHECK(hud.remove(2, "other") && order_ids() == "panel tooltip ");
+        // Clipping: a list row scrolled out of its list's rectangle is not clicked; what is below is.
+        CHECK(hud.set_box(1, "row", 0.15f, 0.55f, 0.3f, 0.1f, 0x404040FFu, 0) == HudSet::ok && hud.set_clickable(1, "row", true));
+        CHECK(hud.hit_test(0.3f, 0.62f, id, owner) && id == "row");
+        CHECK(hud.set_clip(1, "row", 0.1f, 0.1f, 0.5f, 0.5f));    // the list: y 0.1 .. 0.6
+        CHECK(hud.hit_test(0.3f, 0.58f, id, owner) && id == "row");
+        CHECK(!hud.hit_test(0.3f, 0.62f, id, owner) && id.empty()); // below the list: nothing (the panel ends at 0.6)
+        CHECK(HudOverlay::inside_clip(*hud.find(1, "row"), 0.3f, 0.58f) && !HudOverlay::inside_clip(*hud.find(1, "row"), 0.3f, 0.61f));
+        CHECK(!hud.set_clip(1, "row", 0, 0, 0, 0.5f) && !hud.set_clip(1, "row", -2, 0, 1, 1) && !hud.set_clip(1, "row", 0, 0, 3.5f, 1) &&
+              !hud.set_clip(1, "nope", 0, 0, 1, 1) && !hud.set_clip(1, "row", std::numeric_limits<float>::quiet_NaN(), 0, 1, 1));
+        CHECK(hud.clear_clip(1, "row") && !hud.find(1, "row")->has_clip && hud.hit_test(0.3f, 0.62f, id, owner) && id == "row");
+        CHECK(!hud.clear_clip(1, "nope"));
+        // Rounded corners: clicks miss the cut corners.
+        CHECK(hud.set_box(1, "card", 0.7f, 0.1f, 0.2f, 0.2f, 0x303030FFu, 0) == HudSet::ok && hud.set_clickable(1, "card", true));
+        CHECK(hud.hit_test(0.701f, 0.102f, id, owner) && id == "card");
+        CHECK(hud.set_corner_radius(1, "card", 0.05f) && hud.find(1, "card")->corner_radius == 0.05f);
+        CHECK(!hud.hit_test(0.701f, 0.102f, id, owner) && hud.hit_test(0.8f, 0.2f, id, owner) && id == "card");
+        CHECK(!hud.set_corner_radius(1, "card", 0.6f) && !hud.set_corner_radius(1, "card", -0.1f));
+        CHECK(hud.set(1, "label", "x", 0, 0, 0xFFFFFFFFu, 20) == HudSet::ok && !hud.set_corner_radius(1, "label", 0.01f));
+        CHECK(hud.set_input(1, "field", 0.1f, 0.8f, 0.3f, 0.05f, "", 20, 64, 0, 0, 0xFFFFFFFFu) == HudSet::ok && hud.set_corner_radius(1, "field", 0.01f));
+        // Gradients (boxes only).
+        CHECK(hud.set_gradient(1, "card", HudGradient::vertical, 0x000000FFu) && hud.find(1, "card")->gradient == HudGradient::vertical &&
+              hud.find(1, "card")->color2 == 0x000000FFu);
+        CHECK(hud.set_gradient(1, "card", HudGradient::none, 0x123456FFu) && hud.find(1, "card")->color2 == 0);
+        CHECK(!hud.set_gradient(1, "label", HudGradient::horizontal, 0xFFu) && !hud.set_gradient(1, "card", static_cast<HudGradient>(7), 0xFFu));
+        // Wrapping (text only).
+        CHECK(hud.set_wrap(1, "label", 0.25f, 1.25f) && hud.find(1, "label")->wrap_width == 0.25f && hud.find(1, "label")->line_spacing == 1.25f);
+        CHECK(!hud.set_wrap(1, "label", 1.5f, 1) && !hud.set_wrap(1, "label", 0.2f, 0.1f) && !hud.set_wrap(1, "card", 0.2f, 1));
+        // Longer texts (quest and item descriptions).
+        CHECK(hud.set(1, "desc", std::string(max_hud_text_bytes, 'a').c_str(), 0, 0, 0xFFFFFFFFu, 16) == HudSet::ok);
+        // Sprites: paths, UVs, rotation, size.
+        CHECK(hud.set_sprite(1, "icon", "materials/mymod/icons/sword.png", 0.1f, 0.1f, 0.05f, 0.08f, 0xFFFFFFFFu) == HudSet::ok);
+        const HudElement* icon = hud.find(1, "icon");
+        CHECK(icon && icon->kind == HudKind::sprite && icon->path == "materials/mymod/icons/sword.png" && icon->u1 == 1 && icon->v1 == 1);
+        float w = 0, h = 0;
+        CHECK(hud.size_of(1, "icon", w, h) && w == 0.05f && h == 0.08f);
+        CHECK(hud.set_sprite_uv(1, "icon", 0.25f, 0.5f, 0.5f, 0.75f) && hud.find(1, "icon")->u0 == 0.25f && hud.find(1, "icon")->v1 == 0.75f);
+        CHECK(hud.set_sprite(1, "icon", "materials/mymod/icons/sword.png", 0.2f, 0.1f, 0.05f, 0.08f, 0xFFFFFFFFu) == HudSet::ok &&
+              hud.find(1, "icon")->u0 == 0.25f);              // the same image: its part stays
+        CHECK(hud.set_sprite(1, "icon", "sprites/shield.TGA", 0.2f, 0.1f, 0.05f, 0.08f, 0xFFFFFFFFu) == HudSet::ok &&
+              hud.find(1, "icon")->u0 == 0 && hud.find(1, "icon")->u1 == 1); // another image: all of it
+        CHECK(!hud.set_sprite_uv(1, "icon", 0, 0, 5, 1) && !hud.set_sprite_uv(1, "card", 0, 0, 1, 1));
+        CHECK(hud.set_rotation(1, "icon", 45) && hud.set_clickable(1, "icon", true));
+        for (const char* bad : {"", "/abs.png", "\\abs.png", "c:/x.png", "../up.png", "a/../b.png", "noext", "image.vtf", "bad|char.png"})
+            CHECK(hud.set_sprite(1, "icon2", bad, 0, 0, 0.1f, 0.1f, 0xFFFFFFFFu) == HudSet::invalid);
+        CHECK(valid_sprite_path("ui/My Icons/item 01.jpeg") && valid_sprite_path("a.GIF") && valid_sprite_path("b.tiff") && !valid_sprite_path(nullptr) &&
+              !valid_sprite_path(std::string(260, 'a').append(".png").c_str()));
+        // The element limit is 1024 now; the O(1) hash index, clickable order, in-menus count and layout version stay consistent.
+        HudOverlay many;
+        many.set_screen_size(1920, 1080);
+        for (int i = 0; i < static_cast<int>(max_hud_elements); ++i)
+            CHECK(many.set_box(3, ("b" + std::to_string(i)).c_str(), 0, 0, 0.1f, 0.1f, 0xFFu, 0) == HudSet::ok || (std::printf("at %d\n", i), false));
+        CHECK(many.elements().size() == 1024 && many.set_box(3, "one more", 0, 0, 0.1f, 0.1f, 0xFFu, 0) == HudSet::full);
+        CHECK(!many.has_in_menus() && many.set_in_menus(3, "b5", true) && many.has_in_menus());
+        CHECK(many.set_z(3, "b0", 1) && many.draw_order().back() == 0 && many.draw_order().front() == 1);
+        CHECK(many.set_z(3, "b0", 0) && many.draw_order().front() == 0 && many.draw_order().back() == 1023);
+        const std::uint32_t v_before = many.layout_version();
+        CHECK(many.set_box(3, "b10", 0, 0, 0.1f, 0.1f, 0x112233FFu, 0) == HudSet::ok && many.layout_version() == v_before); // color-only update keeps layout_version
+        CHECK(many.set_clickable(3, "b512", true) && many.layout_version() != v_before);
+        {
+            std::string hid;
+            Owner hown = 0;
+            CHECK(many.hit_test(0.05f, 0.05f, hid, hown) && hid == "b512" && hown == 3);
+        }
+        // Remove half the elements, re-insert new ids up to 1024, verify hash index and counts stay exact.
+        for (int i = 0; i < 1024; i += 2) CHECK(many.remove(3, ("b" + std::to_string(i)).c_str()));
+        CHECK(many.elements().size() == 512 && many.has_in_menus() && !many.find(3, "b512"));
+        for (int i = 0; i < 512; ++i) CHECK(many.set_box(4, ("c" + std::to_string(i)).c_str(), 0.2f, 0.2f, 0.1f, 0.1f, 0xFFu, 0) == HudSet::ok);
+        CHECK(many.elements().size() == 1024 && many.find(3, "b5") != nullptr && many.find(4, "c511") != nullptr);
+        many.remove_owner(3);
+        CHECK(many.elements().size() == 512 && !many.has_in_menus() && many.find(3, "b5") == nullptr && many.find(4, "c0") != nullptr);
+        many.remove_owner(4);
+        CHECK(many.elements().empty() && many.draw_order().empty());
+        // layout_version (the idle hover cache's key) moves on every change a hit test can see, and only then.
+        {
+            HudOverlay lv;
+            lv.set_screen_size(1000, 1000);
+            CHECK(lv.set(1, "t", "Hello", 0.1f, 0.1f, 0xFFFFFFFFu, 20) == HudSet::ok && lv.set_clickable(1, "t", true));
+            std::uint32_t v = lv.layout_version();
+            CHECK(lv.set(1, "t", "Hello", 0.1f, 0.1f, 0x00FF00FFu, 20) == HudSet::ok && lv.layout_version() == v); // color only
+            CHECK(lv.set(1, "t", "Hello!", 0.1f, 0.1f, 0x00FF00FFu, 20) == HudSet::ok && lv.layout_version() != v);
+            const HudElement* te = lv.find(1, "t");
+            CHECK(te && te->text == L"Hello!" && te->text_wide == 0 && te->layout_font == 0);
+            v = lv.layout_version();
+            CHECK(lv.set(1, "t", "H\xC3\xA9llo", 0.1f, 0.1f, 0x00FF00FFu, 20) == HudSet::ok && lv.layout_version() != v); // non-ASCII
+            te = lv.find(1, "t");
+            CHECK(te && te->text == L"H\x00E9llo");
+            v = lv.layout_version();
+            CHECK(lv.set(1, "t", "H\xC3\xA9llo", 0.1f, 0.1f, 0x00FF00FFu, 20) == HudSet::ok && lv.layout_version() == v); // same non-ASCII
+            CHECK(lv.set_font(1, "t", "Georgia", 400, 0) && lv.layout_version() != v);
+            v = lv.layout_version();
+            CHECK(lv.set_font(1, "t", "Georgia", 400, 0) && lv.layout_version() == v); // unchanged font
+            CHECK(lv.set_align(1, "t", HudAlign::center) && lv.layout_version() != v);
+            v = lv.layout_version();
+            lv.set_menus_only(true);
+            CHECK(lv.layout_version() != v);
+            v = lv.layout_version();
+            lv.set_menus_only(true);
+            CHECK(lv.layout_version() == v);
+            lv.set_menus_only(false);
+            lv.note_layout_changed();
+            CHECK(lv.layout_version() != v);
+            // A hovered (clickable) box that goes away, or stops being clickable, is no longer hit.
+            CHECK(lv.set_box(1, "b", 0.5f, 0.5f, 0.2f, 0.2f, 0xFFu, 0) == HudSet::ok && lv.set_clickable(1, "b", true));
+            std::string hid;
+            Owner hown = 0;
+            CHECK(lv.hit_test(0.6f, 0.6f, hid, hown) && hid == "b");
+            v = lv.layout_version();
+            CHECK(lv.set_clickable(1, "b", false) && lv.layout_version() != v && !lv.hit_test(0.6f, 0.6f, hid, hown));
+            CHECK(lv.set_clickable(1, "b", true) && lv.hit_test(0.6f, 0.6f, hid, hown));
+            v = lv.layout_version();
+            CHECK(lv.remove(1, "b") && lv.layout_version() != v && !lv.hit_test(0.6f, 0.6f, hid, hown) && hid.empty());
+            // A kind change away from an input drops it from the clickable order.
+            CHECK(lv.set_input(1, "in", 0.5f, 0.5f, 0.2f, 0.1f, "x", 20, 10, 0x000000FFu, 0xFFFFFFFFu, 0xFFFFFFFFu) == HudSet::ok);
+            CHECK(lv.hit_test(0.55f, 0.55f, hid, hown) && hid == "in");
+            CHECK(lv.set_box(1, "in", 0.5f, 0.5f, 0.2f, 0.1f, 0xFFu, 0) == HudSet::ok && !lv.hit_test(0.55f, 0.55f, hid, hown));
+        }
+        // Atlas generation increments on reset so cached element font ids and layouts invalidate cleanly.
+        const std::uint32_t gen0 = hud_glyph_atlas().generation();
+        hud_glyph_atlas().reset();
+        CHECK(hud_glyph_atlas().generation() != gen0);
+    }
+    // ---- Image files: WIC formats and TGA by BLSE; mipmaps; sizes through the file system.
+    {
+        int w = 0, h = 0;
+        std::vector<std::uint32_t> px;
+        CHECK(hud_decode_image(uifw::png, sizeof(uifw::png), w, h, px) && w == 3 && h == 2 && px.size() == 6);
+        CHECK(px.size() == 6 && px[0] == 0xFFFF0000u && px[1] == 0x8000FF00u && (px[2] >> 24) == 0 && px[3] == 0xFFFFFFFFu && px[4] == 0xFF000000u &&
+              px[5] == 0xC8102040u);                         // straight (not premultiplied) alpha
+        const std::vector<unsigned char> b = uifw::bmp(4, 3, uifw::bmp_pixel);
+        CHECK(hud_decode_image(b.data(), b.size(), w, h, px) && w == 4 && h == 3 && px.size() == 12 && px[0] == uifw::bmp_pixel(0, 0) &&
+              px[11] == uifw::bmp_pixel(3, 2));
+        const std::vector<unsigned char> t24 = uifw::tga24();
+        CHECK(hud_decode_image(t24.data(), t24.size(), w, h, px) && w == 2 && h == 2 && px.size() == 4);
+        CHECK(px.size() == 4 && px[0] == 0xFF0000FFu && px[1] == 0xFFFFFFFFu && px[2] == 0xFFFF0000u && px[3] == 0xFF00FF00u); // top row first
+        const std::vector<unsigned char> t32 = uifw::tga32_rle();
+        CHECK(hud_decode_image(t32.data(), t32.size(), w, h, px) && w == 3 && h == 1 && px.size() == 3);
+        CHECK(px.size() == 3 && px[0] == 0x801E140Au && px[1] == 0x801E140Au && px[2] == 0xFF030201u);
+        std::vector<unsigned char> cut(t32.begin(), t32.end() - 3);
+        CHECK(!hud_decode_image(cut.data(), cut.size(), w, h, px) && w == 0 && px.empty()); // truncated RLE
+        const unsigned char junk[] = "not an image at all, really not";
+        CHECK(!hud_decode_image(junk, sizeof(junk), w, h, px) && !hud_decode_image(nullptr, 10, w, h, px));
+        // Mipmaps weigh colors by alpha (no dark fringes around icons).
+        std::vector<std::uint32_t> src = {0xFFFF0000u, 0x00000000u, 0x00000000u, 0x00000000u}, mip;
+        int mw = 0, mh = 0;
+        hud_mip_down(src, 2, 2, mip, mw, mh);
+        CHECK(mw == 1 && mh == 1 && mip.size() == 1 && mip[0] == 0x40FF0000u);
+        src.assign(static_cast<std::size_t>(5) * 3, 0xFF204060u);
+        hud_mip_down(src, 5, 3, mip, mw, mh);
+        CHECK(mw == 2 && mh == 1 && mip[0] == 0xFF204060u && mip[1] == 0xFF204060u);
+        // Sizes through the game's file system (cached: read once).
+        uifw::files.clear();
+        uifw::files.push_back({"materials/ui/gem.png", std::vector<unsigned char>(uifw::png, uifw::png + sizeof(uifw::png)), 0});
+        uifw::files.push_back({"materials/ui/frame.tga", uifw::tga24(), 0});
+        uifw::files.push_back({"materials/ui/broken.png", std::vector<unsigned char>(junk, junk + sizeof(junk)), 0});
+        const GameFileFunctions fns = {uifw::open, uifw::close, uifw::read, uifw::size, uifw::find_first, uifw::find_next, uifw::find_close};
+        set_game_file_functions(&fns, GetCurrentThreadId());
+        uifw::opens = 0;
+        CHECK(hud_image_file_size("materials/ui/gem.png", w, h) && w == 3 && h == 2 && uifw::opens == 1);
+        CHECK(hud_image_file_size("MATERIALS/UI/GEM.PNG", w, h) && w == 3 && uifw::opens == 1);
+        CHECK(hud_image_file_size("materials/ui/frame.tga", w, h) && w == 2 && h == 2);
+        CHECK(!hud_image_file_size("materials/ui/broken.png", w, h) && w == 0 && !hud_image_file_size("materials/ui/missing.png", w, h));
+        CHECK(!hud_image_file_size("../escape.png", w, h) && !hud_image_file_size(nullptr, w, h));
+        // Python: blse.hud_image_size.
+        fake::reset();
+        py::Api api = fake::api();
+        MessageBus bus;
+        {
+            PythonModule mod(api, bus, {"0.8", nullptr}, capture);
+            CHECK(mod.install());
+            Object* r = fake::call("hud_image_size", {fake::str("materials/ui/gem.png")});
+            CHECK(r && fake::as(r)->kind == fake::k_tuple && fake::as(r)->items.size() == 2 && as_int(fake::as(r)->items[0]) == 3 &&
+                  as_int(fake::as(r)->items[1]) == 2);
+            py::decref(r);
+            r = fake::call("hud_image_size", {fake::str("materials/ui/missing.png")});
+            CHECK(r == &fake::none_obj);
+            py::decref(r);
+        }
+        fake::reset();
+        set_game_file_functions(nullptr, 0);
+        uifw::files.clear();
+    }
+    // ---- Python bindings.
+    {
+        fake::reset();
+        py::Api api = fake::api();
+        MessageBus bus;
+        PythonModule mod(api, bus, {"0.8", nullptr}, capture);
+        CHECK(mod.install());
+        HudOverlay ph;
+        mod.set_hud(&ph);
+        using fake::real;
+        auto ok = [](Object* r) { const bool one = as_int(r) == 1; py::decref(r); return one; };
+        auto zero = [](Object* r) { const bool z = as_int(r) == 0; py::decref(r); return z; };
+        CHECK(ok(fake::call("hud_box", {fake::str("bg"), real(0.1), real(0.1), real(0.5), real(0.5)})));
+        CHECK(ok(fake::call("hud_z", {fake::str("bg"), fake::integer(-3)})) && ph.find(python_owner, "bg")->z == -3);
+        CHECK(zero(fake::call("hud_z", {fake::str("nope"), fake::integer(1)})));
+        CHECK(!fake::call("hud_z", {fake::str("bg"), fake::integer(20000)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(ok(fake::call("hud_clip", {fake::str("bg"), real(0.1), real(0.2), real(0.3), real(0.4)})) && ph.find(python_owner, "bg")->has_clip &&
+              ph.find(python_owner, "bg")->clip_h == 0.4f);
+        CHECK(ok(fake::call("hud_clip", {fake::str("bg")})) && !ph.find(python_owner, "bg")->has_clip);
+        CHECK(!fake::call("hud_clip", {fake::str("bg"), real(0.1), real(0.2), real(0.0), real(0.4)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(ok(fake::call("hud_corner_radius", {fake::str("bg"), real(0.01)})) && ph.find(python_owner, "bg")->corner_radius == 0.01f);
+        CHECK(!fake::call("hud_corner_radius", {fake::str("bg"), real(0.9)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(ok(fake::call("hud_gradient", {fake::str("bg"), fake::str("#000000C0")})) && ph.find(python_owner, "bg")->gradient == HudGradient::vertical &&
+              ph.find(python_owner, "bg")->color2 == 0x000000C0u);
+        CHECK(ok(fake::call("hud_gradient", {fake::str("bg"), fake::str("#FF0000"), fake::str("horizontal")})) &&
+              ph.find(python_owner, "bg")->gradient == HudGradient::horizontal);
+        CHECK(ok(fake::call("hud_gradient", {fake::str("bg"), &fake::none_obj})) && ph.find(python_owner, "bg")->gradient == HudGradient::none);
+        CHECK(!fake::call("hud_gradient", {fake::str("bg"), fake::str("#FF0000"), fake::str("diagonal")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("hud_gradient", {fake::str("bg"), fake::str("red")}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(ok(fake::call("hud_set", {fake::str("quest"), fake::str("Find the Ankaran sarcophagus.\nSpeak with Beckett."), real(0.1), real(0.1)})));
+        CHECK(ok(fake::call("hud_wrap", {fake::str("quest"), real(0.3), real(1.2)})) && ph.find(python_owner, "quest")->wrap_width == 0.3f);
+        CHECK(zero(fake::call("hud_wrap", {fake::str("bg"), real(0.3)})));
+        CHECK(!fake::call("hud_wrap", {fake::str("quest"), real(1.3)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        // Measuring: None until the screen size is known, then fractions of it.
+        Object* r = fake::call("hud_measure_text", {fake::str("Blood: 10")});
+        CHECK(r == &fake::none_obj);
+        py::decref(r);
+        ph.set_screen_size(1920, 1080);
+        int pw = 0, ph_px = 0;
+        CHECK(hud_measure_text("Blood: 10", 30, nullptr, 0, 0, 0, 1.0f, pw, ph_px));
+        r = fake::call("hud_measure_text", {fake::str("Blood: 10"), fake::integer(30)});
+        CHECK(r && fake::as(r)->kind == fake::k_tuple && fake::as(r)->items.size() == 2 &&
+              std::fabs(fake::as(fake::as(r)->items[0])->f - pw / 1920.0) < 1e-6 && std::fabs(fake::as(fake::as(r)->items[1])->f - ph_px / 1080.0) < 1e-6);
+        py::decref(r);
+        r = fake::call("hud_measure_text", {fake::str("The Prince of Los Angeles awaits you"), fake::integer(20), fake::str("Georgia"), fake::integer(400),
+                                            fake::str("italic"), real(0.05), real(1.5)});
+        CHECK(r && fake::as(r)->kind == fake::k_tuple && fake::as(fake::as(r)->items[1])->f > 3 * 20 / 1080.0);
+        py::decref(r);
+        CHECK(!fake::call("hud_measure_text", {fake::str("x"), fake::integer(200)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("hud_measure_text", {fake::str("x"), fake::integer(20), &fake::none_obj, fake::integer(0), fake::str("bold")}) &&
+              fake::error == fake::p_value_error); fake::ErrClear();
+        // Sprites.
+        CHECK(ok(fake::call("hud_sprite", {fake::str("gem"), fake::str("materials/ui/gem.png"), real(0.5), real(0.5), real(0.05), real(0.05)})) &&
+              ph.find(python_owner, "gem")->kind == HudKind::sprite && ph.find(python_owner, "gem")->color == 0xFFFFFFFFu);
+        CHECK(ok(fake::call("hud_sprite", {fake::str("gem"), fake::str("materials/ui/gem.png"), real(0.5), real(0.5), real(0.05), real(0.05),
+                                           fake::str("#FFFFFF80")})) && ph.find(python_owner, "gem")->color == 0xFFFFFF80u);
+        CHECK(!fake::call("hud_sprite", {fake::str("gem"), fake::str("../x.png"), real(0.5), real(0.5), real(0.05), real(0.05)}) &&
+              fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(ok(fake::call("hud_sprite_uv", {fake::str("gem"), real(0.0), real(0.0), real(0.5), real(0.5)})) && ph.find(python_owner, "gem")->u1 == 0.5f);
+        CHECK(zero(fake::call("hud_sprite_uv", {fake::str("bg"), real(0.0), real(0.0), real(0.5), real(0.5)})));
+        CHECK(!fake::call("hud_sprite_uv", {fake::str("gem"), real(0.0), real(0.0), real(9.0), real(0.5)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(ok(fake::call("hud_rotate", {fake::str("gem"), real(30.0)})) && ph.find(python_owner, "gem")->angle == 30.0f);
+        // The mouse: a tuple or None, never an error.
+        r = fake::call("hud_cursor_pos", {});
+        CHECK(r == &fake::none_obj || (r && fake::as(r)->kind == fake::k_tuple && fake::as(r)->items.size() == 2));
+        py::decref(r);
+        CHECK(!fake::call("hud_cursor_pos", {fake::integer(1)}) && fake::error == fake::p_type_error); fake::ErrClear();
+        // 0.8: in the world process of the split, Python HUD calls update the bridged store and
+        // hud_measure_text uses the mirrored screen size; hud_cursor_pos returns None until synced.
+        split_set_role_for_tests(split_world, true);
+        CHECK(ok(fake::call("hud_z", {fake::str("bg"), fake::integer(7)})) && ph.find(python_owner, "bg")->z == 7);
+        CHECK(ok(fake::call("hud_sprite", {fake::str("gem2"), fake::str("a.png"), real(0.5), real(0.5), real(0.05), real(0.05)})) &&
+              ph.find(python_owner, "gem2") != nullptr);
+        r = fake::call("hud_measure_text", {fake::str("x")});
+        CHECK(r && fake::as(r)->kind == fake::k_tuple && fake::as(r)->items.size() == 2);
+        py::decref(r);
+        r = fake::call("hud_cursor_pos", {});
+        CHECK(r == &fake::none_obj);
+        py::decref(r);
+        split_set_role_for_tests(split_none, false);
+        mod.set_hud(nullptr);
+    }
+    fake::reset();
+    // ---- C plugin API: the new functions follow hud_ring, in this order, at the end.
+    CHECK(offsetof(BLSE_HostAPI, hud_z) == offsetof(BLSE_HostAPI, hud_ring) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_clip) == offsetof(BLSE_HostAPI, hud_z) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_corner_radius) == offsetof(BLSE_HostAPI, hud_clip) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_gradient) == offsetof(BLSE_HostAPI, hud_corner_radius) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_wrap) == offsetof(BLSE_HostAPI, hud_gradient) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_measure_text) == offsetof(BLSE_HostAPI, hud_wrap) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_sprite) == offsetof(BLSE_HostAPI, hud_measure_text) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_sprite_uv) == offsetof(BLSE_HostAPI, hud_sprite) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_image_size) == offsetof(BLSE_HostAPI, hud_sprite_uv) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_cursor_pos) == offsetof(BLSE_HostAPI, hud_image_size) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hide_game_hud_parts) == offsetof(BLSE_HostAPI, hud_cursor_pos) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, weapon_selection) == offsetof(BLSE_HostAPI, hide_game_hud_parts) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, selected_discipline) == offsetof(BLSE_HostAPI, weapon_selection) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, player_stealth) == offsetof(BLSE_HostAPI, selected_discipline) + sizeof(void*) && offsetof(BLSE_HostAPI, dialog_state) == offsetof(BLSE_HostAPI, player_stealth) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, dialog_pick) == offsetof(BLSE_HostAPI, dialog_state) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, menu_backdrop) == offsetof(BLSE_HostAPI, dialog_pick) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, loading_progress) == offsetof(BLSE_HostAPI, menu_backdrop) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, menu_hover) == offsetof(BLSE_HostAPI, loading_progress) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, terminal_state) == offsetof(BLSE_HostAPI, menu_hover) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, terminal_set_input) == offsetof(BLSE_HostAPI, terminal_state) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, terminal_screen) == offsetof(BLSE_HostAPI, terminal_set_input) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, terminal_commands) == offsetof(BLSE_HostAPI, terminal_screen) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, terminal_block_key) == offsetof(BLSE_HostAPI, terminal_commands) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, menu_set_alignment) == offsetof(BLSE_HostAPI, terminal_block_key) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, subtitle_state) == offsetof(BLSE_HostAPI, menu_set_alignment) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, menu_set_model_center_x) == offsetof(BLSE_HostAPI, subtitle_state) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, transition_defer) == offsetof(BLSE_HostAPI, menu_set_model_center_x) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, transition_commit) == offsetof(BLSE_HostAPI, transition_defer) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, game_hud_suppressed) == offsetof(BLSE_HostAPI, transition_commit) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, chargen_can_accept) == offsetof(BLSE_HostAPI, game_hud_suppressed) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, menu_input_flags) == offsetof(BLSE_HostAPI, chargen_can_accept) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, hud_cursor_image) == offsetof(BLSE_HostAPI, menu_input_flags) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, player_name) == offsetof(BLSE_HostAPI, hud_cursor_image) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, sign_state) == offsetof(BLSE_HostAPI, player_name) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, barter_state) == offsetof(BLSE_HostAPI, sign_state) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, barter_action) == offsetof(BLSE_HostAPI, barter_state) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, hud_live_state) == offsetof(BLSE_HostAPI, barter_action) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, fx_prop_highlight) == offsetof(BLSE_HostAPI, hud_live_state) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, menu_block_key) == offsetof(BLSE_HostAPI, fx_prop_highlight) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, close_sign) == offsetof(BLSE_HostAPI, menu_block_key) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, set_inventory_cap) == offsetof(BLSE_HostAPI, close_sign) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, music_while_paused) == offsetof(BLSE_HostAPI, set_inventory_cap) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, weapon_ammo) == offsetof(BLSE_HostAPI, music_while_paused) + sizeof(void*) &&
+          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, weapon_ammo) + sizeof(void*));
+    CHECK(BLSE_GRADIENT_NONE == static_cast<int>(HudGradient::none) && BLSE_GRADIENT_HORIZONTAL == static_cast<int>(HudGradient::horizontal) &&
+          BLSE_GRADIENT_VERTICAL == static_cast<int>(HudGradient::vertical));
 }
 
 // ---------------------------------------------------------------- HUD boxes, images, clicks (b0.5.24)
@@ -3367,6 +4283,7 @@ static void test_b0546() {
     CHECK(menu_block(7, "inventory", true) && menu_block(8, "inventory", true) && menu_block(7, "map", true) && !menu_block(7, "loading", true));
     CHECK(blocked_screens().size() == 2 && menu_key_blocked("I", "slot6") && menu_key_blocked("F4", "slot6") && menu_key_blocked("M", "showmapscreen") &&
           !menu_key_blocked("C", "+chareditor") && !menu_key_blocked("ESCAPE", "cancelselect") && !menu_key_blocked("W", "+forward"));
+    CHECK(menu_key_blocked("I", "slot6", false) && !menu_key_blocked("W", "+forward", false));
     menu_unblock_owner(7);
     CHECK(blocked_screens().size() == 1 && blocked_screens()[0] == "inventory");
     CHECK(menu_block(8, "inventory", false) && blocked_screens().empty());
@@ -3845,6 +4762,27 @@ static void test_menus_camera_sound() {
         x = fake::call("set_camera_view", {fake::real(1), fake::real(2), fake::real(3)}); CHECK(as_int(x) == 0); py::decref(x); // no client.dll
     }
     set_menu_test_panels(nullptr, nullptr, 0);
+    { // music over the paused game
+        CHECK(is_music_file("music/Crypts.mp3") && is_music_file("Music\\Stems\\a.wav") && is_music_file("*#sound/music/x.mp3") && is_music_file(")/music/x.mp3") &&
+              !is_music_file("music/") && !is_music_file("musical/a.mp3") && !is_music_file("radio/music/a.mp3") && !is_music_file("") && !is_music_file(nullptr));
+        std::vector<unsigned char> ch(sound_channels * sound_channel_size);
+        const char *song = "music/a.mp3", *step = "player/step.wav", *menu_song = "music/menu.mp3";
+        auto play = [&](int i, const char* file, int flag) {
+            std::memcpy(&ch[i * sound_channel_size], &file, sizeof(file));
+            ch[i * sound_channel_size + 0x9d] = static_cast<unsigned char>(flag);
+        };
+        auto flag = [&](int i) { return static_cast<int>(ch[i * sound_channel_size + 0x9d]); };
+        const void* marked[sound_channels] = {};
+        play(0, song, 0); play(1, step, 0); play(2, menu_song, 1); play(4, song, 0); play(5, song, 0);
+        mark_music_channels(ch.data(), 5, true, marked);
+        CHECK(flag(0) == 1 && flag(1) == 0 && flag(2) == 1 && flag(3) == 0 && flag(4) == 1 && flag(5) == 0); // 5 is beyond the count
+        play(4, step, 0); // the channel was used for another sound
+        mark_music_channels(ch.data(), 5, true, marked);
+        CHECK(flag(4) == 0 && !marked[4] && marked[0] == song);
+        mark_music_channels(ch.data(), sound_channels, false, marked);
+        CHECK(flag(0) == 0 && flag(2) == 1 && !marked[0]); // the game's own flag stays
+        CHECK(!music_while_paused(5, true) && !music_while_paused(5, false)); // no engine.dll here
+    }
     CHECK(!init_sound(nullptr) && !play_sound("a.wav", 1.0f, 100) && camera_third_person() < 0);
     float view[3], angles[3];
     const float spot[3] = {1, 2, 3};
@@ -4333,7 +5271,7 @@ static void test_hud_text_entry() {
     CHECK(hud.set_input(3, "field", 0.3f, 0.4f, 0.3f, 0.05f, "", 20, 5, 0, 0, 0) == HudSet::ok && hud.hit_test(0.35f, 0.42f, id, owner) && id == "field");
     // Alignment and sizes.
     CHECK(hud.set(3, "title", "Centered", 0.5f, 0.1f, 0xFFFFFFFFu, 24) == HudSet::ok && hud.set_align(3, "title", HudAlign::center));
-    CHECK(!hud.set_align(3, "field", HudAlign::center) && !hud.set_align(3, "missing", HudAlign::left));
+    CHECK(hud.set_align(3, "field", HudAlign::center) && !hud.set_align(3, "missing", HudAlign::left));
     float w = 0, h = 0;
     CHECK(!hud.size_of(3, "title", w, h));                 // not drawn yet
     CHECK(hud.size_of(3, "field", w, h) && w == 0.3f && h == 0.05f);
@@ -4370,7 +5308,7 @@ static void test_hud_text_entry() {
         CHECK(as_int(r) == 1 && ph.find(python_owner, "t")->align == HudAlign::center); py::decref(r);
         CHECK(!fake::call("hud_set", {fake::str("t"), fake::str("x"), fake::real(0.5), fake::real(0), fake::str("#FFFFFF"), fake::integer(24), fake::str("up")}) && fake::error == fake::p_value_error); fake::ErrClear();
         r = fake::call("hud_align", {fake::str("t"), fake::str("right")}); CHECK(as_int(r) == 1 && ph.find(python_owner, "t")->align == HudAlign::right); py::decref(r);
-        r = fake::call("hud_align", {fake::str("q"), fake::str("right")}); CHECK(as_int(r) == 0); py::decref(r);
+        r = fake::call("hud_align", {fake::str("q"), fake::str("right")}); CHECK(as_int(r) == 1 && ph.find(python_owner, "q")->align == HudAlign::right); py::decref(r);
         r = fake::call("hud_align", {fake::str("t"), fake::str("left"), fake::str("middle")});
         CHECK(as_int(r) == 1 && ph.find(python_owner, "t")->valign == HudVAlign::middle); py::decref(r);
         CHECK(!fake::call("hud_align", {fake::str("t"), fake::str("left"), fake::str("up")}) && fake::error == fake::p_value_error); fake::ErrClear();
@@ -4492,6 +5430,112 @@ static void test_input() {
             CHECK(!h.active());
             CHECK(hidehud_while_hidden(0) == 4 && hidehud_while_hidden(1) == 5 && hidehud_while_hidden(4) == 4 &&
                   hidehud_while_hidden(-3) == 4);
+        }
+        // 0.8: part-only requests (HUD replacements) never ask for the full hide; the full hide wins.
+        {
+            HudHides h;
+            CHECK(h.set_request(3, 0x202F) && !h.full() && h.parts() == 0x202F && h.active());
+            CHECK(!h.set_request(3, 0x202F));                              // same request: no change
+            CHECK(h.set_request(4, 0x1000) && h.parts() == 0x302F && !h.full());
+            CHECK(h.set_request(3, 0x0001) && h.parts() == 0x1001);       // a newer request replaces the owner's
+            CHECK(h.set(9, true) && h.full() && h.parts() == (hud_parts_full | 0x1001));
+            CHECK(h.set(9, false) && !h.full() && h.parts() == 0x1001);
+            CHECK(h.set_request(3, 0) && h.set_request(4, 0) && !h.active() && h.parts() == 0);
+            CHECK(h.set_request(5, 0x7FFFFFFF) && h.parts() == hud_parts_known); // unknown bits dropped
+            CHECK(h.set(6, true) && h.full());
+            CHECK(hud_parts_full == 0x13FEFF && (hud_parts_full & BLSE_HUD_PART_DIALOG) == 0 &&
+                  (hud_parts_full & BLSE_HUD_PART_SIGN) == 0 && (hud_parts_full & BLSE_HUD_PART_CREDITS) == 0);
+            CHECK(game_hud_parts_request(0) == 0 && game_hud_parts_request(-5) == 0 && game_hud_parts_request(0x80000000LL) == 0 &&
+                  game_hud_parts_request(0x800000) == 0x800000 && game_hud_parts_request(0x1000000) == 0x1000000 &&
+                  game_hud_parts_request(0x2000000) == 0x2000000 && game_hud_parts_request(0x4000000) == 0x4000000 &&
+                  game_hud_parts_request(0x8000000) == 0x8000000 && game_hud_parts_request(0x10000000) == 0x10000000 &&
+                  game_hud_parts_request(0x20000000) == 0x20000000 && game_hud_parts_request(0x40000000) == 0x40000000 &&
+                  game_hud_parts_request(0x202F) == 0x202F && game_hud_parts_request(0x80000001LL) == 0x1);
+        }
+        // 0.8: the weapon selection list is a part too (not a CHudManager one); only weapon lists hide.
+        {
+            CHECK(BLSE_HUD_PART_WEAPON_LIST == hud_part_weapon_list && (hud_parts_known & hud_part_weapon_list) &&
+                  (hud_parts_full & hud_part_weapon_list) == 0);
+            CHECK(game_hud_parts_request(0x400000) == 0x400000 && game_hud_parts_request(0x40202F) == 0x40202F);
+            CHECK(!weapon_list_paint_skipped(false, 1) && weapon_list_paint_skipped(true, 1) && weapon_list_paint_skipped(true, 2) &&
+                  weapon_list_paint_skipped(true, 6) && !weapon_list_paint_skipped(true, 0) && !weapon_list_paint_skipped(true, 7) &&
+                  !weapon_list_paint_skipped(true, -1));
+            char n[8];
+            lower_stat_name("Blood_Healing", n, sizeof(n));
+            CHECK(!std::strcmp(n, "blood_h"));
+            lower_stat_name("Celerity", n, sizeof(n));
+            CHECK(!std::strcmp(n, "celerit"));
+            lower_stat_name(nullptr, n, sizeof(n));
+            CHECK(n[0] == 0);
+            BLSE_WeaponSelection ws = {};
+            ws.struct_size = sizeof(ws);
+            CHECK(!read_weapon_selection(ws) && ws.highlighted == -1 && ws.item_count == 0 && ws.struct_size == sizeof(ws) &&
+                  ws.active[0] == 0); // no level
+            BLSE_WeaponAmmo rounds = {sizeof(rounds), 5, 6, 7};
+            CHECK(!read_weapon_ammo("item_w_thirtyeight", rounds) && rounds.clip == -1 && rounds.clip_size == -1 && rounds.reserve == -1 &&
+                  rounds.struct_size == sizeof(rounds) && !read_weapon_ammo(nullptr, rounds) && !read_weapon_ammo("", rounds));
+            int lv = 5;
+            CHECK(!read_selected_discipline(n, sizeof(n), lv) && n[0] == 0 && lv == 0);
+        }
+        // 0.8: the dialogue box: reply kinds as the game picks its fonts, the skill dots, UTF-8 texts.
+        {
+            CHECK(hud_part_dialog == BLSE_HUD_PART_DIALOG && (hud_parts_known & hud_part_dialog));
+            CHECK(hud_part_use_loot == BLSE_HUD_PART_USE_LOOT && (hud_parts_known & hud_part_use_loot) &&
+                  (hud_parts_full & hud_part_use_loot) == 0);
+            CHECK(hud_part_use_talk == BLSE_HUD_PART_USE_TALK && (hud_parts_known & hud_part_use_talk) &&
+                  (hud_parts_full & hud_part_use_talk) == 0);
+            CHECK(hud_part_use_grab == BLSE_HUD_PART_USE_GRAB && (hud_parts_known & hud_part_use_grab) &&
+                  (hud_parts_full & hud_part_use_grab) == 0);
+            CHECK(dialog_reply_kind(0, -1) == BLSE_DIALOG_REPLY_NORMAL && dialog_reply_kind(8, 7) == BLSE_DIALOG_REPLY_NORMAL &&
+                  dialog_reply_kind(2, 7) == BLSE_DIALOG_REPLY_PERSUASION && dialog_reply_kind(2, 6) == BLSE_DIALOG_REPLY_INTIMIDATION &&
+                  dialog_reply_kind(2 | 8, 8) == BLSE_DIALOG_REPLY_SEDUCTION && dialog_reply_kind(2, 3) == BLSE_DIALOG_REPLY_SKILL &&
+                  dialog_reply_kind(1, 6) == BLSE_DIALOG_REPLY_DOMINATE && dialog_reply_kind(1, 5) == BLSE_DIALOG_REPLY_DEMENTATION &&
+                  dialog_reply_kind(1, 10) == BLSE_DIALOG_REPLY_PRESENCE && dialog_reply_kind(1, 9) == BLSE_DIALOG_REPLY_SKILL &&
+                  dialog_reply_kind(3, 7) == BLSE_DIALOG_REPLY_PERSUASION);
+            int level = -1;
+            CHECK(!std::strcmp(dialog_reply_text("\x7f\x7f\x7f  Let me in.", level), "Let me in.") && level == 3);
+            CHECK(!std::strcmp(dialog_reply_text("Hello.", level), "Hello.") && level == 0);
+            CHECK(!std::strcmp(dialog_reply_text("\x7f", level), "") && level == 1);
+            CHECK(!std::strcmp(dialog_reply_text(nullptr, level), "") && level == 0);
+            char u[8];
+            dialog_text_utf8("abc", u, sizeof(u));
+            CHECK(!std::strcmp(u, "abc"));
+            dialog_text_utf8("abcdefghij", u, sizeof(u));
+            CHECK(!std::strcmp(u, "abcdefg"));
+            dialog_text_utf8(nullptr, u, sizeof(u));
+            CHECK(u[0] == 0);
+            if (GetACP() == 1252) {
+                dialog_text_utf8("caf\xe9 \x85", u, sizeof(u)); // e acute (2 bytes) and an ellipsis (3) do not fit whole
+                CHECK(!std::strcmp(u, "caf\xc3\xa9 "));
+            }
+            auto ds = std::make_unique<BLSE_DialogState>();
+            std::memset(ds.get(), 0x55, sizeof(BLSE_DialogState));
+            ds->struct_size = sizeof(BLSE_DialogState);
+            CHECK(!read_dialog_state(*ds) && ds->struct_size == sizeof(BLSE_DialogState) && ds->active == 0 && ds->picked == -1 &&
+                  ds->reply_count == 0 && ds->npc_text[0] == 0); // no level
+            CHECK(!pick_dialog_reply(0) && !pick_dialog_reply(-1) && !pick_dialog_reply(4));
+        }
+        // 0.8: main menu / loading screen backdrops (cover-fit), loading progress without the engine.
+        {
+            float u0, v0, u1, v1;
+            backdrop_cover_uv(1920, 1080, 1920, 1080, u0, v0, u1, v1);
+            CHECK(u0 == 0.0f && v0 == 0.0f && u1 == 1.0f && v1 == 1.0f);
+            backdrop_cover_uv(1920, 1080, 1440, 1080, u0, v0, u1, v1); // 4:3 screen: the sides go
+            CHECK(std::fabs(u0 - 0.125f) < 1e-4f && std::fabs(u1 - 0.875f) < 1e-4f && v0 == 0.0f && v1 == 1.0f);
+            backdrop_cover_uv(1920, 1080, 2560, 1080, u0, v0, u1, v1); // ultrawide: top and bottom go
+            CHECK(u0 == 0.0f && u1 == 1.0f && std::fabs((v1 - v0) - (1920.0f / 1080.0f) / (2560.0f / 1080.0f)) < 1e-4f &&
+                  std::fabs(v0 + v1 - 1.0f) < 1e-4f);
+            backdrop_cover_uv(0, 0, 1920, 1080, u0, v0, u1, v1);
+            CHECK(u0 == 0.0f && u1 == 1.0f);
+            CHECK(backdrop_screen_index("game_menu") == 0 && backdrop_screen_index("loading") == 1 &&
+                  backdrop_screen_index("inventory") == -1 && backdrop_screen_index(nullptr) == -1 &&
+                  backdrop_screen_index("character") == 2 && backdrop_screen_index("character_creation") == 3);
+            std::string why;
+            CHECK(!set_menu_backdrop(91, "inventory", "materials/x.jpg", &why) && !why.empty());
+            CHECK(set_menu_backdrop(91, "game_menu", "materials/x.jpg") && set_menu_backdrop(91, "game_menu", nullptr) &&
+                  set_menu_backdrop(91, "loading", "materials/y.png"));
+            menu_backdrop_remove_owner(91);
+            CHECK(loading_progress() == -1); // no engine
         }
         // an engine start drops the requests and sets host_timescale back (an engine that is not
         // loaded again keeps it); a restore that could not be written is tried again at the next chance.
@@ -5142,7 +6186,7 @@ void test_animation() {
                   viewmodel_who_matches("hands", 1, "viewmodel", hands_mdl) && viewmodel_who_matches("hands:brujah", 1, "viewmodel", hands_mdl) &&
                   !viewmodel_who_matches("hands:viewmodel", 1, "viewmodel", hands_mdl) && !viewmodel_who_matches("hands:gangrel", 1, "viewmodel", hands_mdl) &&
                   !viewmodel_who_matches("*", 0, "x", vpistol) && !viewmodel_who_matches("item_w_colt_anaconda", 0, "item_w_colt_anaconda", vpistol));
-            // In-game test: a plain 'hands' rule also changed other weapons' hands; 'hands:<text>' can
+            // A plain 'hands' rule also changes other weapons' hands; 'hands:<text>' can
             // name the weapon the hands hold (classname, or text in its model path).
             const char* shared = "models/hands/male/shared/v_shared_male_hands.mdl";
             const char* v38 = "models/weapons/thirtyeight/v_thirtyeight.mdl";
@@ -6350,12 +7394,14 @@ void test_scenes() {
           offsetof(BLSE_HostAPI, hide_game_hud) == offsetof(BLSE_HostAPI, camera_override_ex) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, game_hud_hidden) == offsetof(BLSE_HostAPI, hide_game_hud) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, split_role) == offsetof(BLSE_HostAPI, game_hud_hidden) + sizeof(void*));
-    // 0.7.1: Memory Expansion's process split, then the client-side bone callbacks (last).
+    // 0.7.1: Memory Expansion's process split, client-side bone callbacks, then AA HUD circles/rings (last).
     CHECK(offsetof(BLSE_HostAPI, split_linked) == offsetof(BLSE_HostAPI, split_role) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, split_send) == offsetof(BLSE_HostAPI, split_linked) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, add_client_bone_callback) == offsetof(BLSE_HostAPI, split_send) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, remove_client_bone_callback) == offsetof(BLSE_HostAPI, add_client_bone_callback) + sizeof(void*) &&
-          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, remove_client_bone_callback) + sizeof(void*));
+          offsetof(BLSE_HostAPI, hud_circle) == offsetof(BLSE_HostAPI, remove_client_bone_callback) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_ring) == offsetof(BLSE_HostAPI, hud_circle) + sizeof(void*) &&
+          offsetof(BLSE_HostAPI, hud_z) == offsetof(BLSE_HostAPI, hud_ring) + sizeof(void*)); // 0.8: the UI framework functions follow
     CHECK(sizeof(BLSE_ClientBones) == 32 && offsetof(BLSE_ClientBones, bones) == 20 &&
           offsetof(BLSE_ClientBones, computed_bits) == 28);
     {
@@ -6534,26 +7580,34 @@ static void test_split_gates() {
         CHECK(db_get("p1.val", got) && got.i == 42);
         set_shared_db_store(nullptr, 0);
     }
-    // Role 1 (world): HUD overlay, scenes and menu_block refused; role 0 accepted.
+    // Role 1 (world): native plugins' window-only calls remain refused; Python's are bridged (0.8).
     {
         fake::reset();
         py::Api api = fake::api();
         MessageBus bus;
-        PythonModule mod(api, bus, {"0.7.2", nullptr}, capture);
+        PythonModule mod(api, bus, {"0.8", nullptr}, capture);
         CHECK(mod.install());
         HudOverlay ph;
         mod.set_hud(&ph);
         split_set_role_for_tests(split_world, true);
+        set_level_state_for_tests(true, false);
         Object* r = fake::call("hud_set", {fake::str("a"), fake::str("hi"), fake::integer(0), fake::integer(0)});
-        CHECK(as_int(r) == 0 && ph.elements().empty() && !fake::error); py::decref(r);
+        CHECK(as_int(r) == 1 && ph.elements().size() == 1 && !fake::error); py::decref(r);
         r = fake::call("hud_box", {fake::str("b"), fake::integer(0), fake::integer(0), fake::real(0.1), fake::real(0.1)});
-        CHECK(as_int(r) == 0 && ph.elements().empty() && !fake::error); py::decref(r);
+        CHECK(as_int(r) == 1 && ph.elements().size() == 2 && !fake::error); py::decref(r);
         r = fake::call("hud_cursor", {fake::integer(1)});
-        CHECK(as_int(r) == 0 && !fake::error); py::decref(r);
+        CHECK(as_int(r) == 1 && cursor_mode() && !fake::error); py::decref(r);
+        r = fake::call("hud_cursor", {fake::integer(0)});
+        CHECK(as_int(r) == 1 && !cursor_mode() && !fake::error); py::decref(r);
+        // Native plugin owner (1) and non-Python menu calls: still refused in world process.
         CHECK(scene_set(1, "s", 0, 0, 0.2f, 0.2f) == SceneResult::unavailable);
         CHECK(!menu_block(1, "inventory", true));
+        CHECK(!set_menu_backdrop(1, "game_menu", "materials/test.jpg"));
+        CHECK(menu_set_text("inventory", "Title", "nope") != MenuResult::ok);
+        CHECK(menu_press("inventory", "Close") != MenuResult::ok);
         // Role 0: accepted as today.
         split_set_role_for_tests(split_none, false);
+        ph.remove_owner(python_owner);
         r = fake::call("hud_set", {fake::str("a"), fake::str("hi"), fake::integer(0), fake::integer(0)});
         CHECK(as_int(r) == 1 && ph.elements().size() == 1); py::decref(r);
         CHECK(menu_block(1, "inventory", true));
@@ -6743,7 +7797,7 @@ static void test_split_bridge() {
         // Fast 1->0->1 reconnect between polls (gen 2): fire_down, then fire_up, then take new incoming.
         a = split_link_poll_step(last_linked, last_gen, true, 2);
         CHECK(a.fire_down && a.fire_up && a.take_incoming && last_linked && last_gen == 2);
-        // Drop (1->0): fire_down only, NEVER take stale incoming.
+        // Drop (1->0): fire_down only, never take stale incoming.
         a = split_link_poll_step(last_linked, last_gen, false, 2);
         CHECK(a.fire_down && !a.fire_up && !a.take_incoming && !last_linked);
         // Reconnect after drop (gen 3): fire_up + take_incoming.
@@ -7024,6 +8078,16 @@ static void test_split_fx() {
         CHECK(!table.stop(11, "e1"));
         auto gone = table.remove_owner(22);
         CHECK(gone.size() == 1 && gone[0].id == "e2" && table.size() == 0);
+        // Split-mode >128 client effects: RemoteFxTable accepts up to max_fx_client (512) and refuses 513th.
+        for (int i = 0; i < max_fx_client; ++i) {
+            char eid[24];
+            std::snprintf(eid, sizeof(eid), "fx_%d", i);
+            CHECK(table.start(33, "mod.bulk", eid, "fire", p2, 0, -1, 0, o, true) == FxResult::ok);
+        }
+        CHECK(table.size() == static_cast<std::size_t>(max_fx_client));
+        CHECK(table.start(34, "mod.over", "fx_over", "fire", p2, 0, -1, 0, o, true) == FxResult::full);
+        CHECK(table.start(33, "mod.bulk", "fx_0", "smoke", p2, 0, -1, 0, o, true) == FxResult::ok); // replace at cap succeeds
+        CHECK(table.clear().size() == static_cast<std::size_t>(max_fx_client) && table.size() == 0);
     }
 
     // Window role 2 screen-place forwarding vs mirrored no-op vs role 0 unchanged.
@@ -7525,7 +8589,7 @@ static void test_split_chargen() {
         CHECK(!chargen_active());
         CHECK(events.size() == 1 && events[0] == "blse.chargen_finished:done");
         chargen_level_shutdown();
-        CHECK(events.size() == 1); // no chargen_cancelled emitted!
+        CHECK(events.size() == 1); // no chargen_cancelled emitted
 
         split_bridge_set_test_sender(nullptr);
         split_set_role_for_tests(split_none, false);
@@ -7638,6 +8702,1100 @@ static void test_split_items() {
     }
 }
 
+static void test_terminal() {
+    SECTION("in-game computer terminals (0.8)");
+    // ABI layout of BLSE_TerminalState (32-bit x86).
+    CHECK(offsetof(BLSE_TerminalState, struct_size) == 0 &&
+          offsetof(BLSE_TerminalState, open) == 4 &&
+          offsetof(BLSE_TerminalState, input) == 48 &&
+          offsetof(BLSE_TerminalState, mode) == 112 &&
+          offsetof(BLSE_TerminalState, subdir) == 144 &&
+          offsetof(BLSE_TerminalState, entity_handle) == 176 &&
+          offsetof(BLSE_TerminalState, entity_name) == 180 &&
+          sizeof(BLSE_TerminalState) == 308);
+
+    // Cell encoding / decoding matches C_BaseTerminal::PutChar and CTextConsoleRegenerator.
+    CHECK(terminal_decode_cell(0x0000) == ' ');
+    CHECK(terminal_decode_cell(0x2020) == ' ');
+    CHECK(terminal_decode_cell(0xA0A0) == ' ');
+    CHECK(terminal_encode_cell('A', 0x80) == 0x00C1);
+    CHECK(terminal_decode_cell(0x00C1) == 'A');
+    CHECK(terminal_encode_cell('A', 0x00) == 0x0041);
+    CHECK(terminal_decode_cell(0x0041) == 'A');
+    CHECK(terminal_encode_cell(0xE9, 0x80) == 0xE980); // extended ANSI char
+    CHECK(terminal_decode_cell(0xE980) == 0xE9);
+    CHECK(terminal_encode_cell(0xE9, 0x00) == 0xE900);
+    CHECK(terminal_decode_cell(0xE900) == 0xE9);
+
+    // Input length limits and sanitization.
+    CHECK(terminal_max_input_for(36, 0, 12, 0) == 23);
+    CHECK(terminal_max_input_for(36, 0, 12, 16) == 16);
+    CHECK(terminal_max_input_for(36, 2, 34, 0) == 0);
+    {
+        std::string ansi;
+        int caret = -99;
+        CHECK(terminal_sanitize_input("h. poe\t\r\n", 16, false, -1, ansi, caret) && ansi == "h. poe" && caret == 6);
+        CHECK(terminal_sanitize_input("toolongstring", 5, false, 99, ansi, caret) && ansi == "toolo" && caret == 5);
+        CHECK(terminal_sanitize_input("12ab34!", 8, true, 2, ansi, caret) && ansi == "1234" && caret == 2);
+        CHECK(terminal_sanitize_input("", 16, false, 4, ansi, caret) && ansi.empty() && caret == 0);
+    }
+
+    // Command wire formatting sanitizes separators.
+    {
+        std::vector<TerminalCommand> cmds = {
+            {"home", "builtin", ""},
+            {"h. poe", "function", "desc\x1fwith\x1esep"},
+        };
+        const std::string wire = terminal_format_commands(cmds);
+        CHECK(wire == "home\x1f" "builtin\x1f\x1e" "h. poe\x1f" "function\x1f" "desc with sep");
+    }
+
+    // Fake C_BaseTerminal buffer read/write, screen decoding, virtual screen events, and TAB blocking.
+    {
+        std::vector<unsigned char> term(4096, 0);
+        auto set_i32 = [&](std::size_t off, int v) { std::memcpy(term.data() + off, &v, 4); };
+        auto get_i32 = [&](std::size_t off) { int v = 0; std::memcpy(&v, term.data() + off, 4); return v; };
+
+        set_i32(1964, 36); // m_nScreenColumns
+        set_i32(1968, 24); // m_nScreenRows
+        for (int i = 0; i < 24 * 36; ++i) {
+            const std::uint16_t sp = 0xA0A0;
+            std::memcpy(term.data() + 1972 + i * 2, &sp, 2);
+        }
+        // Write row 0: "HOME MENU" and row 23 prompt: "> "
+        const char* title = "HOME MENU";
+        for (int i = 0; title[i]; ++i) {
+            const std::uint16_t c = terminal_encode_cell(static_cast<unsigned char>(title[i]), 0x80);
+            std::memcpy(term.data() + 1972 + i * 2, &c, 2);
+        }
+        // Saved prompt row (row 23): "> " followed by spaces
+        for (int i = 0; i < 36; ++i) {
+            const std::uint16_t sp = 0xA0A0;
+            std::memcpy(term.data() + 3728 + i * 2, &sp, 2);
+        }
+        const std::uint16_t gt = terminal_encode_cell('>', 0x80);
+        std::memcpy(term.data() + 3728, &gt, 2);
+        std::memcpy(term.data() + 1972 + 23 * 72, term.data() + 3728, 72);
+
+        term[3700] = 0x80; // m_TextAttr
+        set_i32(3704, 3);  // m_nCursorCol (prompt 2 + "h" 1)
+        set_i32(3708, 23); // m_nCursorRow
+        set_i32(3716, 0);  // m_nRightMargin
+        term[3720] = 1;    // m_bAwaitingInput
+        set_i32(3724, 2);  // m_nPromptStartCol
+        term[3800] = 'h';
+        term[3801] = '\0';
+        const std::uint16_t ch_h = terminal_encode_cell('h', 0x80);
+        std::memcpy(term.data() + 1972 + 23 * 72 + 2 * 2, &ch_h, 2);
+        term[3844] = 1;    // m_bInUse
+        term[3853] = 1;    // m_bAllowDirKeys
+        set_i32(3856, 8);  // m_HackFlags (sound only)
+        set_i32(3860, 16); // m_nMaxInput
+
+        terminal_test_reset();
+        reset_menu_state();
+        set_menu_test_panels(nullptr, nullptr, GetCurrentThreadId());
+        terminal_test_bind_client(term.data());
+
+        // State read + virtual screen open.
+        BLSE_TerminalState st = {};
+        st.struct_size = sizeof(st);
+        CHECK(read_terminal_state(st) && st.open == 1 && st.awaiting_input == 1);
+        CHECK(std::strcmp(st.input, "h") == 0 && st.caret == 1 && st.max_input == 16);
+        CHECK(st.columns == 36 && st.rows == 24 && st.cursor_col == 3 && st.cursor_row == 23 && st.prompt_col == 2);
+        CHECK(st.allow_dir_keys == 1 && st.hack_flags == 8);
+        CHECK(screen_open() && open_screen_panel("terminal") == 0);
+        {
+            const auto names = open_screen_names();
+            bool has_term = false;
+            for (const auto& n : names) if (n == "terminal") has_term = true;
+            CHECK(has_term);
+        }
+
+        // Screen decoding.
+        std::vector<std::string> lines;
+        CHECK(read_terminal_screen(lines) && lines.size() == 24 && lines[0] == "HOME MENU" && lines[23] == "> h");
+
+        // Replace input: "h" -> "home", then "h. poe" with caret=2, then shorter "hi" (clears trailing chars).
+        term[1960] = 0;
+        CHECK(set_terminal_input("home"));
+        CHECK(term[1960] == 1 && std::strcmp(reinterpret_cast<const char*>(term.data() + 3800), "home") == 0);
+        CHECK(get_i32(3704) == 6); // prompt_col(2) + 4
+        CHECK(read_terminal_screen(lines) && lines[23] == "> home");
+
+        CHECK(set_terminal_input("h. poe", 2));
+        CHECK(std::strcmp(reinterpret_cast<const char*>(term.data() + 3800), "h. poe") == 0 && get_i32(3704) == 4);
+        CHECK(read_terminal_screen(lines) && lines[23] == "> h. poe");
+
+        CHECK(set_terminal_input("hi"));
+        CHECK(read_terminal_screen(lines) && lines[23] == "> hi");
+
+        // Digits-only mode (keypad, m_HackFlags & 2).
+        set_i32(3856, 2);
+        CHECK(set_terminal_input("ab42cd"));
+        CHECK(std::strcmp(reinterpret_cast<const char*>(term.data() + 3800), "42") == 0);
+
+        // Refuse writes on continue (bit 0), single-key (bit 2), or not awaiting input.
+        set_i32(3856, 1);
+        CHECK(!set_terminal_input("nope"));
+        set_i32(3856, 4);
+        CHECK(!set_terminal_input("nope"));
+        set_i32(3856, 8);
+        term[3720] = 0;
+        CHECK(!set_terminal_input("nope"));
+        term[3720] = 1;
+
+        // Key blocking in terminal: TAB blocked by terminal_key_blocks, gameplay key_blocks('r') does NOT block in terminal.
+        static std::vector<std::pair<int, int>> orig_keys;
+        static std::vector<std::string> bus_keys;
+        orig_keys.clear();
+        bus_keys.clear();
+        MessageBus test_bus;
+        const Subscription sk = test_bus.subscribe(10, BLSE_MSG_KEY_DOWN, [](const char*, const void* p, std::size_t n, void*) {
+            bus_keys.emplace_back(static_cast<const char*>(p), n);
+        }, nullptr);
+        CHECK(sk != 0);
+        volatile int fake_keydown[key_count] = {};
+        char* fake_bindings[key_count] = {};
+        input_test_bind(fake_keydown, fake_bindings, [](int k, int d) { orig_keys.emplace_back(k, d); }, GetCurrentThreadId(), &test_bus);
+        terminal_key_blocks().set(20, 9, true);   // TAB blocked in terminal
+        key_blocks().set(21, 'r', true);          // 'r' blocked in gameplay only
+
+        // TAB while terminal open: blocked from original, still published with context "menu".
+        input_test_key_event(9, 1);
+        input_test_key_event(9, 0);
+        CHECK(orig_keys.empty());
+        CHECK(bus_keys.size() == 1 && bus_keys[0] == std::string("TAB\0menu", 8));
+
+        // 'r' while terminal open: NOT blocked (gameplay block does not affect terminal typing).
+        input_test_key_event('r', 1);
+        input_test_key_event('r', 0);
+        CHECK(orig_keys.size() == 2 && orig_keys[0].first == 'r' && orig_keys[0].second == 1);
+
+        // Close terminal -> virtual screen closes, TAB is no longer blocked by terminal_key_blocks.
+        term[3844] = 0;
+        terminal_sync_open();
+        CHECK(!screen_open());
+        orig_keys.clear();
+        input_test_key_event(9, 1);
+        input_test_key_event(9, 0);
+        CHECK(orig_keys.size() == 2 && orig_keys[0].first == 9);
+        remove_input_owner(20);
+        remove_input_owner(21);
+        CHECK(!terminal_key_blocks().blocked(9) && !key_blocks().blocked('r'));
+
+        // Mouse buttons in cursor mode come from the window messages: every press counts, also when the
+        // pointer does not move, and double clicks; the game sees none of them.
+        {
+            int button = -1;
+            bool pressed = false;
+            CHECK(mouse_button_message(WM_LBUTTONDBLCLK, 0, button, pressed) && button == 0 && pressed);
+            CHECK(mouse_button_message(WM_XBUTTONUP, MAKELONG(0, XBUTTON2), button, pressed) && button == 4 && !pressed);
+            CHECK(!mouse_button_message(WM_MOUSEMOVE, MK_LBUTTON, button, pressed));
+            const bool level_ran = level_running();
+            set_client_level_running(true);
+            orig_keys.clear();
+            bus_keys.clear();
+            for (unsigned m : {WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP})
+                CHECK(input_test_window_button(m, 0, true));
+            CHECK(orig_keys.empty() && bus_keys.size() == 3 && bus_keys[2] == std::string("MOUSE1\0cursor", 13));
+            // The release comes this way too when the click ended cursor mode; the next press is the game's.
+            CHECK(input_test_window_button(WM_LBUTTONDOWN, 0, true) && input_test_window_button(WM_LBUTTONUP, 0, false));
+            CHECK(!input_test_window_button(WM_LBUTTONDOWN, 0, false) && !input_test_window_button(WM_LBUTTONUP, 0, false));
+            // A press the game got, whose release it has not reported yet: the next click is a new one.
+            input_test_key_event(241, 1);
+            bus_keys.clear();
+            CHECK(input_test_window_button(WM_LBUTTONDOWN, 0, true) && bus_keys.size() == 1 && orig_keys.back().second == 0);
+            CHECK(input_test_window_button(WM_LBUTTONUP, 0, true));
+            if (!level_ran) set_client_level_running(false);
+        }
+        // The pointer's place: kept while the game holds the mouse, used once, inside the window.
+        {
+            PointerPlace place;
+            long px = 0, py = 0;
+            CHECK(!place.unpark(100, 100, px, py)); // the pointer was never taken
+            place.park(false, 0, 0);
+            CHECK(!place.unpark(100, 100, px, py)); // no place known yet
+            place.park(true, 30, 40);
+            place.park(true, 50, 50); // already in the middle: not the player's place
+            CHECK(place.unpark(100, 100, px, py) && px == 30 && py == 40 && !place.unpark(100, 100, px, py));
+            place.park(false, 0, 0);
+            CHECK(place.unpark(20, 25, px, py) && px == 19 && py == 24); // the window is smaller now
+        }
+
+        // Split mode: world pushes terminal_meta -> screen receives mode/subdir/entity/commands, drops on link down.
+        static std::vector<std::pair<std::string, std::string>> split_msgs;
+        split_msgs.clear();
+        split_bridge_set_test_sender([](const char* name, const std::string& payload) { split_msgs.emplace_back(name, payload); });
+        split_set_role_for_tests(split_world, true);
+        terminal_test_send_meta(true, 1234u, "clinic_pc", "subdir", "personnel",
+                                {{"home", "builtin", ""}, {"h. poe", "function", "Employment History"}});
+        CHECK(split_msgs.size() == 1 && split_msgs[0].first == "terminal_meta");
+        // World refuses window-only terminal input/screen calls.
+        CHECK(!set_terminal_input("blocked_in_world"));
+        CHECK(!read_terminal_screen(lines));
+
+        // Switch to screen role and dispatch the bridged message.
+        term[3844] = 1;
+        split_set_role_for_tests(split_screen, true);
+        split_bridge_dispatch("blse.link.terminal_meta", split_msgs[0].second);
+        BLSE_TerminalState split_st = {};
+        split_st.struct_size = sizeof(split_st);
+        CHECK(read_terminal_state(split_st) && split_st.open == 1);
+        CHECK(std::strcmp(split_st.mode, "subdir") == 0 && std::strcmp(split_st.subdir, "personnel") == 0);
+        CHECK(split_st.entity_handle == 1234u && std::strcmp(split_st.entity_name, "clinic_pc") == 0);
+        std::vector<TerminalCommand> cmds;
+        CHECK(read_terminal_commands(cmds) && cmds.size() == 2 && cmds[0].command == "home" &&
+              cmds[1].command == "h. poe" && cmds[1].kind == "function" && cmds[1].label == "Employment History");
+
+        // Link drop clears mirrored metadata.
+        split_bridge_run_drop_for_tests();
+        CHECK(read_terminal_commands(cmds) && cmds.empty());
+
+        // Cleanup.
+        split_bridge_set_test_sender(nullptr);
+        split_set_role_for_tests(split_none, false);
+        terminal_test_reset();
+        reset_menu_state();
+        set_menu_test_panels(nullptr, nullptr, 0);
+        input_engine_restart(true);
+    }
+}
+
+static void test_custom_cursor() {
+    SECTION("custom hardware cursor (.cur parser)");
+    // Reject null, empty, truncated, or wrong-type (ICO=1 instead of CUR=2) buffers.
+    CHECK(create_cursor_from_cur_bytes(nullptr, 0, 32) == nullptr);
+    unsigned char bad_hdr[22] = {};
+    bad_hdr[2] = 1; // ICO, not CUR
+    bad_hdr[4] = 1;
+    CHECK(create_cursor_from_cur_bytes(bad_hdr, sizeof(bad_hdr), 32) == nullptr);
+
+    // Build a valid 32x32 32-bit BGRA .cur file with hotspot (1, 1).
+    const int w = 32, h = 32;
+    const std::size_t xor_bytes = static_cast<std::size_t>(w * h * 4);
+    const std::size_t and_bytes = static_cast<std::size_t>(((w + 31) / 32) * 4 * h);
+    const std::uint32_t dib_size = static_cast<std::uint32_t>(40 + xor_bytes + and_bytes);
+    const std::uint32_t data_off = 6 + 16;
+    std::vector<unsigned char> cur(data_off + dib_size, 0);
+    // ICONDIR
+    cur[2] = 2; cur[3] = 0; // type = CUR
+    cur[4] = 1; cur[5] = 0; // count = 1
+    // ICONDIRENTRY
+    cur[6] = static_cast<unsigned char>(w);
+    cur[7] = static_cast<unsigned char>(h);
+    cur[10] = 1; cur[11] = 0; // hotspot x = 1
+    cur[12] = 1; cur[13] = 0; // hotspot y = 1
+    std::memcpy(&cur[14], &dib_size, 4);
+    std::memcpy(&cur[18], &data_off, 4);
+    // BITMAPINFOHEADER
+    BITMAPINFOHEADER bih = {};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = w;
+    bih.biHeight = h * 2; // XOR + AND
+    bih.biPlanes = 1;
+    bih.biBitCount = 32;
+    bih.biCompression = BI_RGB;
+    std::memcpy(&cur[data_off], &bih, sizeof(bih));
+    // Opaque gold pixel at (1, 1)
+    const std::size_t px_off = data_off + 40 + ((h - 1 - 1) * w + 1) * 4;
+    cur[px_off + 0] = 0x5C; cur[px_off + 1] = 0xA3; cur[px_off + 2] = 0xC9; cur[px_off + 3] = 0xFF;
+
+    HCURSOR hc = create_cursor_from_cur_bytes(cur.data(), cur.size(), 32);
+    CHECK(hc != nullptr);
+    if (hc) {
+        ICONINFO ii = {};
+        const BOOL got = GetIconInfo(hc, &ii);
+        CHECK(got != FALSE && ii.fIcon == FALSE && ii.xHotspot == 1 && ii.yHotspot == 1);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        DestroyCursor(hc);
+    }
+    // Setting a custom cursor before install_input (main_thread == 0) must succeed so plugin init works.
+    input_engine_restart(true);
+    CHECK(set_cursor_image(1, "materials/mymod/cursor.cur"));
+    CHECK(set_cursor_image(1, ""));
+}
+
+static void test_console_ui() {
+    SECTION("console overhaul bridge (0.8)");
+    console_ui_reset_for_tests();
+    MessageBus bus;
+    init_console_ui(bus, GetCurrentThreadId(), nullptr, nullptr);
+    CHECK(!console_overhaul_active() && !console_ui_is_open());
+
+    std::vector<std::string> got_lines;
+    bus.subscribe(7, "blse.console.line", [](const char*, const void* p, std::size_t n, void* u) {
+        static_cast<std::vector<std::string>*>(u)->emplace_back(static_cast<const char*>(p), n);
+    }, &got_lines);
+
+    // Buffered before overhaul is enabled (e.g. startup output)
+    console_ui_ingest_text('0', "VTMB ");
+    console_ui_ingest_text('0', "ready\nWarning: test\n");
+    CHECK(got_lines.empty());
+    CHECK(console_ui_buffered_lines().size() == 2);
+
+    // Plugin -> BLSE topics must NOT be reserved ("blse.*"), or PluginManager::publish rejects them.
+    CHECK(!reserved_topic("console_ui.overhaul") && !reserved_topic("console_ui.state") &&
+          !reserved_topic("console_ui.sync") && !reserved_topic("console_ui.exec") &&
+          !reserved_topic("console_ui.complete_req"));
+
+    // Enabling overhaul + sync replays prior buffered lines and streams new ones live
+    const char one = '1', zero = '0';
+    bus.publish("console_ui.overhaul", &one, 1);
+    CHECK(console_overhaul_active() && !console_ui_is_open());
+    bus.publish("console_ui.state", &one, 1);
+    CHECK(console_ui_is_open());
+    bus.publish("console_ui.sync", nullptr, 0);
+    CHECK(got_lines.size() == 2 && got_lines[0] == "0VTMB ready" && got_lines[1] == "0Warning: test");
+
+    console_ui_ingest_text('2', "caution line\n");
+    CHECK(got_lines.size() == 3 && got_lines[2] == "2caution line");
+
+    // Autocomplete ranking: prefix matches first sorted alphabetically, then substring fallback
+    std::vector<ConsoleCompletion> pool = {
+        {"sv_cheats", true, "0"},
+        {"r_fov", true, "90"},
+        {"noclip", false, "Toggle noclip"},
+        {"mymod_status", false, "Status"},
+        {"mymod_demo", false, "Demo"},
+        {"my_fov_scale", true, "1.0"},
+    };
+    const auto r1 = console_ui_rank_completions(pool, "mymod_");
+    CHECK(r1.size() == 2 && r1[0].name == "mymod_demo" && r1[1].name == "mymod_status");
+    const auto r2 = console_ui_rank_completions(pool, "fov");
+    CHECK(r2.size() == 2 && r2[0].name == "my_fov_scale" && r2[1].name == "r_fov");
+
+    // Keys typed into the open console never reach the game
+    static int game_keys;
+    game_keys = 0;
+    volatile int fake_keydown[key_count] = {};
+    char* fake_bindings[key_count] = {};
+    input_test_bind(fake_keydown, fake_bindings, [](int, int) { ++game_keys; }, GetCurrentThreadId(), &bus);
+    input_test_key_event('a', 1);
+    CHECK(game_keys == 0 && input_held_keys().size() == 1);
+
+    // Disabling overhaul clears open state immediately
+    bus.publish("console_ui.overhaul", &zero, 1);
+    CHECK(!console_overhaul_active() && !console_ui_is_open());
+
+    // ... and a key pressed in the console but released after it closed does not stay held
+    input_test_key_event('a', 0);
+    CHECK(game_keys == 0 && input_held_keys().empty());
+    input_test_key_event('a', 1);
+    input_test_key_event('a', 0);
+    CHECK(game_keys == 2);
+
+    // Owner tracking: plugin crash/unload removes its overhaul request and restores vanilla console
+    console_ui_set_overhaul(42, true);
+    bus.publish("console_ui.state", &one, 1);
+    CHECK(console_overhaul_active() && console_ui_is_open());
+    console_ui_set_overhaul(99, true);
+    console_ui_remove_owner(42);
+    CHECK(console_overhaul_active() && console_ui_is_open()); // owner 99 still active
+    console_ui_remove_owner(99);
+    CHECK(!console_overhaul_active() && !console_ui_is_open()); // last owner gone -> vanilla restored
+    console_ui_reset_for_tests();
+    { // a level is loading: the key does not reach the game, and no blse.menu_blocked
+        static int reached = 0, announced = 0;
+        reached = announced = 0;
+        CHECK(menu_block(8, "inventory", true));
+        MessageBus keys;
+        CHECK(keys.subscribe(10, BLSE_MSG_MENU_BLOCKED, [](const char*, const void*, std::size_t, void*) { ++announced; }, nullptr) != 0);
+        volatile int down[key_count] = {};
+        char* binds[key_count] = {};
+        char open_inventory[] = "slot6", forward[] = "+forward";
+        binds['i'] = open_inventory;
+        binds['w'] = forward;
+        input_test_bind(down, binds, [](int, int) { ++reached; }, GetCurrentThreadId(), &keys);
+        CHECK(!level_running());
+        input_test_key_event('i', 1);
+        CHECK(reached == 0 && announced == 0);
+        input_test_key_event('i', 0);
+        const int before = reached;
+        input_test_key_event('w', 1);
+        CHECK(reached == before + 1);
+        input_test_key_event('w', 0);
+        CHECK(menu_block(8, "inventory", false));
+    }
+}
+
+static void test_073_ui_and_fx_helpers() {
+    SECTION("0.8 prop highlight, pure-blur VMT filter, menu_block_key, transition_defer & struct ABIs");
+    // Pure blur VMT classifier: accepts ScreenFeedback + $blur + _rt_FullFrameFB, rejects distortion/tint shaders.
+    CHECK(is_pure_blur_vmt_text("\"ScreenFeedback\"\n{\n\t\"$basetexture\" \"_rt_FullFrameFB\"\n\t\"$blur\" \"1\"\n\t\"$translucent\" \"1\"\n}"));
+    CHECK(!is_pure_blur_vmt_text("\"Refract\"\n{\n\t\"$normalmap\" \"effects/bump\"\n\t\"$blur\" \"1\"\n\t\"$basetexture\" \"_rt_FullFrameFB\"\n}"));
+    CHECK(!is_pure_blur_vmt_text("\"ScreenFeedback\"\n{\n\t\"$basetexture\" \"_rt_FullFrameFB\"\n\t\"$blur\" \"1\"\n\t\"$normalmap\" \"x\"\n}"));
+    CHECK(!is_pure_blur_vmt_text("\"ScreenFeedback\"\n{\n\t\"$basetexture\" \"_rt_FullFrameFB\"\n\t\"$blur\" \"1\"\n\t\"$additive\" \"1\"\n}"));
+    CHECK(!is_pure_blur_vmt_text("\"ScreenFeedback\"\n{\n\t\"$basetexture\" \"_rt_FullFrameFB\"\n\t\"$blur\" \"1\"\n\t\"$color\" \"[1 0 0]\"\n}"));
+
+    // PropHighlightStack: owner stack, validation, clamping, and owner removal.
+    PropHighlightStack ph;
+    CHECK(ph.empty() && ph.active() == nullptr);
+    CHECK(!ph.set(1, 0.5f, 0x112233u, 0x445566u, ""));
+    CHECK(!ph.set(1, 0.5f, 0x112233u, 0x445566u, "../escape"));
+    CHECK(ph.set(1, 1.5f, 0xFF112233u, 0x445566u, "highlights\\mask_a"));
+    CHECK(ph.active() && ph.active()->owner == 1 && ph.active()->intensity == 1.0f &&
+          ph.active()->loot_rgb == 0x112233u && ph.active()->grab_rgb == 0x445566u &&
+          ph.active()->material == "highlights/mask_a");
+    CHECK(ph.set(2, 0.45f, 0xF5B356u, 0xEBC688u, "highlights/mask_b"));
+    CHECK(ph.active() && ph.active()->owner == 2 && ph.active()->material == "highlights/mask_b");
+    ph.clear(2);
+    CHECK(ph.active() && ph.active()->owner == 1);
+    CHECK(ph.set(1, 0.0f, 0, 0, nullptr) && ph.empty());
+
+    // menu_key_blocks is isolated from gameplay key_blocks and cleaned up by remove_input_owner.
+    key_blocks().remove_owner(77);
+    menu_key_blocks().remove_owner(77);
+    menu_key_blocks().set(77, 27, true);
+    CHECK(menu_key_blocks().blocked(27) && !key_blocks().blocked(27));
+    remove_input_owner(77);
+    CHECK(!menu_key_blocks().blocked(27));
+
+    // transition_defer owner tracking.
+    CHECK(!transition_defer_active());
+    transition_defer_set(11, true);
+    transition_defer_set(12, true);
+    CHECK(transition_defer_active());
+    transition_defer_remove_owner(11);
+    CHECK(transition_defer_active());
+    transition_defer_remove_owner(12);
+    CHECK(!transition_defer_active());
+
+    // ABI sanity checks for 0.8+ structs.
+    CHECK(offsetof(BLSE_PropHighlight, struct_size) == 0 && offsetof(BLSE_PropHighlight, flags) == 20 &&
+          offsetof(BLSE_PropHighlight, pickup_intensity) == 24 && offsetof(BLSE_PropHighlight, lock_rgb) == 28 &&
+          sizeof(BLSE_PropHighlight) == 32);
+    CHECK(offsetof(BLSE_HudLiveState, struct_size) == 0 && offsetof(BLSE_HudLiveState, aiming_sights) == 32 &&
+          offsetof(BLSE_HudLiveState, status_effect_count) == 36 &&
+          offsetof(BLSE_HudLiveState, active_disc_count) == 40 + BLSE_MAX_STATUS_EFFECTS * sizeof(BLSE_StatusEffect) &&
+          offsetof(BLSE_HudLiveState, progress_active) == 40 + BLSE_MAX_STATUS_EFFECTS * sizeof(BLSE_StatusEffect) + 4 + BLSE_MAX_ACTIVE_DISCS * sizeof(BLSE_ActiveDiscipline) &&
+          offsetof(BLSE_HudLiveState, use_hl_type) == offsetof(BLSE_HudLiveState, progress_active) + 20 + 64 &&
+          sizeof(BLSE_HudLiveState) == offsetof(BLSE_HudLiveState, use_hl_type) + 20 + 64 + 96 + 16);
+    CHECK(offsetof(BLSE_SubtitleState, struct_size) == 0 && offsetof(BLSE_SubtitleState, lines) == 12);
+    CHECK(offsetof(BLSE_SignState, struct_size) == 0 && offsetof(BLSE_SignState, text) == 148);
+    CHECK(offsetof(BLSE_BarterState, struct_size) == 0 && offsetof(BLSE_BarterState, merchant_items) == 184);
+}
+
+static void test_split_python_auto_compat() {
+    SECTION("split automatic Python compatibility: loader policy, UI/HUD/scene/menu/input/readback bridges (0.8)");
+    // 1. Source-level split-awareness detection (skips comments, enforces identifier boundaries, catches blse.split_link).
+    CHECK(!script_is_split_aware("import blse\nblse.hud_set('a', 'hi', 0.1, 0.1)\n"));
+    CHECK(!script_is_split_aware("# blse.split_role()\nmy_split_role = 1\nx = 'not blse.split_link'\n"));
+    CHECK(script_is_split_aware("import blse\nif blse.split_role() == 2:\n    pass\n"));
+    CHECK(script_is_split_aware("from blse import split_linked\n"));
+    CHECK(script_is_split_aware("blse.split_send('mymod.x', '1')\n"));
+    CHECK(script_is_split_aware("blse.subscribe('blse.split_link', cb)\n"));
+    CHECK(script_is_split_aware("blse.subscribe(\"blse.split_link\", cb)\n"));
+    CHECK(script_is_split_aware("\xEF\xBB\xBFif blse.split_role() == 1:\n    pass\n"));
+
+    // 2. Directory scan & ScriptSplitPolicy in run_scripts.
+    {
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const std::wstring dir = std::wstring(tmp) + L"blse_split_script_test";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        auto write_py = [&](const wchar_t* name, const char* content) {
+            HANDLE f = CreateFileW((dir + L"\\" + name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                DWORD w = 0;
+                WriteFile(f, content, static_cast<DWORD>(std::strlen(content)), &w, nullptr);
+                CloseHandle(f);
+            }
+        };
+        write_py(L"plain.py", "x = 1\n");
+        CHECK(!directory_has_split_aware_script(dir));
+        write_py(L"aware.py", "if split_role() == 2:\n    pass\n");
+        CHECK(directory_has_split_aware_script(dir));
+
+        fake::reset();
+        py::Api api = fake::api();
+        logged.clear();
+        ScriptRun r_all = run_scripts(api, dir, capture, ScriptSplitPolicy::run_all);
+        CHECK(r_all.run == 2 && r_all.failed == 0 && r_all.skipped == 0);
+        ScriptRun r_aware = run_scripts(api, dir, capture, ScriptSplitPolicy::split_aware_only);
+        CHECK(r_aware.run == 1 && r_aware.failed == 0 && r_aware.skipped == 1);
+        ScriptRun r_skip = run_scripts(api, dir, capture, ScriptSplitPolicy::skip_all);
+        CHECK(r_skip.run == 0 && r_skip.failed == 0 && r_skip.skipped == 2);
+
+        DeleteFileW((dir + L"\\plain.py").c_str());
+        DeleteFileW((dir + L"\\aware.py").c_str());
+        RemoveDirectoryW(dir.c_str());
+        fake::reset();
+    }
+
+    // 3. UI frame event is forwardable when subscribed (mouse_move stays excluded).
+    {
+        CHECK(split_forwardable_topic(BLSE_MSG_UI_FRAME));
+        CHECK(!split_forwardable_topic(BLSE_MSG_MOUSE_MOVE));
+        MessageBus bus;
+        auto noop = [](const char*, const void*, std::size_t, void*) {};
+        bus.subscribe(10, BLSE_MSG_UI_FRAME, noop, nullptr);
+        const auto interest = split_compute_interest(bus);
+        CHECK(interest.size() == 1 && interest[0] == BLSE_MSG_UI_FRAME);
+    }
+
+    // 4. HUD overlay bridge: WORLD -> SCREEN upsert/focus/remove/snapshot/drop + SCREEN -> WORLD screen_size/text_size/input_text.
+    {
+        init_hud_overlay_split();
+        hud_overlay().remove_owner(python_owner);
+        hud_overlay().remove_owner(remote_python_owner);
+        static std::vector<std::pair<std::string, std::string>> sent;
+        sent.clear();
+        split_bridge_set_test_sender([](const char* name, const std::string& payload) { sent.emplace_back(name, payload); });
+
+        // Screen has a local split-aware Python element that must never be clobbered by world drop.
+        hud_overlay().set(python_owner, "local_screen_el", "Local", 0.1f, 0.1f, 0xFFFFFFFFu, 20);
+
+        // World creates HUD elements via PythonModule bound to hud_overlay().
+        fake::reset();
+        py::Api api = fake::api();
+        MessageBus bus;
+        PythonModule mod(api, bus, {"0.8", nullptr}, capture);
+        CHECK(mod.install());
+        mod.set_hud(&hud_overlay());
+
+        split_set_role_for_tests(split_world, true);
+        Object* r = fake::call("hud_set", {fake::str("w_txt"), fake::str("Hello"), fake::real(0.2), fake::real(0.3), fake::str("#FF8000"), fake::integer(28)});
+        CHECK(as_int(r) == 1 && !fake::error); py::decref(r);
+        r = fake::call("hud_z", {fake::str("w_txt"), fake::integer(5)});
+        CHECK(as_int(r) == 1); py::decref(r);
+        r = fake::call("hud_in_menus", {fake::str("w_txt"), fake::integer(1)});
+        CHECK(as_int(r) == 1); py::decref(r);
+        r = fake::call("hud_input", {fake::str("w_in"), fake::real(0.1), fake::real(0.5), fake::real(0.3), fake::real(0.05), fake::str("init")});
+        CHECK(as_int(r) == 1); py::decref(r);
+        r = fake::call("hud_focus", {fake::str("w_in")});
+        CHECK(as_int(r) == 1); py::decref(r);
+        CHECK(sent.size() >= 5);
+
+        // Dispatch those frames in screen role -> applied under remote_python_owner.
+        auto msgs = sent;
+        sent.clear();
+        split_set_role_for_tests(split_screen, true);
+        for (const auto& m : msgs) {
+            if (m.first == "hud") split_bridge_dispatch("blse.link.hud", m.second);
+        }
+        const HudElement* rtxt = hud_overlay().find(remote_python_owner, "w_txt");
+        const HudElement* rin = hud_overlay().find(remote_python_owner, "w_in");
+        CHECK(rtxt != nullptr && rtxt->z == 5 && rtxt->in_menus && rtxt->size == 28 && rtxt->color == 0xFF8000FFu);
+        CHECK(rin != nullptr && rin->kind == HudKind::input && narrow(rin->text) == "init");
+        CHECK(hud_overlay().focused() && hud_overlay().focused()->owner == remote_python_owner && hud_overlay().focused()->id == "w_in");
+
+        // Screen syncs screen_size, text_size, and typed input text back to world.
+        hud_bridge_sync_screen_size(1920, 1080);
+        hud_bridge_sync_text_size(remote_python_owner, "w_txt", 192, 27);
+        hud_bridge_sync_input_text(remote_python_owner, "w_in", L"typed_by_user");
+        msgs = sent;
+        sent.clear();
+        split_set_role_for_tests(split_world, true);
+        for (const auto& m : msgs) {
+            if (m.first == "hud") split_bridge_dispatch("blse.link.hud", m.second);
+        }
+        int sw = 0, sh = 0;
+        CHECK(hud_overlay().screen_size(sw, sh) && sw == 1920 && sh == 1080);
+        float tw = 0, th = 0;
+        CHECK(hud_overlay().size_of(python_owner, "w_txt", tw, th) && tw > 0.09f && tw < 0.11f);
+        r = fake::call("hud_input_text", {fake::str("w_in")});
+        CHECK(r && r->type == api.StringType && fake::as(r)->s == "typed_by_user"); py::decref(r);
+        r = fake::call("hud_measure_text", {fake::str("Hello"), fake::integer(24)});
+        CHECK(r && r->type == api.TupleType); py::decref(r);
+
+        // Drop on screen removes remote_python_owner only, preserving local_screen_el.
+        split_set_role_for_tests(split_screen, true);
+        split_bridge_run_drop_for_tests();
+        CHECK(hud_overlay().find(remote_python_owner, "w_txt") == nullptr);
+        CHECK(hud_overlay().find(python_owner, "local_screen_el") != nullptr);
+
+        // Snapshot from world replays w_txt & w_in cleanly.
+        sent.clear();
+        split_set_role_for_tests(split_world, true);
+        split_bridge_run_snapshot_for_tests();
+        msgs = sent;
+        split_set_role_for_tests(split_screen, true);
+        for (const auto& m : msgs) {
+            if (m.first == "hud") split_bridge_dispatch("blse.link.hud", m.second);
+        }
+        CHECK(hud_overlay().find(remote_python_owner, "w_txt") != nullptr);
+        CHECK(hud_overlay().find(remote_python_owner, "w_in") != nullptr);
+
+        hud_overlay().remove_owner(python_owner);
+        hud_overlay().remove_owner(remote_python_owner);
+        mod.set_hud(nullptr);
+        fake::reset();
+        split_bridge_set_test_sender(nullptr);
+        split_set_role_for_tests(split_none, false);
+    }
+
+    // 5. 3D scenes bridge: WORLD -> SCREEN upsert/drop/snapshot + availability.
+    {
+        init_hud_overlay_split();
+        init_scenes_split();
+        scene_store().remove_owner(python_owner);
+        scene_store().remove_owner(remote_python_owner);
+        hud_overlay().remove_owner(python_owner);
+        hud_overlay().remove_owner(remote_python_owner);
+        static std::vector<std::pair<std::string, std::string>> scene_sent;
+        scene_sent.clear();
+        split_bridge_set_test_sender([](const char* name, const std::string& payload) { scene_sent.emplace_back(name, payload); });
+
+        split_set_role_for_tests(split_world, true);
+        CHECK(scenes_available());
+        CHECK(scene_set(python_owner, "portrait", 0.05f, 0.05f, 0.25f, 0.4f) == SceneResult::ok);
+        const float pos[3] = {10, 20, 30}, ang[3] = {0, 180, 0};
+        CHECK(scene_store().set_camera(python_owner, "portrait", pos, ang) == SceneResult::ok);
+        scene_bridge_sync(python_owner, "portrait");
+
+        auto scene_msgs = scene_sent;
+        scene_sent.clear();
+        split_set_role_for_tests(split_screen, true);
+        for (const auto& m : scene_msgs) {
+            if (m.first == "hud") split_bridge_dispatch("blse.link.hud", m.second);
+            else if (m.first == "scene") split_bridge_dispatch("blse.link.scene", m.second);
+        }
+        const Scene* rs = scene_store().find(remote_python_owner, "portrait");
+        CHECK(rs != nullptr && rs->camera_set && rs->camera[0] == 10.0f && rs->camera_angles[1] == 180.0f);
+
+        // World-light entity/player position mirror (scene_op_world_pos = 5).
+        {
+            LinkWriter wp;
+            wp.u8(5u); // scene_op_world_pos
+            wp.str("portrait");
+            wp.u8(1u); // valid
+            const float wpos[3] = {12.5f, -34.0f, 56.25f};
+            wp.vec3(wpos);
+            split_bridge_dispatch("blse.link.scene", wp.data());
+        }
+        rs = scene_store().find(remote_python_owner, "portrait");
+        CHECK(rs != nullptr && rs->world.remote_pos_valid && rs->world.remote_pos[0] == 12.5f &&
+              rs->world.remote_pos[1] == -34.0f && rs->world.remote_pos[2] == 56.25f);
+
+        split_bridge_run_drop_for_tests();
+        CHECK(scene_store().find(remote_python_owner, "portrait") == nullptr);
+
+        // hud_remove / hud_clear via Python also removes scenes and bridges scene removal/clear.
+        {
+            fake::reset();
+            py::Api api = fake::api();
+            MessageBus pbus;
+            PythonModule mod(api, pbus, {"0.8", nullptr}, capture);
+            CHECK(mod.install());
+            mod.set_hud(&hud_overlay());
+            split_set_role_for_tests(split_world, true);
+            CHECK(scene_set(python_owner, "p_hud_rem", 0.0f, 0.0f, 0.2f, 0.2f) == SceneResult::ok);
+            scene_sent.clear();
+            Object* r = fake::call("hud_remove", {fake::str("p_hud_rem")});
+            CHECK(as_int(r) == 1 && scene_store().find(python_owner, "p_hud_rem") == nullptr);
+            py::decref(r);
+            bool saw_scene_rem = false;
+            for (const auto& m : scene_sent) if (m.first == "scene") saw_scene_rem = true;
+            CHECK(saw_scene_rem);
+
+            CHECK(scene_set(python_owner, "p_hud_clr", 0.0f, 0.0f, 0.2f, 0.2f) == SceneResult::ok);
+            scene_sent.clear();
+            r = fake::call("hud_clear", {});
+            py::decref(r);
+            CHECK(scene_store().find(python_owner, "p_hud_clr") == nullptr);
+            bool saw_scene_clr = false;
+            for (const auto& m : scene_sent) if (m.first == "scene") saw_scene_clr = true;
+            CHECK(saw_scene_clr);
+        }
+
+        scene_store().remove_owner(python_owner);
+        scene_store().remove_owner(remote_python_owner);
+        hud_overlay().remove_owner(python_owner);
+        hud_overlay().remove_owner(remote_python_owner);
+        split_bridge_set_test_sender(nullptr);
+        split_set_role_for_tests(split_none, false);
+    }
+
+    // 6. Input bridge: key blocks, bindings mirror, control_active, cursor pos, drop cleanup.
+    {
+        init_input_split();
+        static std::vector<std::pair<std::string, std::string>> in_sent;
+        in_sent.clear();
+        split_bridge_set_test_sender([](const char* name, const std::string& payload) { in_sent.emplace_back(name, payload); });
+
+        split_set_role_for_tests(split_world, true);
+        const int k_e = key_from_name("e");
+        const int k_tab = key_from_name("TAB");
+        key_blocks().set(python_owner, k_e, true);
+        input_bridge_block_key(0, k_e, true);
+        terminal_key_blocks().set(python_owner, k_tab, true);
+        input_bridge_block_key(1, k_tab, true);
+
+        auto in_msgs = in_sent;
+        in_sent.clear();
+        // Simulate separate screen process state before dispatching world->screen messages.
+        key_blocks().remove_owner(python_owner);
+        terminal_key_blocks().remove_owner(python_owner);
+        split_set_role_for_tests(split_screen, true);
+        for (const auto& m : in_msgs) {
+            if (m.first == "input") split_bridge_dispatch("blse.link.input", m.second);
+        }
+        CHECK(key_blocks().blocked(k_e) && terminal_key_blocks().blocked(k_tab));
+
+        // Drop clears remote_python_owner key blocks.
+        split_bridge_run_drop_for_tests();
+        CHECK(!key_blocks().blocked(k_e) && !terminal_key_blocks().blocked(k_tab));
+
+        // Bindings & cursor pos mirrored SCREEN -> WORLD.
+        split_set_role_for_tests(split_world, true);
+        {
+            LinkWriter wb;
+            wb.u8(7u); // input_op_bindings
+            wb.u16(1u);
+            wb.u8(static_cast<std::uint8_t>(k_e));
+            wb.str("+use");
+            split_bridge_dispatch("blse.link.input", wb.data());
+        }
+        std::string b;
+        CHECK(key_binding(k_e, b) && b == "+use");
+        const auto bound = keys_bound_to("+use");
+        CHECK(bound.size() == 1 && bound[0] == k_e);
+        // Plain key mirror (e.g. menu/console/blocked press) must NOT activate control_active.
+        input_set_mirrored_key(k_e, true);
+        CHECK(!control_active("+use"));
+        // Game-context BLSE_MSG_CONTROL_DOWN / _UP activates and clears control_active.
+        {
+            std::string p = "+use";
+            p.push_back('\0');
+            p.append("e");
+            LinkWriter we;
+            we.str(BLSE_MSG_CONTROL_DOWN);
+            we.str(p);
+            we.u8(0u);
+            split_bridge_dispatch("blse.link.event", we.data());
+        }
+        CHECK(control_active("+use"));
+        {
+            std::string p = "+use";
+            p.push_back('\0');
+            p.append("e");
+            LinkWriter we;
+            we.str(BLSE_MSG_CONTROL_UP);
+            we.str(p);
+            we.u8(0u);
+            split_bridge_dispatch("blse.link.event", we.data());
+        }
+        CHECK(!control_active("+use"));
+        input_set_mirrored_key(k_e, false);
+
+        {
+            LinkWriter wc;
+            wc.u8(9u); // input_op_cursor_pos
+            wc.f32(0.42f);
+            wc.f32(0.73f);
+            split_bridge_dispatch("blse.link.input", wc.data());
+        }
+        float cx = 0, cy = 0;
+        CHECK(cursor_position(cx, cy) && cx > 0.41f && cx < 0.43f && cy > 0.72f && cy < 0.74f);
+
+        remove_input_owner(python_owner);
+        split_bridge_set_test_sender(nullptr);
+        split_set_role_for_tests(split_none, false);
+    }
+
+    // 7. Menus, menu_contents, backdrops, and button sounds bridges.
+    {
+        init_menus_split();
+        init_menu_contents_split();
+        init_menu_sounds_split();
+        init_screen_backdrop_split();
+        static std::vector<std::pair<std::string, std::string>> menu_sent;
+        menu_sent.clear();
+        split_bridge_set_test_sender([](const char* name, const std::string& payload) { menu_sent.emplace_back(name, payload); });
+
+        // World blocks inventory, sets backdrop and button sound, creates custom window & checkbox.
+        split_set_role_for_tests(split_world, true);
+        CHECK(menu_block(python_owner, "inventory", true));
+        CHECK(set_menu_backdrop(python_owner, "game_menu", "materials/mymod/bg.jpg"));
+        CHECK(set_button_sound(python_owner, "game_menu", "*", "click", "ui/click.wav", 0.8f, 100));
+        CHECK(window_create(python_owner, "my_win", "My Window", 10, 20, 300, 200) == MenuResult::ok);
+        CHECK(menu_add_checkbox(python_owner, "my_win", "", "chk1", "Enable", true, 10, 40, 120, 24) == MenuResult::ok);
+        const auto wins = window_names();
+        CHECK(wins.size() == 1 && wins[0] == "my_win");
+        std::string val;
+        CHECK(menu_value("my_win", "chk1", val) == MenuResult::ok && val == "1");
+
+        auto menu_msgs = menu_sent;
+        menu_sent.clear();
+        // Simulate separate screen process state before dispatching world->screen messages.
+        split_set_role_for_tests(split_screen, true);
+        menu_unblock_owner(python_owner);
+        menu_backdrop_remove_owner(python_owner);
+        clear_button_sounds(python_owner);
+        for (const auto& m : menu_msgs) {
+            if (m.first == "menus") split_bridge_dispatch("blse.link.menus", m.second);
+            else if (m.first == "backdrop") split_bridge_dispatch("blse.link.backdrop", m.second);
+            else if (m.first == "btnsnd") split_bridge_dispatch("blse.link.btnsnd", m.second);
+        }
+        const auto blocked = blocked_screens();
+        CHECK(blocked.size() == 1 && blocked[0] == "inventory");
+        CHECK(button_sounds("game_menu").size() == 1);
+
+        // Screen syncs open_menus, menu_panels, and value_update back to world.
+        split_set_role_for_tests(split_world, true);
+        {
+            LinkWriter wo;
+            wo.u8(3u); // menus_op_open_screens
+            wo.u16(1u);
+            wo.str("inventory");
+            split_bridge_dispatch("blse.link.menus", wo.data());
+        }
+        const auto open = open_screen_names();
+        CHECK(open.size() == 1 && open[0] == "inventory" && screen_open());
+        {
+            LinkWriter wp;
+            wp.u8(33u); // mop_panels_sync
+            wp.str("inventory");
+            wp.u16(1u);
+            wp.str("Title"); wp.str("Label"); wp.str("label"); wp.str("Inventory"); wp.str(""); wp.str("");
+            wp.u8(3u); wp.i32(10); wp.i32(20); wp.i32(100); wp.i32(24);
+            wp.u8(0u);
+            split_bridge_dispatch("blse.link.menu", wp.data());
+        }
+        std::vector<MenuPanel> panels;
+        CHECK(menu_panels("inventory", panels) && panels.size() == 1 && panels[0].path == "Title" && panels[0].text == "Inventory");
+        {
+            LinkWriter wv;
+            wv.u8(35u); // mop_value_update
+            wv.str("my_win"); wv.str("chk1"); wv.str("0");
+            split_bridge_dispatch("blse.link.menu", wv.data());
+        }
+        CHECK(menu_value("my_win", "chk1", val) == MenuResult::ok && val == "0");
+
+        // Cleanup on drop on screen and owner removal on world.
+        split_set_role_for_tests(split_screen, true);
+        split_bridge_run_drop_for_tests();
+        CHECK(blocked_screens().empty());
+        CHECK(button_sounds("game_menu").empty());
+
+        // Replay log compaction: 5,000 repeated text/value updates stay compact and never hit the 4096 cap.
+        split_set_role_for_tests(split_world, true);
+        {
+            PythonMenuBridgeScope scope;
+            for (int i = 0; i < 5000; ++i) {
+                char txt[32];
+                std::snprintf(txt, sizeof(txt), "tick %d", i);
+                CHECK(menu_set_text("my_win", "chk1", txt) == MenuResult::ok);
+                CHECK(menu_set_value("my_win", "chk1", (i & 1) ? "1" : "0") == MenuResult::ok);
+            }
+            CHECK(menu_contents_test_replay_size() < 16);
+            CHECK(window_create(python_owner, "my_win_2", "Second", 20, 30, 200, 120) == MenuResult::ok);
+            CHECK(menu_contents_test_replay_size() < 16);
+        }
+        remove_menu_labels(python_owner);
+        CHECK(menu_contents_test_replay_size() == 0);
+        // Stale custom-window panels/values were cleared on owner removal.
+        std::vector<MenuPanel> gone_panels;
+        CHECK(!menu_panels("my_win", gone_panels));
+        CHECK(menu_value("my_win", "chk1", val) != MenuResult::ok);
+        menu_backdrop_remove_owner(python_owner);
+        clear_button_sounds(python_owner);
+        split_bridge_set_test_sender(nullptr);
+        split_set_role_for_tests(split_none, false);
+    }
+
+    // 8. Dialog, weapon selection, loading progress, and terminal readback bridges (SCREEN <-> WORLD).
+    {
+        init_dialog_hud_split();
+        init_weapon_select_split();
+        init_screen_backdrop_split();
+        init_terminal(nullptr);
+        static std::vector<std::pair<std::string, std::string>> rb_sent;
+        rb_sent.clear();
+        split_bridge_set_test_sender([](const char* name, const std::string& payload) { rb_sent.emplace_back(name, payload); });
+
+        split_set_role_for_tests(split_world, true);
+        set_level_state_for_tests(true, false);
+        // Loading progress starts at -1 (unavailable) until screen syncs it.
+        screen_backdrop_engine_restart();
+        CHECK(loading_progress() == -1);
+        {
+            LinkWriter wlp;
+            wlp.u8(3u); // backdrop_op_progress
+            wlp.i32(45);
+            split_bridge_dispatch("blse.link.backdrop", wlp.data());
+        }
+        CHECK(loading_progress() == 45);
+
+        // Dialog state mirror + pick forward.
+        {
+            LinkWriter wd;
+            wd.u8(2u); // dlg_op_state
+            wd.u8(1u); // active
+            wd.u32(99u); // serial
+            wd.str("Welcome, fledgling.");
+            wd.u8(1u);
+            wd.str("Who are you?"); wd.i32(BLSE_DIALOG_REPLY_PERSUASION); wd.i32(3);
+            wd.u8(1u); // replies_shown
+            wd.i32(-1); wd.str(""); wd.i32(0); wd.i32(0);
+            split_bridge_dispatch("blse.link.dialog", wd.data());
+        }
+        BLSE_DialogState ds = {};
+        ds.struct_size = sizeof(ds);
+        CHECK(read_dialog_state(ds) && ds.active == 1 && ds.serial == 99u && std::strcmp(ds.npc_text, "Welcome, fledgling.") == 0 &&
+              ds.reply_count == 1 && ds.reply_kind[0] == BLSE_DIALOG_REPLY_PERSUASION && ds.reply_level[0] == 3);
+        rb_sent.clear();
+        CHECK(pick_dialog_reply(0) && rb_sent.size() == 1 && rb_sent[0].first == "dialog");
+
+        // Inactive dialog refuses pick_dialog_reply even while linked.
+        {
+            LinkWriter wd;
+            wd.u8(2u); // dlg_op_state
+            wd.u8(0u); // active = 0
+            wd.u32(100u);
+            wd.str("");
+            wd.u8(0u);
+            wd.u8(0u);
+            wd.i32(-1); wd.str(""); wd.i32(0); wd.i32(0);
+            split_bridge_dispatch("blse.link.dialog", wd.data());
+        }
+        rb_sent.clear();
+        CHECK(!pick_dialog_reply(0) && rb_sent.empty());
+
+        // Weapon selection & discipline mirror.
+        {
+            LinkWriter ww;
+            ww.u8(2u); // wep_op_state
+            ww.u8(1u); // have_ws
+            ww.u8(1u); ww.i32(2); ww.i32(0); ww.i32(1);
+            ww.u8(2u); ww.str("item_w_thirtyeight"); ww.str("item_w_glock_17c");
+            ww.str("item_w_glock_17c"); ww.i32(17); ww.i32(17); ww.i32(51);
+            ww.u8(1u); // have_disc
+            ww.str("celerity"); ww.i32(3);
+            split_bridge_dispatch("blse.link.weapon", ww.data());
+        }
+        BLSE_WeaponSelection ws = {};
+        ws.struct_size = sizeof(ws);
+        CHECK(read_weapon_selection(ws) && ws.open == 1 && ws.category == 2 && ws.highlighted == 1 && ws.item_count == 2 &&
+              std::strcmp(ws.active, "item_w_glock_17c") == 0 && ws.clip == 17 && ws.reserve == 51);
+        char dname[64] = {};
+        int dlevel = 0;
+        CHECK(read_selected_discipline(dname, sizeof(dname), dlevel) && std::strcmp(dname, "celerity") == 0 && dlevel == 3);
+
+        // No level running (main menu) & level_shutdown: must NOT return stale dialog or weapon state.
+        set_level_state_for_tests(false, false);
+        CHECK(!read_dialog_state(ds));
+        CHECK(!read_weapon_selection(ws));
+        CHECK(!read_selected_discipline(dname, sizeof(dname), dlevel));
+        set_level_state_for_tests(true, false);
+        dialog_hud_level_shutdown();
+        weapon_select_level_shutdown();
+        CHECK(!read_dialog_state(ds));
+        CHECK(!read_weapon_selection(ws));
+        CHECK(!read_selected_discipline(dname, sizeof(dname), dlevel));
+
+        // Terminal client state & input mirror.
+        {
+            LinkWriter wt;
+            wt.u8(1u); // term_ui_op_state
+            wt.u8(1u); // open
+            wt.u8(1u); // awaiting_input
+            wt.str("help");
+            wt.i32(4); wt.i32(24); wt.i32(36); wt.i32(24); wt.i32(6); wt.i32(23); wt.i32(2);
+            wt.u32(8u); wt.u8(1u);
+            wt.u16(2u); wt.str("HOME MENU"); wt.str("> help");
+            split_bridge_dispatch("blse.link.terminal_ui", wt.data());
+        }
+        BLSE_TerminalState ts = {};
+        ts.struct_size = sizeof(ts);
+        CHECK(read_terminal_state(ts) && ts.open == 1 && ts.awaiting_input == 1 && std::strcmp(ts.input, "help") == 0 && ts.caret == 4);
+        std::vector<std::string> tlines;
+        CHECK(read_terminal_screen(tlines) && tlines.size() == 2 && tlines[0] == "HOME MENU" && tlines[1] == "> help");
+        rb_sent.clear();
+        CHECK(set_terminal_input("quit", 4) && rb_sent.size() == 1 && rb_sent[0].first == "terminal_ui");
+
+        set_level_state_for_tests(false, false);
+        split_bridge_link_changed(false);
+        split_bridge_set_test_sender(nullptr);
+        split_set_role_for_tests(split_none, false);
+    }
+}
+
+static void test_perf_hotpaths() {
+    SECTION("per-frame hot path optimizations");
+    // Bulk entity scan reads all non-null slots in [start, end) in one guarded pass.
+    {
+        struct FakeEntInfo { const void* entity; std::uint32_t serial; std::uint32_t pad; };
+        struct FakeList { std::uint32_t header; FakeEntInfo entries[16]; } list = {};
+        int dummy1 = 1, dummy2 = 2, dummy3 = 3, dummy4 = 4;
+        list.entries[0].entity = &dummy1;
+        list.entries[2].entity = &dummy2;
+        list.entries[7].entity = &dummy3;
+        list.entries[12].entity = &dummy4;
+        const std::uintptr_t ptr = reinterpret_cast<std::uintptr_t>(&list);
+        set_entity_list(&ptr);
+        const void* out[8] = {};
+        CHECK(list_non_null_entities(2, 16, out, 8) == 3);
+        CHECK(out[0] == &dummy2 && out[1] == &dummy3 && out[2] == &dummy4);
+        CHECK(list_non_null_entities(2, 16, out, 2) == 2);
+        CHECK(out[0] == &dummy2 && out[1] == &dummy3);
+        CHECK(list_non_null_entities(8, 12, out, 8) == 0);
+        set_entity_list(nullptr);
+        CHECK(list_non_null_entities(0, 16, out, 8) == 0);
+    }
+    // A mod that polls combat_state() keeps the watch (and its calm-down times) going for 5 seconds.
+    CHECK(combat_query_recent(1000, 1000) && combat_query_recent(5999, 1000) && !combat_query_recent(6000, 1000) &&
+          combat_query_recent(10, 0xFFFFFF00u)); // the tick counter wraps
+    // MessageBus::publish fast-path: returns true with no subscribers, still invokes tap when set.
+    {
+        MessageBus bus;
+        CHECK(bus.publish("blse.ui_frame", "1", 1));
+        CHECK(!bus.publish("", "1", 1));
+        CHECK(!bus.publish("blse.ui_frame", nullptr, 1));
+        static int tap_hits = 0;
+        tap_hits = 0;
+        bus.set_publish_tap([](const char* topic, const void* payload, std::size_t size) {
+            if (topic && std::strcmp(topic, "blse.ui_frame") == 0 && payload && size == 1) ++tap_hits;
+        });
+        CHECK(bus.publish("blse.ui_frame", "1", 1));
+        CHECK(tap_hits == 1);
+        bus.set_publish_tap(nullptr);
+    }
+    // MessageBus hash-indexed subscriber_count / external_subscriber_count across resize, unsubscribe, remove_owner.
+    {
+        MessageBus bus;
+        auto noop = [](const char*, const void*, std::size_t, void*) {};
+        std::vector<Subscription> subs;
+        for (int i = 0; i < 60; ++i) {
+            const std::string t = "perf.topic." + std::to_string(i);
+            subs.push_back(bus.subscribe(10, t.c_str(), noop, nullptr));
+        }
+        const Subscription internal_sub = bus.subscribe(internal_owner, "perf.topic.7", noop, nullptr);
+        const Subscription extra_sub = bus.subscribe(20, "perf.topic.7", noop, nullptr);
+        CHECK(bus.subscriber_count("perf.topic.0") == 1 && bus.external_subscriber_count("perf.topic.0") == 1);
+        CHECK(bus.subscriber_count("perf.topic.7") == 3 && bus.external_subscriber_count("perf.topic.7") == 2);
+        CHECK(bus.subscriber_count("perf.topic.59") == 1 && bus.subscriber_count("perf.missing") == 0);
+        CHECK(bus.unsubscribe(internal_owner, internal_sub));
+        CHECK(bus.subscriber_count("perf.topic.7") == 2 && bus.external_subscriber_count("perf.topic.7") == 2);
+        bus.remove_owner(10);
+        CHECK(bus.subscriber_count("perf.topic.0") == 0 && bus.subscriber_count("perf.topic.59") == 0);
+        CHECK(bus.subscriber_count("perf.topic.7") == 1 && bus.external_subscriber_count("perf.topic.7") == 1);
+        CHECK(bus.unsubscribe(20, extra_sub));
+        CHECK(bus.subscriber_count("perf.topic.7") == 0 && bus.size() == 0);
+    }
+    // process_damage with build_report = false still applies damage rules without formatting report text.
+    {
+        const EntityLayout* layout = entity_layout_for("vtmb-x86-80d73e74-9d00b2c1-c546f4de-2ce854dd");
+        CHECK(layout != nullptr);
+        alignas(8) unsigned char victim[0x300] = {};
+        const char* cls = "npc_thug";
+        std::memcpy(victim + layout->classname_offset, &cls, sizeof(cls));
+        alignas(4) unsigned char info[damage_info_size] = {};
+        const float dmg = 20.0f;
+        std::memcpy(info + damage_amount, &dmg, sizeof(dmg));
+        DamageRules rules;
+        DamageFilters filters;
+        CHECK(rules.set(42, "npc_thug", "*", 0.5f));
+        std::string report = "stale";
+        CHECK(process_damage(victim, info, *layout, rules, filters, report, false));
+        float after = 0.0f;
+        std::memcpy(&after, info + damage_amount, sizeof(after));
+        CHECK(after == 10.0f && report.empty());
+    }
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0); // a crash must not swallow the output
     test_message_bus();
@@ -7663,6 +9821,8 @@ int main() {
     test_menus();
     test_hud_overlay();
     test_hud_shapes();
+    test_hud_d3d9_and_circles();
+    test_hud_ui_framework();
     test_hud_text_entry();
     test_plugin_info();
     test_tasks_and_targets();
@@ -7706,6 +9866,12 @@ int main() {
     test_split_events_and_commands();
     test_split_chargen();
     test_split_items();
+    test_split_python_auto_compat();
+    test_terminal();
+    test_custom_cursor();
+    test_console_ui();
+    test_073_ui_and_fx_helpers();
+    test_perf_hotpaths();
     // Last: the shared input-string pool deliberately lives for the process lifetime.
     SECTION("input replacement string lifetime limit");
     GameVariant pooled = {};

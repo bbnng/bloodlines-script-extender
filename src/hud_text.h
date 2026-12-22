@@ -26,8 +26,8 @@ constexpr std::size_t max_text_bytes = 190;
 // Exposed for tests: the message as sent for `kind` ('%' escaped for the client's printf passes,
 // a newline for the console, cut at a UTF-8 character boundary to fit max_text_bytes).
 std::string escape_text(const char* text, TextKind kind);
-// On-screen text is in the Windows code page on the game's side (seen in game 2026-11-13: an
-// e-acute written as UTF-8 cut the message short, one in the code page showed). Valid UTF-8 with
+// On-screen text is in the Windows code page on the game's side (an
+// e-acute written as UTF-8 cuts the message short, one in the code page shows). Valid UTF-8 with
 // characters beyond ASCII is converted (a character the code page lacks becomes '?'); anything else,
 // such as text already in the code page, is returned unchanged. `code_page` 0: the system's (CP_ACP).
 std::string to_game_text(const std::string& text, unsigned code_page = 0);
