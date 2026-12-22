@@ -5,6 +5,7 @@
 #include "inline_hook.h"
 #include "keyvalues_merge.h"
 #include "log.h"
+#include "mod_folders.h"
 #include "mod_paths.h"
 #include "module_check.h"
 #include "patch_registry.h"
@@ -39,6 +40,13 @@ const unsigned char code_close[15] = {0x83, 0xEC, 0x4C, 0x53, 0x55, 0x56, 0x8B, 
 const unsigned char code_read[11] = {0x56, 0x8B, 0x74, 0x24, 0x10, 0x57, 0x8B, 0xF9, 0x85, 0xF6, 0x75};
 const unsigned char code_size[7] = {0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x75};
 constexpr int slot_add_search_path = 11;
+// The step of Open, Size(name) and FileExists that looks in ONE search path (this, search path, name,
+// mode; returns the opened file or null), the function that gives a search path's folder, and the table.
+constexpr std::uintptr_t rva_open_in_path = 0x2A50, rva_path_text = 0xCB60;
+const unsigned char code_open_in_path[13] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x44, 0x53, 0x8B, 0x5D, 0x08, 0x56, 0x8B, 0x75};
+const unsigned char code_path_text[8] = {0x51, 0x8B, 0x09, 0x8B, 0xC4, 0x89, 0x08, 0xE8};
+constexpr std::size_t open_in_path_relocate = 6;
+constexpr int off_paths = 0x30, off_path_count = 0x3C, path_stride = 76, off_path_is_pack = 13;
 
 typedef void* (__fastcall* OpenFn)(void*, void*, const char*, const char*, const char*);
 typedef unsigned (__fastcall* SizeNameFn)(void*, void*, const char*);
@@ -49,11 +57,15 @@ typedef void (__fastcall* CloseFn)(void*, void*, void*);
 typedef int (__fastcall* ReadFn)(void*, void*, void*, int, void*);
 typedef unsigned (__fastcall* SizeFn)(void*, void*, void*);
 typedef void (__fastcall* AddPathFn)(void*, void*, const char*, const char*);
+typedef void* (__fastcall* OpenInPathFn)(void*, void*, const unsigned char*, const char*, const char*);
+typedef const char* (__fastcall* PathTextFn)(const unsigned char*, void*);
 
 struct MapPatchFile { int mod; std::wstring file; };
 struct FileFilter { Owner owner; std::string pattern; FileFilterFn fn; void* user; };
 struct MapFilter { Owner owner; MapFilterFn fn; void* user; };
 struct Built { std::string target; unsigned generation = 0; bool exists = false; };
+
+struct MountedMod { std::uint32_t symbol; std::size_t mod; }; // a search path that is a mod folder
 
 struct State {
     bool started = false;
@@ -76,6 +88,9 @@ struct State {
     bool hooked = false, hook_failed = false;
     HMODULE examined = nullptr; // the filesystem_stdio.dll install_hooks last looked at (hooked or failed)
     bool reload_seen = false;   // a reload was found since mod_files_reload_seen() last asked
+    ModFolders folders;                // which folders the mods have (mod_files_mount_search_paths)
+    std::vector<MountedMod> mounted;   // written on the main thread before the hook below, then only read
+    InlineHook path_hook;              // rva_open_in_path
     CloseFn fs_close = nullptr;
     ReadFn fs_read = nullptr;
     SizeFn fs_size = nullptr;
@@ -608,6 +623,96 @@ void* read_slot(void** vtable, int i) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }
 
+// A mod folder as a search path: it is there for listings (FindFirst) and for files a mod writes while
+// the game runs; the mods' other files are served by the index before the search. Without this, every
+// file the game asks for and nobody has costs a failed disk open per mod.
+void* __fastcall hook_open_in_path(void* fs, void* edx, const unsigned char* path, const char* name, const char* options) {
+    State& s = *st;
+    if (path && !path[off_path_is_pack] && reading(options)) {
+        std::uint32_t symbol = 0;
+        std::memcpy(&symbol, path, sizeof(symbol));
+        for (const MountedMod& m : s.mounted)
+            if (m.symbol == symbol) {
+                if (!s.folders.may_have(m.mod, name)) return nullptr;
+                break;
+            }
+    }
+    return reinterpret_cast<OpenInPathFn>(s.path_hook.original())(fs, edx, path, name, options);
+}
+
+bool path_row(const unsigned char* row, PathTextFn text, std::uint32_t& symbol, char (&folder)[1024]) {
+    __try {
+        if (row[off_path_is_pack]) return false;
+        std::memcpy(&symbol, row, sizeof(symbol));
+        const char* t = text(row, nullptr);
+        std::size_t n = 0;
+        for (; t && t[n] && n + 1 < sizeof(folder); ++n) {
+            const char c = t[n] == '\\' ? '/' : t[n];
+            folder[n] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        }
+        while (n && folder[n - 1] == '/') --n;
+        folder[n] = 0;
+        return n != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool read_mounted_rows(State& s, const unsigned char* table, int count, PathTextFn text, std::vector<MountedMod>& out) {
+    std::vector<std::string> wanted;
+    for (const auto& m : s.mods) {
+        std::string dir = lower(m.dir_ansi);
+        std::replace(dir.begin(), dir.end(), '\\', '/');
+        wanted.push_back(dir);
+    }
+    for (int i = 0; i < count; ++i) {
+        std::uint32_t symbol = 0;
+        char folder[1024];
+        if (!path_row(table + static_cast<std::size_t>(i) * path_stride, text, symbol, folder)) continue;
+        for (std::size_t m = 0; m < wanted.size(); ++m)
+            if (!wanted[m].empty() && wanted[m] == folder) { out.push_back({symbol, m}); break; }
+    }
+    return !out.empty();
+}
+
+// Finds the mod folders among the file system's search paths.
+bool read_mounted(State& s, void* fs, std::vector<MountedMod>& out) {
+    const auto text = reinterpret_cast<PathTextFn>(reinterpret_cast<std::uintptr_t>(s.fs) + rva_path_text);
+    const unsigned char* table = nullptr;
+    int count = 0;
+    __try {
+        table = *reinterpret_cast<const unsigned char* const*>(static_cast<const unsigned char*>(fs) + off_paths);
+        count = *reinterpret_cast<const int*>(static_cast<const unsigned char*>(fs) + off_path_count);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    if (!table || count <= 0 || count > 4096) return false;
+    return read_mounted_rows(s, table, count, text, out);
+}
+
+// Skips the disk for mods that cannot have a file. Optional: without it every lookup goes to the disk.
+void skip_mod_lookups(State& s, void* fs) {
+    if (s.path_hook.original()) return; // already there (the launcher set the search paths again)
+    auto* target = reinterpret_cast<unsigned char*>(s.fs) + rva_open_in_path;
+    if (!code_is(target, code_open_in_path, sizeof(code_open_in_path)) ||
+        !code_is(reinterpret_cast<unsigned char*>(s.fs) + rva_path_text, code_path_text, sizeof(code_path_text))) {
+        note("mods: files that do not exist are looked up on the disk in every mod folder: the file system's code differs");
+        return;
+    }
+    // Mod Organizer's virtual folders: a folder made in play appears elsewhere, where nothing watches.
+    if (GetModuleHandleW(L"usvfs_x86.dll") || GetModuleHandleW(L"usvfs.dll")) return;
+    std::vector<MountedMod> mounted;
+    if (!read_mounted(s, fs, mounted)) return;
+    std::vector<std::wstring> dirs;
+    for (const auto& m : s.mods) dirs.push_back(m.dir);
+    if (!s.folders.active() && !s.folders.start(s.root + L"mods", dirs)) {
+        note("mods: files that do not exist are looked up on the disk in every mod folder: the mods folder cannot be watched (Windows error %lu)", GetLastError());
+        return;
+    }
+    s.mounted.swap(mounted);
+    const HookResult r = s.path_hook.install(target, code_open_in_path, open_in_path_relocate, reinterpret_cast<void*>(&hook_open_in_path),
+                                             internal_owner, "BLSE: mod folders (missing files)");
+    if (r != HookResult::installed && r != HookResult::already_installed)
+        note("mods: files that do not exist are looked up on the disk in every mod folder: %s", describe(r));
+    else note("mods: %u folder(s) in the mod folders known; a missing file is not searched in mods without its folder",
+              static_cast<unsigned>(s.folders.folder_count()));
+}
+
 // Checks every slot and its code before changing anything. Main thread.
 bool install_hooks(State& s) {
     if (s.hooked || s.fake) return s.hooked || s.fake;
@@ -672,6 +777,8 @@ bool reconnect_file_system(State& s, HMODULE now, bool code_back) {
         s.hooks[i] = InlineHook(); // the old trampolines are leaked, like every hook's
         s.original[i] = nullptr;
     }
+    if (void* t = s.path_hook.target()) patch_registry().release(reinterpret_cast<std::uintptr_t>(t), internal_owner);
+    s.path_hook = InlineHook();
     s.fs = nullptr;
     s.examined = nullptr;
     s.fs_object = nullptr; // learned again (or found through CreateInterface by mod_files_mount_search_paths)
@@ -908,6 +1015,7 @@ void mod_files_mount_search_paths() {
         ++n;
     }
     note("mods: %u mod folder(s) added as the last search paths (for directory listings)", n);
+    try { skip_mod_lookups(s, fs); } catch (...) {}
 }
 
 const std::vector<ModInfo>& mod_list() { return state().mods; }

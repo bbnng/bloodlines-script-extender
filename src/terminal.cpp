@@ -362,6 +362,8 @@ unsigned char* active_client_terminal() {
 
 // ================================================================ vampire.dll lookup
 bool find_server() {
+    // Cached per engine start (terminal_engine_restart clears server_mod / server_looked).
+    if (server_looked && server_mod) return server_layout_ok;
     HMODULE m = GetModuleHandleW(L"vampire.dll");
     if (!m) return false;
     if (m != server_mod || !server_looked) {

@@ -124,7 +124,7 @@ bool parse_dependencies(const char* text, std::vector<PluginDependency>& out, st
     return true;
 }
 
-bool read_plugin_info(const BLSE_PluginInfo* info, const std::string& file, PluginMeta& out, std::string& error) {
+bool read_plugin_info(const BLSE_PluginInfo* info, std::string file, PluginMeta& out, std::string& error) {
     out = PluginMeta();
     out.file = file;
     out.name = file;

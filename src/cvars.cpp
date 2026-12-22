@@ -16,10 +16,43 @@ void* icvar = nullptr;
 DWORD cvar_thread = 0;
 CvarFindFn test_finder = nullptr;
 
+// Cache of resolved ICvar parent pointers (cleared on init_cvars / cvars_engine_restart / set_cvar_finder).
+// Stock engine.dll's ICvar::FindVar is an O(N) linked-list _stricmp over ~1,750 cvars; caching the
+// resolved ConVar* still reads live memory on every cvar_get/cvar_set while avoiding repeated list walks.
+constexpr std::size_t cvar_cache_cap = 32;
+struct CachedCvar {
+    char name[64];
+    void* var;
+};
+CachedCvar cvar_cache[cvar_cache_cap] = {};
+std::size_t cvar_cache_count = 0;
+std::size_t cvar_cache_next = 0;
+
+void clear_cvar_cache() {
+    cvar_cache_count = 0;
+    cvar_cache_next = 0;
+}
+
+void* lookup_cached_cvar(const char* name) {
+    for (std::size_t i = 0; i < cvar_cache_count; ++i) {
+        if (_stricmp(cvar_cache[i].name, name) == 0) return cvar_cache[i].var;
+    }
+    return nullptr;
+}
+
+void store_cached_cvar(const char* name, void* var) {
+    if (!var || !name || !*name) return;
+    const std::size_t len = std::strlen(name);
+    if (len >= sizeof(CachedCvar::name)) return;
+    std::size_t slot = cvar_cache_count < cvar_cache_cap ? cvar_cache_count++ : (cvar_cache_next++ % cvar_cache_cap);
+    std::memcpy(cvar_cache[slot].name, name, len + 1);
+    cvar_cache[slot].var = var;
+}
+
 void** vtable_of(void* o) { return *static_cast<void***>(o); }
 
 // The ConVar for `name` (its registered parent object), or null. No C++ objects here (SEH).
-void* find_var(const char* name) {
+void* find_var_raw(const char* name) {
     __try {
         void* var = test_finder ? test_finder(name) : icvar ? reinterpret_cast<FindVarFn>(vtable_of(icvar)[slot_find_var])(icvar, nullptr, name) : nullptr;
         if (!var) return nullptr;
@@ -30,6 +63,16 @@ void* find_var(const char* name) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
+}
+
+void* find_var(const char* name) {
+    if (!test_finder && icvar) {
+        if (void* cached = lookup_cached_cvar(name)) return cached;
+        void* found = find_var_raw(name);
+        if (found) store_cached_cvar(name, found);
+        return found;
+    }
+    return find_var_raw(name);
 }
 bool copy_text(const void* object, std::size_t offset, char* out, std::size_t size) {
     out[0] = 0;
@@ -123,6 +166,7 @@ DWORD last_scan = 0;
 
 bool init_cvars(HMODULE engine) {
     icvar = nullptr;
+    clear_cvar_cache();
     cvar_thread = GetCurrentThreadId();
     auto create = engine ? reinterpret_cast<CreateInterfaceFn>(GetProcAddress(engine, "CreateInterface")) : nullptr;
     if (!create) return false;
@@ -140,6 +184,8 @@ bool init_cvars(HMODULE engine) {
     }
     return true;
 }
+
+void cvars_engine_restart() { clear_cvar_cache(); }
 
 bool cvar_list_available() { return (list_head || test_head) && allowed(); }
 
@@ -209,6 +255,15 @@ bool cvar_get(const char* name, CvarInfo& out) {
     return true;
 }
 
+bool cvar_get_float(const char* name, float& out) {
+    out = 0.0f;
+    if (!name || !*name || !allowed()) return false;
+    void* var = find_var(name);
+    if (!var) return false;
+    int flags = 0;
+    return read_numbers(var, flags, out);
+}
+
 bool cvar_set(const char* name, const char* value) {
     if (!name || !*name || !value || !allowed()) return false;
     void* var = find_var(name);
@@ -216,6 +271,7 @@ bool cvar_set(const char* name, const char* value) {
 }
 
 void set_cvar_finder(CvarFindFn find, unsigned long thread) {
+    clear_cvar_cache();
     test_finder = find;
     cvar_thread = thread;
 }

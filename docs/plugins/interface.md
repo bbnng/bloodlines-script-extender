@@ -489,7 +489,7 @@ if (host->struct_size >= offsetof(BLSE_HostAPI, hud_font) + sizeof(host->hud_fon
 
 - **Elements.** Each element has an id you choose, 1-63 characters (no control characters), separate per plugin (your `"title"` and another plugin's `"title"` are different elements). Setting an id again updates the element in place and keeps its drawing place, even when its kind changes (`hud_set` on a box id turns it into text).
 - **Order.** Elements are drawn by layer ([`hud_z`](#hud_z-hud_clip-hud_corner_radius-hud_gradient-hud_wrap), default 0; higher on top), and within a layer in the order they were first created: later ones are on top. Clicks go to the topmost.
-- **Limits.** Up to 1024 elements in all (every plugin and Python together; 64 before 0.8); text up to 4095 bytes (UTF-8; 255 before 0.8); up to 32 different image materials at once; 64 image files (sprites, 96 MB).
+- **Limits.** Up to 1024 elements in all (every plugin and Python together; 64 before 0.8); text up to 4095 bytes (UTF-8; 255 before 0.8); up to 32 different image materials at once; 64 image files (sprites, 128 MB; 96 MB before 0.8.1).
 - **When it shows.** While a level runs, in step with the game's own HUD: hidden under game screens, the Esc menu and loading screens (unless [`hud_in_menus`](#hud_in_menus)), faded in with the HUD after a loading screen. Not hidden by the console.
 - **Lifetime.** Elements are not saved; they stay until you remove them, also across loads and level changes. Your plugin's elements are removed when it is disabled.
 - **Position.** Fractions of the screen: `x`, `y` 0 to 1; widths and heights above 0 up to 1; shape points -1 to 2. Values outside make the call return 0. The screen is usually wider than tall: see [`screen_size`](#screen_size).
@@ -622,6 +622,7 @@ int hud_polygon(void *context, const char *id, const float *xy, size_t count, ui
 int hud_circle(void *context, const char *id, float cx, float cy, float radius, uint32_t color, uint32_t border);
 int hud_ring(void *context, const char *id, float cx, float cy, float radius, float inner_radius, uint32_t color, uint32_t border, float start_angle, float end_angle);
 int hud_rotate(void *context, const char *id, float degrees);
+int hud_text_arc(void *context, const char *id, float radius, float angle, float spacing, int flags);   /* 0.8.1 */
 int hud_font(void *context, const char *id, const char *face, int weight, int flags);
 ```
 
@@ -634,9 +635,25 @@ Shapes and fonts, drawn anti-aliased on D3D9 (with VGUI fallback): a wheel, a ga
   - `color` fills it (alpha 0: no fill), `border` a 1-pixel outline (0: none).
 - `hud_circle` (0.8): an anti-aliased circle centred at `(cx, cy)` with `radius` as a fraction of screen height (`0..2`, so circles stay round on any aspect ratio).
 - `hud_ring` (0.8): an anti-aliased ring or arc (`0 < inner_radius < radius <= 2`); `start_angle` and `end_angle` are in degrees (`0` = 12 o'clock, increasing clockwise; `0..360` draws a full closed ring; equal angles draw nothing).
-- `hud_rotate`: turns a box, image or sprite (0.8) around its centre by `degrees`, clockwise (0 upright). Kept when the element is set again. Returns 0 for other kinds.
+- `hud_rotate`: turns a box, image, sprite (0.8) or text (0.8.1) around its centre by `degrees`, clockwise (0 upright). Kept when the element is set again. Returns 0 for other kinds.
+- `hud_text_arc` (0.8.1; check `BLSE_HOST_HAS(host, hud_text_arc)`): lays a text along a circle, for round menus, clocks and seals. The text's `x`, `y` becomes the **centre of the circle**.
+  - `radius`: where the middle of the letters runs, a fraction of screen height (0 to 2; 0 makes the text straight again).
+  - `angle`: where the text sits, in degrees clockwise from the top. [`hud_align`](#hud_align-hud_valign-hud_size) decides whether it starts, is centred or ends there.
+  - `spacing`: extra room between the letters, as a part of the letter size (0 none, 0.1 a tenth of it; -0.5 to 4).
+  - `flags`: `BLSE_ARC_INSIDE` turns the letters' heads to the centre. Use it for text at the bottom of the circle, which would be upside down otherwise.
+  - Only the first line is drawn, without underline or strikeout. `hud_rotate` moves it on round the circle. Without Direct3D 9 it is drawn straight, at its place on the circle.
 - `hud_font`: the font of a text element or input. `face`: a Windows font face or one the game installed (`NULL` or `""`: the default font, Tahoma 700); `weight` 100 to 900; `flags` any of `BLSE_FONT_ITALIC`, `BLSE_FONT_UNDERLINE`, `BLSE_FONT_STRIKEOUT` (inputs show italic only). The size stays the element's. Returns 0 if the element does not exist, is another kind or a value is invalid. Fonts are made once the game has drawn a frame (up to 64 combinations, shared with `menu_set_font`); until then the default font is used.
 - Clicks on shapes hit the shape itself (a line within a few pixels); `hud_size` gives a shape's bounding box.
+
+```c
+/* A name along the top of a round menu, and one along its bottom. */
+host->hud_set(host->context, "top", "STRENGTH", 0.5f, 0.5f, 0xF0DCB4FFu, 20);
+host->hud_align(host->context, "top", BLSE_ALIGN_CENTER);
+host->hud_text_arc(host->context, "top", 0.21f, 0.0f, 0.15f, 0);
+host->hud_set(host->context, "bottom", "WITS", 0.5f, 0.5f, 0xF0DCB4FFu, 20);
+host->hud_align(host->context, "bottom", BLSE_ALIGN_CENTER);
+host->hud_text_arc(host->context, "bottom", 0.21f, 180.0f, 0.15f, BLSE_ARC_INSIDE);
+```
 
 ### hud_z, hud_clip, hud_corner_radius, hud_gradient, hud_wrap
 
@@ -673,12 +690,13 @@ if (host->hud_measure_text(host->context, "Ankaran Sarcophagus", 28, NULL, 0, 0,
     host->hud_box(host->context, "title_bg", 0.5f - w / 2 - 0.01f, 0.1f, w + 0.02f, h, 0x000000A0u, 0);
 ```
 
-### hud_sprite, hud_sprite_uv, hud_image_size
+### hud_sprite, hud_sprite_uv, hud_image_size, hud_prepare_image
 
 ```c
 int hud_sprite(void *context, const char *id, const char *path, float x, float y, float w, float h, uint32_t color);
 int hud_sprite_uv(void *context, const char *id, float u0, float v0, float u1, float v1);
 int hud_image_size(void *context, const char *path, int *w, int *h);
+int hud_prepare_image(void *context, const char *path); /* 0.8.1 */
 ```
 
 Image files drawn directly by Direct3D 9, no material needed. (0.8)
@@ -686,6 +704,7 @@ Image files drawn directly by Direct3D 9, no material needed. (0.8)
 - `hud_sprite`: `path` in the game's file system (mod folders first, then the game's folders and `.vpk` packs), relative, 1 to 259 characters of `A-Z a-z 0-9 _ / \ . -` and space, ending in `.png`, `.bmp`, `.jpg`, `.jpeg`, `.gif`, `.tif`, `.tiff` or `.tga`; at most 4096 x 4096 pixels. `color` tints it (`0xFFFFFFFF` unchanged). The file is read and made into a mipmapped texture at its first draw and kept (64 images or 96 MB; those not drawn for longest go first); a missing or broken file is logged once and not drawn. Without Direct3D 9 sprites are not drawn. `hud_rotate` turns them.
 - `hud_sprite_uv`: the part of the image drawn, `(u0, v0)` to `(u1, v1)` as fractions of the image (-4 to 4; `u1 < u0` mirrors): icon sheets, animation frames. Back to the whole image when the path changes.
 - `hud_image_size`: the file's size in pixels (the header is read once and remembered). 1, or 0 if it is missing or not an image. Main thread.
+- `hud_prepare_image` (0.8.1): gets a picture ready before it is shown. Turning a picture file into pixels takes from about a millisecond (a small icon) to dozens (a large sheet), and without this it happens in the first frame that shows the picture, which the player sees as a hitch. This reads the file at once and does the rest on another thread. Call it while a pause does not matter, for example when a loading screen appears. Prepared pictures count towards the 64 images and 96 MB that are kept. 1 if it is under way or already loaded, else 0. Main thread.
 
 ### hud_cursor_pos
 

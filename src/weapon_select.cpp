@@ -114,6 +114,8 @@ unsigned char* find_code(HMODULE m, const char* pattern) {
 
 // Finds the code in the current client.dll (again after an engine restart). False: unavailable.
 bool find_client() {
+    // Cached per engine start (weapon_select_engine_restart clears client / looked).
+    if (looked && client) return paint && weapon_info && player_global;
     HMODULE m = GetModuleHandleW(L"client.dll");
     if (!m) return false;
     if (m != client || !looked) {
@@ -156,7 +158,8 @@ void __fastcall hook_paint(void* self, void* edx, int arg) {
 
 bool install_paint_hook() {
     if (!find_client()) return false;
-    if (paint_hook.original() && hooked_in == client && jumps_to(paint, reinterpret_cast<void*>(&hook_paint))) return true;
+    if (paint_hook.original() && hooked_in == client) return true;
+    if (paint_hook.original() && jumps_to(paint, reinterpret_cast<void*>(&hook_paint))) { hooked_in = client; return true; }
     unsigned char expected[7];
     std::memcpy(expected, paint, sizeof(expected)); // push esi; mov esi,[player global] (checked by the pattern)
     const HookResult r = paint_hook.install(paint, expected, sizeof(expected), reinterpret_cast<void*>(&hook_paint),
@@ -401,6 +404,16 @@ void weapon_select_level_shutdown() {
 }
 
 void weapon_select_engine_restart() {
+    // client.dll is loaded again on engine restart: forget cached pointers and re-verify the hook.
+    client = nullptr;
+    looked = false;
+    paint = nullptr;
+    player_global = nullptr;
+    weapon_info = nullptr;
+    carried_list = nullptr;
+    client_entities = nullptr;
+    hud_element = nullptr;
+    hooked_in = nullptr;
     // screen_weapon_watch stays: the world process asks once per link, and the link outlives this restart.
     world_weapon_watch_wanted = false;
     world_weapon_watch_sent = false;

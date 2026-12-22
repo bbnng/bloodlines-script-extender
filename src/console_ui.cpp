@@ -497,6 +497,21 @@ void console_ui_engine_restart() {
     g_console_open.store(false, std::memory_order_relaxed);
 }
 
+// While a mod draws the console, the game's own must not be open: with "-console" it is from the start (the
+// game makes it after plugins load), and the main menu's buttons do nothing as long as it is.
+void hide_game_console() {
+    if (!g_game_console || !g_orig_hide || GetCurrentThreadId() != g_main_thread) return;
+    __try {
+        void** vt = *static_cast<void***>(g_game_console);
+        if (vt && vt[3] && reinterpret_cast<ConsoleIsVisibleFn>(vt[3])(g_game_console, nullptr)) {
+            g_orig_hide(g_game_console, nullptr);
+            static bool told = false;
+            if (!told) logf("console UI: the game's own console was open and is hidden (a mod draws the console)");
+            told = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 void console_ui_set_overhaul(Owner owner, bool enabled) {
     if (split_role() == split_world) return;
     g_overhaul_owners.erase(std::remove(g_overhaul_owners.begin(), g_overhaul_owners.end(), owner), g_overhaul_owners.end());
@@ -506,13 +521,8 @@ void console_ui_set_overhaul(Owner owner, bool enabled) {
     if (prev != active) logf("console UI: overhaul %s", active ? "ON" : "OFF");
     if (!active) {
         g_console_open.store(false, std::memory_order_relaxed);
-    } else if (g_game_console && g_orig_hide && GetCurrentThreadId() == g_main_thread) {
-        __try {
-            void** vt = *static_cast<void***>(g_game_console);
-            if (vt && vt[3] && reinterpret_cast<ConsoleIsVisibleFn>(vt[3])(g_game_console, nullptr)) {
-                g_orig_hide(g_game_console, nullptr);
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    } else {
+        hide_game_console();
     }
 }
 
@@ -529,6 +539,7 @@ void console_ui_remove_owner(Owner owner) {
 
 void console_ui_tick() {
     flush_pending_on_main_thread();
+    if (g_overhaul_enabled.load(std::memory_order_relaxed)) hide_game_console();
 }
 
 bool console_overhaul_active() {

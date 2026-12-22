@@ -328,6 +328,7 @@ private:
     static py::Object* m_hud_z(py::Object*, py::Object*);
     static py::Object* m_hud_clip(py::Object*, py::Object*);
     static py::Object* m_hud_corner_radius(py::Object*, py::Object*);
+    static py::Object* m_hud_text_arc(py::Object*, py::Object*);
     static py::Object* m_hud_gradient(py::Object*, py::Object*);
     static py::Object* m_hud_wrap(py::Object*, py::Object*);
     static py::Object* m_hud_measure_text(py::Object*, py::Object*);
@@ -370,6 +371,8 @@ private:
     std::vector<std::unique_ptr<Function>> functions_;
     std::vector<std::unique_ptr<Def>> defs_;
     py::Object* native_ = nullptr; // blse_native (borrowed: sys.modules owns it)
+    py::Object* key_main_ = nullptr; // cached "__main__" string key for zero-alloc DictGetItem
+    py::Object* key_blse_native_ = nullptr; // cached "blse_native" string key for zero-alloc DictGetItem
 };
 }
 #endif

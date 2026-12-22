@@ -7,6 +7,7 @@
 #include "keyvalues_merge.h"
 #include "mod_paths.h"
 #include "mod_files.h"
+#include "mod_folders.h"
 #include <algorithm>
 #include <map>
 #include <windows.h>
@@ -24,6 +25,53 @@ using namespace blse;
 static std::string norm(const char* p) {
     char b[max_game_path + 1];
     return normalize_game_path(p, b) ? std::string(b) : std::string("<refused>");
+}
+
+// The folders of the mods on a real disk: what is skipped, and that a folder made, renamed or removed
+// while the game runs is seen by the very next lookup.
+static void test_mod_folders() {
+    SECTION("mod folders: which mods can have a file");
+    wchar_t temp[MAX_PATH], root[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    swprintf_s(root, L"%sblse_modfolders_%lu", temp, GetCurrentProcessId());
+    const std::wstring r = root;
+    for (const wchar_t* d : {L"", L"\\a", L"\\a\\Materials", L"\\a\\Materials\\Models", L"\\b", L"\\b\\sound"}) CreateDirectoryW((r + d).c_str(), nullptr);
+    {
+        ModFolders f;
+        CHECK(f.may_have(0, "materials/x.vmt")); // not started: always yes
+        CHECK(f.start(r, {r + L"\\a", r + L"\\b", r + L"\\gone"}) && f.active() && f.folder_count() == 3);
+        CHECK(f.may_have(0, "materials\\models/x.vmt") && f.may_have(0, "MATERIALS/x.vmt"));
+        CHECK(!f.may_have(0, "materials/models/character/x.vmt") && !f.may_have(0, "sound/x.wav"));
+        CHECK(!f.may_have(1, "materials/x.vmt") && f.may_have(1, "sound/x.wav"));
+        CHECK(f.may_have(2, "materials/x.vmt")); // cannot be read: always yes
+        CHECK(f.may_have(1, "x.txt") && f.may_have(9, "materials/x.vmt")); // the mod's own folder; no such mod
+        for (const char* odd : {"c:/x/y.vmt", "../a/x.vmt", "mater~1/x.vmt", "mat\xe9rial/x.vmt", "materials./x.vmt", "/x/y"}) CHECK(f.may_have(1, odd));
+        CHECK(f.may_have(1, nullptr));
+        CHECK(f.rescans() == 0);
+        // Made in play, used at once.
+        CreateDirectoryW((r + L"\\b\\materials").c_str(), nullptr);
+        CHECK(f.may_have(1, "materials/x.vmt") && f.rescans() >= 1);
+        MoveFileW((r + L"\\b\\materials").c_str(), (r + L"\\b\\scripts").c_str());
+        CHECK(!f.may_have(1, "materials/x.vmt") && f.may_have(1, "scripts/x.txt"));
+        int late = 0;
+        const unsigned before = f.rescans();
+        for (int i = 0; i < 40; ++i) {
+            CreateDirectoryW((r + L"\\b\\scripts\\now").c_str(), nullptr);
+            if (!f.may_have(1, "scripts/now/x.txt")) ++late;
+            RemoveDirectoryW((r + L"\\b\\scripts\\now").c_str());
+            if (f.may_have(1, "scripts/now/x.txt")) ++late;
+        }
+        CHECK(late == 0 && f.rescans() > before);
+        // A mod that never stops making folders: watching ends, and every answer is yes again.
+        for (int i = 0; i < 300 && f.active(); ++i) {
+            CreateDirectoryW((r + L"\\b\\scripts\\now").c_str(), nullptr);
+            f.may_have(1, "scripts/now/x.txt");
+            RemoveDirectoryW((r + L"\\b\\scripts\\now").c_str());
+        }
+        CHECK(!f.active() && f.may_have(0, "sound/x.wav"));
+    }
+    for (const wchar_t* d : {L"\\a\\Materials\\Models", L"\\a\\Materials", L"\\a", L"\\b\\scripts", L"\\b\\sound", L"\\b", L""}) RemoveDirectoryW((r + d).c_str());
+    CHECK(GetFileAttributesW(root) == INVALID_FILE_ATTRIBUTES);
 }
 
 static void test_paths() {
@@ -708,7 +756,7 @@ int wmain(int argc, wchar_t** argv) {
         mod_files_test_reset();
         return failures ? 1 : 0;
     }
-    test_paths();
+    test_paths(); test_mod_folders();
     test_order();
     test_index();
     test_keyvalues();

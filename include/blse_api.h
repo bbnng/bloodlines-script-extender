@@ -1026,8 +1026,8 @@ typedef int (BLSE_CALL *BLSE_PressKeyFn)(void *context, const char *key, int mod
  * pairs: points 0 1 3 2 make the first quad, 2 3 5 4 the next, ...) for rings, arcs and thick curves.
  * color fills it (alpha 0 = no fill), border is a 1-pixel outline (0 = none). Clicks (hud_clickable)
  * hit the shape itself, a line within a few pixels.
- * hud_rotate: turns a box or image around its centre by `degrees` clockwise (0 = upright); kept
- * when it is set again. Returns 0 for other kinds.
+ * hud_rotate: turns a box, an image or (0.8.1) a text around its centre by `degrees` clockwise (0 =
+ * upright); kept when it is set again. Returns 0 for other kinds.
  * hud_font: the font of a text element or input: a Windows or game font face (NULL or "" = the
  * default font), weight 100..900, BLSE_FONT_* flags; the size stays the element's. Returns 0 if
  * the element does not exist, is another kind or the values are invalid. Main thread only. */
@@ -1074,12 +1074,16 @@ typedef int (BLSE_CALL *BLSE_HudRingFn)(void *context, const char *id, float cx,
  *   then the game's folders and .vpk packs), 1-259 characters from A-Z a-z 0-9 _ / \ . - and space,
  *   relative, ending in .png .bmp .jpg .jpeg .gif .tif .tiff or .tga; x, y, w, h fractions of the
  *   screen; color tints it (0xFFFFFFFF unchanged). Images are loaded at first draw, made into
- *   mipmapped textures and kept (64 images, 96 MB, least recently used go first); no Direct3D 9: not
+ *   mipmapped textures and kept (64 images, 128 MB, least recently used go first); no Direct3D 9: not
  *   drawn. Mixing sprites with boxes and text costs no extra state changes beyond the texture switch.
  *   hud_rotate turns sprites too.
  * hud_sprite_uv: the part of the image drawn, (u0, v0) - (u1, v1) as fractions of the image (-4..4;
  *   u1 < u0 mirrors): icon sheets, animation frames. Reset to the whole image when the path changes.
  * hud_image_size: an image file's size in pixels (the header is read once and cached). 1 or 0.
+ * hud_prepare_image (0.8.1): reads an image file now and decodes it on another thread, so that the first
+ *   frame showing it as a sprite does not wait for that (a large picture takes dozens of milliseconds).
+ *   Call it where a pause does not matter, such as while a level loads (BLSE_MSG_UI_FRAME). Prepared
+ *   images count towards the 64 images and 128 MB kept. 1 (under way, or already loaded) or 0.
  * hud_cursor_pos: the mouse position as fractions of the game window (also outside cursor mode). 1 or
  *   0 (no game window). All main thread only; in the world process of the split they do nothing. */
 enum { BLSE_GRADIENT_NONE = 0, BLSE_GRADIENT_HORIZONTAL = 1, BLSE_GRADIENT_VERTICAL = 2 };
@@ -1093,6 +1097,7 @@ typedef int (BLSE_CALL *BLSE_HudMeasureTextFn)(void *context, const char *text, 
 typedef int (BLSE_CALL *BLSE_HudSpriteFn)(void *context, const char *id, const char *path, float x, float y, float w, float h, uint32_t color);
 typedef int (BLSE_CALL *BLSE_HudSpriteUvFn)(void *context, const char *id, float u0, float v0, float u1, float v1);
 typedef int (BLSE_CALL *BLSE_HudImageSizeFn)(void *context, const char *path, int *w, int *h);
+typedef int (BLSE_CALL *BLSE_HudPrepareImageFn)(void *context, const char *path);
 typedef int (BLSE_CALL *BLSE_HudCursorPosFn)(void *context, float *x, float *y);
 
 /* 3D scenes in the HUD overlay (docs/plugins/scenes.md). A scene is a HUD element (the
@@ -1320,6 +1325,40 @@ enum { BLSE_CAMERA_KEEP_MODE = 1 };
 typedef int (BLSE_CALL *BLSE_CameraOverrideExFn)(void *context, const float *origin, const float *angles, int flags);
 typedef int (BLSE_CALL *BLSE_HideGameHudFn)(void *context, int hide);
 typedef int (BLSE_CALL *BLSE_GameHudHiddenFn)(void *context);
+
+/* Text along a circle (0.8.1), for round menus, clocks and seals.
+ * hud_text_arc: lays a text element along a circle. The element's x, y becomes the circle's centre; radius
+ *   is where the middle of the letters runs, a fraction of the screen height (up to 2; 0 makes the text
+ *   straight again). angle: where the text sits, in degrees clockwise from the top; hud_align decides whether
+ *   it starts, is centred or ends there. spacing: extra room between the letters as a part of the letter size
+ *   (0 none, 0.1 a tenth; -0.5 to 4). flags: BLSE_ARC_INSIDE turns the letters' heads to the centre, so
+ *   that text at the bottom of the circle can be read. Only the first line is drawn, without underline.
+ *   hud_rotate moves it on round the circle. Kept when the element is set again. 1, or 0 if there is no
+ *   such text or a value is invalid. Without Direct3D 9 the text is drawn straight at that place. Main thread. */
+enum { BLSE_ARC_INSIDE = 1 };
+typedef int (BLSE_CALL *BLSE_HudTextArcFn)(void *context, const char *id, float radius, float angle, float spacing, int flags);
+
+/* Moving the first-person view a little, and how the player moves (0.8.1; for head bob, sway, camera shake).
+ * camera_shift adds to the game's own view, every frame until changed: move in game units (about 2.5 cm) as
+ *   forward, right, up of the view; turn in degrees as pitch, yaw, roll (Source: pitch down, roll right are
+ *   positive). The hands and weapon move along; hands_move and hands_turn move them in the view on top of
+ *   that. NULL: nothing. All NULL: this plugin's shift ends (it also ends at every level end and when the
+ *   plugin is disabled or unloaded). Shifts of several plugins add up. Only the picture moves: the player
+ *   still aims and moves as before. While a camera_override is active, it does not apply. Each move is
+ *   limited to 16 units, each turn to 45 degrees. 1 ok, 0 refused.
+ * player_motion: the player as the last drawn frame knew them: velocity in units per second, flags, and the
+ *   game time that frame took (0 while the game is paused, less in slow motion). Give sizeof(BLSE_PlayerMotion)
+ *   as size. 1, or 0 outside a level.
+ * Main thread only; in the world process of the split both do nothing (0). */
+enum { BLSE_PLAYER_ON_GROUND = 1, BLSE_PLAYER_CROUCHED = 2 };
+typedef struct BLSE_PlayerMotion {
+    float velocity[3];
+    float frame_time;
+    int flags;
+} BLSE_PlayerMotion;
+typedef int (BLSE_CALL *BLSE_CameraShiftFn)(void *context, const float move[3], const float turn[3],
+                                            const float hands_move[3], const float hands_turn[3]);
+typedef int (BLSE_CALL *BLSE_PlayerMotionFn)(void *context, BLSE_PlayerMotion *motion, size_t size);
 
 /* Hiding only some parts of the game's HUD (0.8; for HUD replacements that stay up during play).
  * hide_game_hud hides everything by switching the game's whole HUD off, and that also stops the inventory,
@@ -2157,6 +2196,13 @@ typedef struct BLSE_HostAPI {
     BLSE_MusicWhilePausedFn music_while_paused;
     /* --- 0.8: ammunition of every carried weapon --- */
     BLSE_WeaponAmmoFn weapon_ammo;
+    /* --- 0.8.1: image files decoded ahead of their first draw --- */
+    BLSE_HudPrepareImageFn hud_prepare_image;
+    /* --- 0.8.1: moving the view a little, how the player moves --- */
+    BLSE_CameraShiftFn camera_shift;
+    BLSE_PlayerMotionFn player_motion;
+    /* --- 0.8.1: text along a circle --- */
+    BLSE_HudTextArcFn hud_text_arc;
 } BLSE_HostAPI;
 
 typedef int (BLSE_CALL *BLSE_PluginLoadFn)(const BLSE_HostAPI *host);

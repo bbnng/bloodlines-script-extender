@@ -200,11 +200,11 @@ void sync_holster_suppression(HMODULE m, bool want_suppress) {
         holster_patched_mod = nullptr;
         return;
     }
+    if (want_suppress == holster_patched && (!holster_patched || holster_patched_mod == m)) return;
     auto* base = reinterpret_cast<unsigned char*>(m);
-    // An engine restart loads client.dll again, often at the same address: the patches went with the old copy.
     unsigned char nops[16];
     std::memset(nops, 0x90, sizeof(nops));
-    if (holster_patched && (holster_patched_mod != m || !bytes_match(base + kHolsterRvas[0], nops, nullptr, sizeof(nops)))) {
+    if (holster_patched && holster_patched_mod != m) {
         holster_patched = false;
         holster_patched_mod = nullptr;
     }
@@ -585,6 +585,8 @@ bool read_barter_state_raw(HMODULE m, BLSE_BarterState& out) {
         void* target = fn_get_ent(ent_list_if, nullptr, target_idx);
         if (!target) return true;
 
+        std::memset(out.merchant_items, 0, sizeof(out.merchant_items));
+        std::memset(out.player_items, 0, sizeof(out.player_items));
         out.active = 1;
         out.mode = mode;
         out.target_entity = target_idx;
@@ -1183,20 +1185,20 @@ void read_progress_bar_raw(BLSE_HudLiveState& out) {
 
 void format_use_key_label(char* out, std::size_t cap) {
     if (!out || cap == 0) return;
-    std::string label = "E";
-    const auto bound = keys_bound_to("+use");
-    if (!bound.empty()) {
-        if (const char* kn = key_name(bound.front()); kn && kn[0]) {
-            if (_stricmp(kn, "MOUSE1") == 0) label = "LMB";
-            else if (_stricmp(kn, "MOUSE2") == 0) label = "RMB";
-            else if (_stricmp(kn, "MOUSE3") == 0) label = "MMB";
-            else {
-                label = kn;
-                for (char& c : label) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-            }
-        }
+    const int k = first_key_bound_to("+use");
+    const char* kn = (k >= 0) ? key_name(k) : nullptr;
+    if (!kn || !kn[0]) {
+        std::snprintf(out, cap, "E");
+        return;
     }
-    std::snprintf(out, cap, "%s", label.c_str());
+    if (_stricmp(kn, "MOUSE1") == 0) { std::snprintf(out, cap, "LMB"); return; }
+    if (_stricmp(kn, "MOUSE2") == 0) { std::snprintf(out, cap, "RMB"); return; }
+    if (_stricmp(kn, "MOUSE3") == 0) { std::snprintf(out, cap, "MMB"); return; }
+    std::size_t i = 0;
+    for (; i + 1 < cap && kn[i]; ++i) {
+        out[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(kn[i])));
+    }
+    out[i] = '\0';
 }
 
 void read_pickup_target_raw(unsigned char* base, void* player, BLSE_HudLiveState& out) {
@@ -1487,6 +1489,11 @@ void barter_hud_engine_restart() {
     client_code_ok = false;
     cached_vbarter = nullptr;
     cached_viteminfo = nullptr;
+    holster_patched = false;
+    holster_patched_mod = nullptr;
+    saved_barter_vp = 0;
+    saved_info_vp = 0;
+    barter_suppressed_now = false;
 }
 
 void init_barter_hud(void (*log)(const char*)) {
@@ -1542,7 +1549,10 @@ void barter_hud_tick() {
 bool read_barter_state(BLSE_BarterState& out) {
     const std::size_t sz = out.struct_size ? out.struct_size : sizeof(BLSE_BarterState);
     if (sz < sizeof(BLSE_BarterState)) return false;
-    std::memset(&out, 0, sizeof(BLSE_BarterState));
+    // The two item lists are about 96 KB: a HUD asks every frame, so they are only cleared when there is
+    // something to put in them (read_barter_state_raw).
+    std::memset(&out, 0, offsetof(BLSE_BarterState, merchant_items));
+    out.player_count = 0;
     out.struct_size = sz;
     HMODULE m = check_client();
     if (!m) return false;
@@ -1554,8 +1564,8 @@ bool run_barter_action(int action, int entity_index) {
     HMODULE m = check_client();
     if (!m) return false;
     if (action == BLSE_BARTER_ACTION_USE) {
-        const auto bound = keys_bound_to("+use");
-        const int use_key = !bound.empty() ? bound.front() : key_from_name("e");
+        const int bound_key = first_key_bound_to("+use");
+        const int use_key = bound_key >= 0 ? bound_key : key_from_name("e");
         return use_key > 0 && press_key(use_key, 2);
     }
     return run_barter_action_raw(m, action, entity_index);

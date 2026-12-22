@@ -69,6 +69,7 @@
 #include "chargen.h"
 #include "menu_sounds.h"
 #include "draw_callbacks.h"
+#include <d3d9.h>
 #include <cmath>
 #include <limits>
 #include <cstdarg>
@@ -134,6 +135,35 @@ static void test_message_bus() {
     bool caught = false;
     try { bus.publish("throw", nullptr, 0); } catch (int) { caught = true; }
     CHECK(caught && bus.unsubscribe(5, t) && bus.publish("throw", nullptr, 0)); // depth restored after throw
+    // Overflow past the 16-entry inline snapshot buffer + re-entrant remove_owner/subscribe + caller topic mutation.
+    {
+        struct ManyCtx { MessageBus* bus; std::vector<int> order; char* topic_buf; int added_calls = 0; };
+        ManyCtx mc{&bus, {}, nullptr, 0};
+        char mutable_topic[32] = "many.subs";
+        mc.topic_buf = mutable_topic;
+        for (int i = 0; i < 24; ++i) {
+            const Owner owner = static_cast<Owner>(100 + (i == 5 || i == 10 ? 999 : i));
+            bus.subscribe(owner, "many.subs", [](const char* top, const void*, std::size_t, void* p) {
+                auto* m = static_cast<ManyCtx*>(p);
+                const int idx = static_cast<int>(m->order.size());
+                if (std::strcmp(top, "many.subs") != 0) m->order.push_back(-1);
+                else m->order.push_back(idx);
+                if (idx == 0) {
+                    std::strcpy(m->topic_buf, "corrupted");
+                    m->bus->remove_owner(1099); // removes subscribers 5 and 10 before they run
+                    m->bus->subscribe(200, "many.subs", [](const char*, const void*, std::size_t, void* q) {
+                        ++static_cast<ManyCtx*>(q)->added_calls;
+                    }, m);
+                }
+            }, &mc);
+        }
+        CHECK(bus.subscriber_count("many.subs") == 24);
+        CHECK(bus.publish(mutable_topic, nullptr, 0));
+        // 24 original minus 2 removed (owner 1099) = 22 delivered; newly subscribed owner 200 did not run yet
+        CHECK(mc.order.size() == 22 && mc.added_calls == 0);
+        for (std::size_t i = 0; i < mc.order.size(); ++i) CHECK(mc.order[i] == static_cast<int>(i));
+        CHECK(bus.publish("many.subs", nullptr, 0) && mc.added_calls == 1);
+    }
 }
 
 // ---------------------------------------------------------------- build profile
@@ -1032,6 +1062,27 @@ static void test_native_functions() {
         }, &t, 0, nullptr);
         WaitForSingleObject(h, INFINITE); CloseHandle(h);
         CHECK(t.r == AddFunction::unavailable);
+    }
+    fake::reset();
+    CHECK(fake::live == live_before);
+    // Fast DictGetItem path for ensure_main_reference(): zero string allocations when present,
+    // still restores blse_native if deleted from __main__ or if __main__ is absent from sys.modules.
+    {
+        py::Api fast_api = fake::api();
+        fast_api.DictGetItem = fake::DictGetItem;
+        fake::modules["__main__"] = &fake::main_obj;
+        PythonModule mod(fast_api, bus, {"0.8.0", nullptr}, capture);
+        CHECK(mod.install());
+        const int live_steady = fake::live;
+        mod.flush_deferred();
+        CHECK(fake::live == live_steady); // no temporary Python strings allocated on steady-state frame
+        fake::DictDelItemString(&fake::main_dict, "blse_native");
+        mod.flush_deferred();
+        CHECK(fake::main_dict.dict.count("blse_native") && fake::main_dict.dict["blse_native"] == fake::created_modules["blse_native"]);
+        fake::modules.erase("__main__");
+        fake::DictDelItemString(&fake::main_dict, "blse_native");
+        mod.flush_deferred();
+        CHECK(fake::main_dict.dict.count("blse_native") && fake::main_dict.dict["blse_native"] == fake::created_modules["blse_native"]);
     }
     fake::reset();
     CHECK(fake::live == live_before);
@@ -3082,6 +3133,11 @@ static void test_hud_ui_framework() {
         CHECK(hud_image_file_size("materials/ui/frame.tga", w, h) && w == 2 && h == 2);
         CHECK(!hud_image_file_size("materials/ui/broken.png", w, h) && w == 0 && !hud_image_file_size("materials/ui/missing.png", w, h));
         CHECK(!hud_image_file_size("../escape.png", w, h) && !hud_image_file_size(nullptr, w, h));
+        // Prepared on another thread: the good ones are ready, a broken file is left to its first draw.
+        CHECK(hud_prepared_images(true) == 0 && hud_prepare_image_file("materials/ui/gem.png") && hud_prepare_image_file("Materials\\UI\\gem.png"));
+        CHECK(hud_prepare_image_file("materials/ui/frame.tga") && hud_prepare_image_file("materials/ui/broken.png"));
+        CHECK(!hud_prepare_image_file("materials/ui/missing.png") && !hud_prepare_image_file("../escape.png") && !hud_prepare_image_file(nullptr));
+        CHECK(hud_prepared_images(true) == 2);
         // Python: blse.hud_image_size.
         fake::reset();
         py::Api api = fake::api();
@@ -3163,6 +3219,32 @@ static void test_hud_ui_framework() {
         CHECK(zero(fake::call("hud_sprite_uv", {fake::str("bg"), real(0.0), real(0.0), real(0.5), real(0.5)})));
         CHECK(!fake::call("hud_sprite_uv", {fake::str("gem"), real(0.0), real(0.0), real(9.0), real(0.5)}) && fake::error == fake::p_value_error); fake::ErrClear();
         CHECK(ok(fake::call("hud_rotate", {fake::str("gem"), real(30.0)})) && ph.find(python_owner, "gem")->angle == 30.0f);
+        // 0.8.1: text along a circle, and turned text.
+        CHECK(ok(fake::call("hud_set", {fake::str("arc"), fake::str("STRENGTH"), real(0.5), real(0.5)})));
+        CHECK(ok(fake::call("hud_text_arc", {fake::str("arc"), real(0.2), real(390.0), real(0.1), fake::integer(1)})));
+        {
+            const HudElement* a = ph.find(python_owner, "arc");
+            CHECK(a->arc_radius == 0.2f && a->arc_angle == 30.0f && a->arc_spacing == 0.1f && a->arc_inside);
+            float from = 0, span = 0;
+            HudElement t = *a;
+            t.align = HudAlign::center;
+            hud_arc_span(t, 3.14159265f * 100.0f / 2, 100.0f, from, span); // a quarter of the circle, its middle at 30 degrees
+            CHECK(std::fabs(span - 90.0f) < 0.01f && std::fabs(from + 15.0f) < 0.01f);
+            t.align = HudAlign::left; // inside, it is read against the clock: it starts at 30 and covers what is before
+            hud_arc_span(t, 3.14159265f * 100.0f / 2, 100.0f, from, span);
+            CHECK(std::fabs(from + 60.0f) < 0.01f);
+            t.arc_inside = false;
+            hud_arc_span(t, 3.14159265f * 100.0f / 2, 100.0f, from, span);
+            CHECK(std::fabs(from - 30.0f) < 0.01f);
+        }
+        CHECK(zero(fake::call("hud_text_arc", {fake::str("bg"), real(0.2)})) && zero(fake::call("hud_text_arc", {fake::str("nope"), real(0.2)})));
+        CHECK(!fake::call("hud_text_arc", {fake::str("arc"), real(3.0)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(!fake::call("hud_text_arc", {fake::str("arc"), real(0.2), real(1e7)}) && fake::error == fake::p_value_error); fake::ErrClear();
+        CHECK(ok(fake::call("hud_text_arc", {fake::str("arc"), real(0.0)})) && ph.find(python_owner, "arc")->arc_radius == 0.0f);
+        CHECK(ok(fake::call("hud_rotate", {fake::str("arc"), real(-90.0)})) && ph.find(python_owner, "arc")->angle == -90.0f);
+        // A box that becomes a text starts upright.
+        CHECK(ok(fake::call("hud_box", {fake::str("was"), real(0.1), real(0.1), real(0.1), real(0.1)})) && ok(fake::call("hud_rotate", {fake::str("was"), real(45.0)})));
+        CHECK(ok(fake::call("hud_set", {fake::str("was"), fake::str("A"), real(0.5), real(0.5)})) && ph.find(python_owner, "was")->angle == 0.0f);
         // The mouse: a tuple or None, never an error.
         r = fake::call("hud_cursor_pos", {});
         CHECK(r == &fake::none_obj || (r && fake::as(r)->kind == fake::k_tuple && fake::as(r)->items.size() == 2));
@@ -3228,7 +3310,11 @@ static void test_hud_ui_framework() {
               offsetof(BLSE_HostAPI, set_inventory_cap) == offsetof(BLSE_HostAPI, close_sign) + sizeof(void*) &&
               offsetof(BLSE_HostAPI, music_while_paused) == offsetof(BLSE_HostAPI, set_inventory_cap) + sizeof(void*) &&
               offsetof(BLSE_HostAPI, weapon_ammo) == offsetof(BLSE_HostAPI, music_while_paused) + sizeof(void*) &&
-          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, weapon_ammo) + sizeof(void*));
+              offsetof(BLSE_HostAPI, hud_prepare_image) == offsetof(BLSE_HostAPI, weapon_ammo) + sizeof(void*) && // 0.8.1
+              offsetof(BLSE_HostAPI, camera_shift) == offsetof(BLSE_HostAPI, hud_prepare_image) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, player_motion) == offsetof(BLSE_HostAPI, camera_shift) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, hud_text_arc) == offsetof(BLSE_HostAPI, player_motion) + sizeof(void*) &&
+          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, hud_text_arc) + sizeof(void*));
     CHECK(BLSE_GRADIENT_NONE == static_cast<int>(HudGradient::none) && BLSE_GRADIENT_HORIZONTAL == static_cast<int>(HudGradient::horizontal) &&
           BLSE_GRADIENT_VERTICAL == static_cast<int>(HudGradient::vertical));
 }
@@ -3279,6 +3365,11 @@ static void test_plugin_info() {
     CHECK(read_plugin_info(nullptr, "plain", m, error) && !m.declared && m.name == "plain" && m.version.empty());
     BLSE_PluginInfo unnamed = {sizeof(BLSE_PluginInfo), nullptr, "2", nullptr, nullptr, nullptr, nullptr};
     CHECK(read_plugin_info(&unnamed, "stem", m, error) && m.name == "stem" && m.version == "2");
+    // The plugin manager passes the record's own file name, which the function clears first.
+    PluginMeta own;
+    own.file = "own_file";
+    CHECK(read_plugin_info(nullptr, own.file, own, error) && own.file == "own_file" && own.name == "own_file");
+    CHECK(read_plugin_info(&unnamed, own.file, own, error) && own.file == "own_file" && own.name == "own_file");
     // Short metadata prefixes must never materialize a partial pointer.
     for (unsigned extra = 1; extra < sizeof(void*); ++extra) {
         BLSE_PluginInfo prefix = info;
@@ -3396,6 +3487,12 @@ static void test_cvars_items_inputs() {
     CHECK(cvar_get("sv_test", ci) && ci.value == "1" && ci.default_value == "1" && ci.help == "help text" && ci.flags == 0x40);
     CHECK(!cvar_get("a_command", ci) && !cvar_get("missing", ci) && !cvar_get("", ci));
     CHECK(cvar_set("sv_test", "2.5") && cvar_get("sv_test", ci) && ci.value == "2.5" && std::fabs(ci.number - 2.5f) < 1e-6);
+    float fv = -1.0f;
+    CHECK(cvar_get_float("sv_test", fv) && std::fabs(fv - 2.5f) < 1e-6);
+    CHECK(!cvar_get_float("a_command", fv) && !cvar_get_float("missing", fv) && !cvar_get_float("", fv));
+    cvars_engine_restart();
+    CHECK(cvar_set("sv_test", "3.25") && cvar_get_float("sv_test", fv) && std::fabs(fv - 3.25f) < 1e-6);
+    CHECK(cvar_set("sv_test", "2.5") && cvar_get_float("sv_test", fv) && std::fabs(fv - 2.5f) < 1e-6);
     CHECK(!cvar_set("missing", "1") && !cvar_set("sv_test", nullptr));
     // Items: a fake tree of two nodes (the second free).
     std::vector<unsigned char> nodes(item_node_size * 3, 0);
@@ -4792,6 +4889,47 @@ static void test_menus_camera_sound() {
     camera_level_changed();
     camera_tick();
     CHECK(!camera_view_overridden());
+    { // the view moved a little: the hands keep their place in it
+        PlayerMotion motion;
+        CHECK(!set_camera_shift(5, spot, nullptr, nullptr, nullptr) && !player_motion(motion)); // no client.dll here
+        clear_camera_shift_of(5);
+        auto near3 = [](const float (&a)[3], float x, float y, float z) {
+            return std::fabs(a[0] - x) < 1e-3f && std::fabs(a[1] - y) < 1e-3f && std::fabs(a[2] - z) < 1e-3f;
+        };
+        CameraShift s;
+        float at[3] = {100, 200, 50}, look[3] = {0, 90, 0}; // facing +Y: right is +X
+        float hands[2][2][3] = {{{100, 210, 48}, {0, 90, 0}}, {{0, 0, 0}, {0, 0, 0}}};
+        s.move[0] = 1; s.move[1] = 2; s.move[2] = 3;
+        shift_view(s, at, look, hands, 2);
+        CHECK(near3(at, 102, 201, 53) && near3(look, 0, 90, 0));
+        CHECK(near3(hands[0][0], 102, 211, 51) && near3(hands[0][1], 0, 90, 0));
+        CHECK(near3(hands[1][0], 0, 0, 0)); // not in use
+        // Rolled by 90 degrees the hands go with the view: what was below is now to the left (+X is right).
+        s = CameraShift{};
+        s.turn[2] = 90;
+        float at2[3] = {100, 200, 50}, look2[3] = {0, 90, 0}, hands2[1][2][3] = {{{100, 210, 48}, {0, 90, 0}}};
+        shift_view(s, at2, look2, hands2, 1);
+        CHECK(near3(at2, 100, 200, 50) && near3(look2, 0, 90, 90));
+        CHECK(near3(hands2[0][0], 98, 210, 50) && near3(hands2[0][1], 0, 90, 90));
+        // Any small turn: distance and place in the view stay, also with hands turned away from it.
+        s.turn[0] = 3; s.turn[1] = -4; s.turn[2] = 5; s.move[1] = 0.5f;
+        float at3[3] = {5, 6, 7}, look3[3] = {-30, 200, 0}, hands3[1][2][3] = {{{15, 9, 4}, {-25, 190, 2}}};
+        shift_view(s, at3, look3, hands3, 1);
+        const float d0 = 100 + 9 + 9;
+        float d1 = 0;
+        for (int i = 0; i < 3; ++i) d1 += (hands3[0][0][i] - at3[i]) * (hands3[0][0][i] - at3[i]);
+        CHECK(std::fabs(d1 - d0) < 0.01f && near3(look3, -27, 196, 5));
+        CameraShift undo; // and back again
+        undo.turn[0] = -3; undo.turn[1] = 4; undo.turn[2] = -5;
+        shift_view(undo, at3, look3, hands3, 1);
+        CHECK(near3(look3, -30, 200, 0) && std::fabs(hands3[0][1][0] + 25) < 0.01f && std::fabs(hands3[0][1][2] - 2) < 0.01f);
+        // Hands of their own: moved in the view
+        s = CameraShift{};
+        s.hands_move[1] = 1; s.hands_turn[2] = 10;
+        float at4[3] = {0, 0, 0}, look4[3] = {0, 0, 0}, hands4[1][2][3] = {{{10, 0, 0}, {0, 0, 0}}};
+        shift_view(s, at4, look4, hands4, 1);
+        CHECK(near3(hands4[0][0], 10, -1, 0) && near3(hands4[0][1], 0, 0, 10) && near3(at4, 0, 0, 0));
+    }
     remove_menu_labels(5); // menus not installed and not their thread: nothing to do
     // Sound lengths from file headers.
     {
@@ -4972,6 +5110,79 @@ static void growing_device(void* user, int, void*) {
     ++s.calls;
     if (s.calls < 4) add_device_callback(9876, growing_device, user);
 }
+// BLSE's reused state blocks on a real Direct3D 9 device (skipped without one): every vertex stream comes back
+// with its offset, which IDirect3DStateBlock9::Capture does not update, and a Reset works once BLSE let go.
+void test_d3d9_state_blocks() {
+    std::printf("[Direct3D 9 state blocks on a real device]\n");
+    HMODULE dll = LoadLibraryW(L"d3d9.dll");
+    auto create = dll ? reinterpret_cast<IDirect3D9*(WINAPI*)(UINT)>(GetProcAddress(dll, "Direct3DCreate9")) : nullptr;
+    IDirect3D9* d3d = create ? create(D3D_SDK_VERSION) : nullptr;
+    HWND window = CreateWindowW(L"STATIC", L"blse", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, nullptr, nullptr);
+    D3DPRESENT_PARAMETERS pp = {};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.BackBufferWidth = pp.BackBufferHeight = 64;
+    pp.hDeviceWindow = window;
+    IDirect3DDevice9* d = nullptr;
+    if (!d3d || !window ||
+        FAILED(d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                                 D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_PUREDEVICE | D3DCREATE_FPU_PRESERVE, &pp, &d))) {
+        std::printf("  skipped: no Direct3D 9 device here\n");
+        if (d3d) d3d->Release();
+        if (window) DestroyWindow(window);
+        return;
+    }
+    IDirect3DVertexBuffer9* game = nullptr;
+    CHECK(SUCCEEDED(d->CreateVertexBuffer(4096, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &game, nullptr)));
+    auto stream_is = [&](UINT stream, UINT want_offset, UINT want_stride) {
+        IDirect3DVertexBuffer9* vb = nullptr;
+        UINT offset = 0, stride = 0;
+        const bool ok = SUCCEEDED(d->GetStreamSource(stream, &vb, &offset, &stride)) && vb == game && offset == want_offset && stride == want_stride;
+        if (vb) vb->Release();
+        return ok;
+    };
+    HudElement box;
+    box.owner = 1;
+    box.id = "b";
+    box.kind = HudKind::box;
+    box.w = box.h = 0.5f;
+    for (int round = 0; round < 2; ++round) { // the second one after a Reset, with new blocks
+        for (const UINT offset : {48u, 0u, 96u, 16u}) {
+            CHECK(SUCCEEDED(d->BeginScene()));
+            d->SetStreamSource(0, game, offset, 24);
+            d->SetStreamSource(1, game, offset + 32, 16);
+            HudD3D9Pass pass;
+            CHECK(hud_d3d9_begin(d, 64, 64, pass));
+            CHECK(pass.saved.reused);
+            CHECK(hud_d3d9_draw_element(pass, box, 100));
+            hud_d3d9_end(pass);
+            CHECK(stream_is(0, offset, 24) && stream_is(1, offset + 32, 16));
+            D3D9SavedState saved; // as around a plugin's draw callback
+            CHECK(d3d9_save_state(d, saved) && saved.reused);
+            d->SetStreamSource(0, game, 200, 40);
+            d->SetStreamSource(1, nullptr, 0, 0);
+            D3D9SavedState nested; // one inside the other: a block of its own
+            CHECK(d3d9_save_state(d, nested) && !nested.reused);
+            d->SetStreamSource(0, nullptr, 0, 0);
+            d3d9_restore_state(d, nested);
+            CHECK(stream_is(0, 200, 40));
+            d3d9_restore_state(d, saved);
+            CHECK(stream_is(0, offset, 24) && stream_is(1, offset + 32, 16));
+            CHECK(SUCCEEDED(d->EndScene()));
+        }
+        simulate_device_release_for_tests();
+        CHECK(d->Reset(&pp) == D3D_OK); // fails while BLSE still holds a state block or its vertex buffer
+        simulate_device_restore_for_tests();
+    }
+    simulate_device_release_for_tests();
+    simulate_device_restore_for_tests();
+    game->Release();
+    CHECK(d->Release() == 0); // nothing of BLSE's keeps the device alive
+    d3d->Release();
+    DestroyWindow(window);
+}
+
 static void test_draw_callbacks() {
     SECTION("draw and device callbacks");
     // the frame plugins get is ABI too (32-bit layout; struct_size lets it grow at the end).
@@ -5604,17 +5815,27 @@ static void test_input() {
         static volatile int down[key_count] = {};
         static char* binds[key_count] = {};
         static char jump[] = "+jump";
+        static char use_lo[] = "+use";
+        static char use_hi[] = "+USE";
         binds[' '] = jump;
+        binds['e'] = use_lo;
+        binds['f'] = use_hi;
         down['w'] = 1;
         test_key_events = 0;
         input_test_bind(down, binds, count_key_event, GetCurrentThreadId());
         CHECK(input_available() && key_state('w') == 1 && key_state('a') == 0 && key_binding(' ', binding) && binding == "+jump");
+        CHECK(first_key_bound_to("+jump") == ' ' && first_key_bound_to("+USE") == 'e' && first_key_bound_to("+nope") == -1);
+        const auto use_keys = keys_bound_to("+use");
+        CHECK(use_keys.size() == 2 && use_keys[0] == 'e' && use_keys[1] == 'f');
+        binds['e'] = nullptr;
+        CHECK(first_key_bound_to("+use") == 'f');
+        binds['e'] = use_lo;
         CHECK(press_key('a', 2) && press_key('b', 1) && input_test_pending() == 2 && test_key_events == 2);
         input_engine_restart(false);
         CHECK(input_available() && input_test_pending() == 2 && key_state('w') == 1 && !cursor_mode());
         input_engine_restart(true);
         CHECK(!input_available() && key_state('w') == -1 && !key_binding(' ', binding) && !press_key('a', 2));
-        CHECK(input_test_pending() == 0 && !game_ui_active() && !cursor_mode() && keys_bound_to("+jump").empty());
+        CHECK(input_test_pending() == 0 && !game_ui_active() && !cursor_mode() && keys_bound_to("+jump").empty() && first_key_bound_to("+jump") == -1);
         input_tick(true);
         CHECK(test_key_events == 2); // nothing released into the old engine
     }
@@ -9827,6 +10048,7 @@ int main() {
     test_plugin_info();
     test_tasks_and_targets();
     test_draw_callbacks();
+    test_d3d9_state_blocks();
     test_hooks_and_gameplay();
     test_cvars_items_inputs();
     test_changes_b0533();

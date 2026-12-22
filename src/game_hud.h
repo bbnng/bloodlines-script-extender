@@ -78,6 +78,8 @@ int game_hud_parts_request(long long parts);
 
 // Once per engine start: watches level ends; requests from before are dropped.
 void init_game_hud(MessageBus& bus, DWORD main_thread, void (*log)(const char*));
+// Clears cached client.dll module/panel pointers across an engine restart.
+void game_hud_engine_restart();
 // Main thread only. False (and `why`) if refused. hide false withdraws the owner's request.
 bool set_game_hud_hidden(Owner owner, bool hide, std::string* why = nullptr);
 // 0.8: request as in HudHides::set_request (hud_request_full, a part mask, 0 withdraws).

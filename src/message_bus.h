@@ -77,9 +77,16 @@ public:
     void set_publish_tap(PublishTap tap) { tap_ = tap; }
 private:
     struct Entry { Owner owner; Subscription id; std::string topic; MessageCallback callback; void* user; };
-    struct TopicSlot { std::uint32_t hash = 0; std::string topic; std::size_t total = 0; std::size_t external = 0; };
+    struct TopicSlot {
+        std::uint32_t hash = 0;
+        std::string topic;
+        std::size_t total = 0;
+        std::size_t external = 0;
+        std::vector<std::size_t> entry_indices;
+    };
     void rebuild_counts();
     const TopicSlot* find_slot(const char* topic) const;
+    const TopicSlot* find_slot_hashed(const char* topic, std::size_t len, std::uint32_t hash) const;
     std::vector<Entry> entries_;
     std::vector<TopicSlot> counts_;
     Subscription next_ = 1;

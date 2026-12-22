@@ -504,7 +504,7 @@ Drawn through Direct3D 9 with 1-pixel anti-aliased edges (and 2× supersampled t
 | `blse.hud_strip(id, points[, color[, border]])` | A strip of quads, for rings, arcs and thick curves: an even number of points (4..128) taken in pairs, typically (outer, inner); each two neighbouring pairs make a quad. The border runs along the outer points and back along the inner ones. Returns 1 |
 | `blse.hud_circle(id, cx, cy, radius[, color[, border]])` | An anti-aliased circle centred at `(cx, cy)` with `radius` as a fraction of screen height (`0..2`, so circles stay round on any aspect ratio). `color` default white, `border` optional 1-pixel outline. Returns 1 |
 | `blse.hud_ring(id, cx, cy, radius, inner_radius[, color[, border[, start_angle[, end_angle]]]])` | An anti-aliased ring or arc centred at `(cx, cy)` with `radius` and `inner_radius` as fractions of screen height (`0 < inner_radius < radius <= 2`). Angles are in degrees (`0` = up, clockwise; default `0` to `360` for a full closed ring). Returns 1 |
-| `blse.hud_rotate(id, degrees)` | Turns a box, an image or (0.8) a sprite around its centre, clockwise (`0` = upright). Kept when the element is set again (so you can move it every frame and turn it once). 1, or 0 for other kinds |
+| `blse.hud_rotate(id, degrees)` | Turns a box, an image, (0.8) a sprite or (0.8.1) a text around its centre, clockwise (`0` = upright). Kept when the element is set again (so you can move it every frame and turn it once). 1, or 0 for other kinds |
 | `blse.hud_font(id, face[, weight[, options]])` | The font of a text element or input: a Windows font face (`'Georgia'`, `'Courier New'`) or one the game installed, `weight` 100..900 (default 400; the default font is Tahoma 700), `options` any of `'italic'`, `'underline'`, `'strikeout'` (space-separated; the two lines are drawn by BLSE in the text's color, on text elements only: inputs show italic only). The size stays the element's `size`. `face` `None` or `''` gives the default font back. Kept when the text is set again. A face Windows does not know falls back to a default face (Windows' choice). 1, or 0 if it is not a text element or input |
 
 Clicks on shapes hit the shape itself (a polygon's inside, a strip's quads, a circle's disc, a ring or arc's band, a line within a few pixels, a turned box or image by its turned outline), not their bounding box. `hud_size` gives a shape's bounding box (for circles and rings, aspect-adjusted to screen fractions). `blse.screen_size()` (b0.5.49) returns `(width, height)` in pixels as the overlay last drew (`None` before the first frame): positions are fractions of a screen that is usually not square, so multiply a custom shape's x offsets by `height / width`.
@@ -599,16 +599,36 @@ blse.hud_ring('mymod_gauge', 0.5, 0.5, 0.12, 0.09, '#C02020E0', '#FFFFFF80', 0, 
 blse.hud_circle('mymod_dot', 0.5, 0.5, 0.01, '#FFFFFF')
 ```
 
+#### `blse.hud_text_arc`
+
+```python
+blse.hud_text_arc(id, radius[, angle[, spacing[, inside]]])   # -> 1 or 0
+```
+
+(0.8.1) Lays a text along a circle, for round menus, clocks and seals. The text's `x`, `y` becomes the centre of the circle.
+
+- `radius` (float): where the middle of the letters runs, a fraction of the screen height, 0 to 2. `0` makes the text straight again.
+- `angle` (float, default 0): where the text sits, in degrees clockwise from the top. `blse.hud_align` decides whether it starts, is centred or ends there.
+- `spacing` (float, default 0): extra room between the letters, as a part of the letter size (`0.1` is a tenth of it), -0.5 to 4.
+- `inside` (default 0): `1` turns the letters' heads to the centre. Use it at the bottom of the circle, where the text would be upside down otherwise.
+- Returns `1`, or `0` if Python has no such text. A value out of range is a `ValueError`.
+
+```python
+blse.hud_set('top', 'STRENGTH', 0.5, 0.5, '#F0DCB4', 20)
+blse.hud_align('top', 'center')
+blse.hud_text_arc('top', 0.21, 0, 0.15)
+```
+
 #### `blse.hud_rotate`
 
 ```python
 blse.hud_rotate(id, degrees)   # -> 1 or 0
 ```
 
-(b0.5.49) Turns a box or an image around its centre, clockwise; `0` is upright. The turn stays when you set the element again.
+(b0.5.49; texts since 0.8.1) Turns a box, an image, a sprite or a text around its centre, clockwise; `0` is upright. The turn stays when you set the element again.
 
 - `degrees` (float): any value between -1000000 and 1000000 (taken modulo 360).
-- Returns `1`, or `0` if Python has no such element, it is not a box or an image, or the angle is out of range.
+- Returns `1`, or `0` if Python has no such element, it is another kind, or the angle is out of range.
 
 ```python
 blse.hud_rotate('mymod_logo', 15)
@@ -706,7 +726,7 @@ def icon(id, n, x, y, size):
 Details:
 
 - **Drawing.** Layers, clipping, rounded corners, gradients, wrapping and sprites are exact with Direct3D 9 (the normal case). Without it (the overlay falls back to the game's own surface): sprites are not drawn; gradients use the first color; clipped elements wholly outside their clip are skipped, upright boxes and images are cut to it, and other elements are drawn whole; rounded boxes are drawn without anti-aliasing.
-- **Sprites** are read and made into textures (with smaller copies for sharp downscaling) the first time they are drawn, then kept: up to 64 images or 96 MB, the ones not drawn for longest go first. A file that is missing or not an image is logged once (`BLSE.log`) and not drawn. Mixing sprites with boxes and text in a long list only costs a texture switch per sprite.
+- **Sprites** are read and made into textures (with smaller copies for sharp downscaling) the first time they are drawn, then kept: up to 64 images or 128 MB (96 MB before 0.8.1), the ones not drawn for longest go first. A file that is missing or not an image is logged once (`BLSE.log`) and not drawn. Mixing sprites with boxes and text in a long list only costs a texture switch per sprite.
 - **Measuring** uses the same character widths and line breaking as drawing, so a layout made with `hud_measure_text` matches what is drawn. The default font is always Tahoma bold whatever `weight` says (as for `hud_set`); a named face uses `weight` (default 400).
 - **Text with line breaks.** Since 0.8 a `'\n'` in a text element starts a new line (with or without `hud_wrap`); `hud_align` aligns each line, `hud_size` reports the whole block.
 

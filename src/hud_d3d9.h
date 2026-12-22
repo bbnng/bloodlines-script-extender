@@ -113,7 +113,8 @@ public:
     void set_backend(HudGlyphAtlasBackend* backend);
     // A font id (>= 1) for face ("" = Tahoma), size in pixels, weight and italic; 0 if invalid or
     // GDI cannot make it. GDI only the first time.
-    int font(const std::string& face, int size, int weight, bool italic);
+    // framed: glyphs with an empty pixel around them, for text drawn turned or smaller (smooth edges).
+    int font(const std::string& face, int size, int weight, bool italic, bool framed = false);
     // The font's line height in pixels (the text height of hud_size).
     int line_height(int font) const;
     // A code point's advance in half pixels (GDI on first use, then cached).
@@ -154,7 +155,7 @@ private:
         std::string face; // lower case ("tahoma" for the default)
         std::string raw_face;
         int size, weight;
-        bool italic;
+        bool italic, framed = false;
         int line_h;
         int height2;
         void* hfont = nullptr;
@@ -207,6 +208,11 @@ void hud_mip_down(const std::vector<std::uint32_t>& src, int w, int h, std::vect
 // An image file's size in pixels, read through the game's file system (cached). False if missing or
 // not an image.
 bool hud_image_file_size(const char* path, int& w, int& h);
+// Reads an image file now and decodes it on another thread; it becomes a texture in one of the next
+// drawn frames. True if it is under way, prepared or already loaded.
+bool hud_prepare_image_file(const char* path);
+// How many prepared images wait to become textures (wait: finishes the decoding first; for tests).
+std::size_t hud_prepared_images(bool wait);
 
 // ---- Active D3D9 overlay pass
 struct HudD3D9Pass {
@@ -221,6 +227,7 @@ struct HudD3D9Pass {
     int sampler = 0;                         // 0 point (atlas, cursor), 1 linear with mipmaps (sprites)
     void* device_texture = nullptr;          // texture currently bound on the D3D9 device
     int device_sampler = -1;                 // sampler currently set on the D3D9 device
+    bool vb_bound = false;                   // dynamic vertex buffer currently bound on stream 0
     float white_u = 0, white_v = 0;          // the white texel when `texture` is an atlas page
     bool texture_is_page = false;
     bool clip_on = false;                    // the element's clip rectangle (pixels)

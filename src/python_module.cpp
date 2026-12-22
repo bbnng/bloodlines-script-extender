@@ -251,10 +251,11 @@ py::MethodDef methods[] = {
     {"hud_strip", nullptr, py::meth_varargs, "hud_strip(id, points[, color[, border]]) -> 1. A strip of quads (rings, arcs, thick curves): points as hud_polygon, an even count 4..128, taken in pairs (outer, inner); each two pairs make a quad."},
     {"hud_circle", nullptr, py::meth_varargs, "hud_circle(id, cx, cy, radius[, color[, border]]) -> 1. An anti-aliased circle at (cx, cy) (screen fractions, -1..2) with radius as a fraction of screen height (0..2); color default white, border optional 1-pixel outline."},
     {"hud_ring", nullptr, py::meth_varargs, "hud_ring(id, cx, cy, radius, inner_radius[, color[, border[, start_angle[, end_angle]]]]) -> 1. An anti-aliased ring or arc at (cx, cy); radii are fractions of screen height (0 < inner < outer <= 2); angles in degrees (0 = up, clockwise; default 0..360)."},
-    {"hud_rotate", nullptr, py::meth_varargs, "hud_rotate(id, degrees) -> 1 if it is a box or image. Turns it around its centre, clockwise; 0 upright again. Kept when the element is set again."},
+    {"hud_rotate", nullptr, py::meth_varargs, "hud_rotate(id, degrees) -> 1 if it is a box, image, sprite or text. Turns it around its centre, clockwise; 0 upright again. Kept when the element is set again."},
     {"hud_font", nullptr, py::meth_varargs, "hud_font(id, face[, weight[, options]]) -> 1 if it is a text element or input. A Windows or game font face ('Georgia'), weight 100..900 (default 400), options 'italic', 'underline', 'strikeout' (space-separated). face None or '' gives the default font back. Size stays the element's size."},
     {"hud_z", nullptr, py::meth_varargs, "hud_z(id, z) -> 1 or 0. The element's drawing layer (-10000..10000, default 0): higher layers are drawn on top and clicked first; within a layer, creation order. Kept when the element is set again."},
     {"hud_clip", nullptr, py::meth_varargs, "hud_clip(id[, x, y, w, h]) -> 1 or 0. Only the part of the element inside the rectangle (fractions of the screen) is drawn and clicked (scrolling lists); without a rectangle the clip is removed."},
+    {"hud_text_arc", nullptr, py::meth_varargs, "hud_text_arc(id, radius[, angle[, spacing[, inside]]]) -> 1 if it is a text. Lays it along a circle round its x, y: radius a fraction of the screen height (0 straight again), angle clockwise from the top, spacing extra room between letters as a part of the letter size, inside 1: heads to the centre."},
     {"hud_corner_radius", nullptr, py::meth_varargs, "hud_corner_radius(id, radius) -> 1 or 0. Rounded corners for a box or input: radius as a fraction of screen height (0..0.5; 0 square). Anti-aliased; clicks follow the shape."},
     {"hud_gradient", nullptr, py::meth_varargs, "hud_gradient(id, color2[, direction]) -> 1 or 0. A box's fill blends from its color (top or left) to color2 (bottom or right); direction 'vertical' (default) or 'horizontal'; color2 None or '' removes the gradient."},
     {"hud_wrap", nullptr, py::meth_varargs, "hud_wrap(id, max_width[, line_spacing]) -> 1 or 0. A text element wraps at word boundaries to max_width (fraction of the screen width; 0 only at line breaks); line_spacing 0.5..4 (default 1)."},
@@ -534,6 +535,7 @@ PythonModule::PythonModule(const py::Api& api, MessageBus& bus, HostInfo info, v
     bind("hud_z", m_hud_z);
     bind("hud_clip", m_hud_clip);
     bind("hud_corner_radius", m_hud_corner_radius);
+    bind("hud_text_arc", m_hud_text_arc);
     bind("hud_gradient", m_hud_gradient);
     bind("hud_wrap", m_hud_wrap);
     bind("hud_measure_text", m_hud_measure_text);
@@ -550,6 +552,10 @@ PythonModule::~PythonModule() {
     if (console_) console_->clear_handlers(python_owner);
     for (auto& c : commands_) py::decref(c->callable);
     for (auto& d : deferred_) py::decref(d.callable);
+    py::decref(key_main_);
+    py::decref(key_blse_native_);
+    key_main_ = nullptr;
+    key_blse_native_ = nullptr;
     if (active_ == this) active_ = nullptr;
 }
 
@@ -595,6 +601,8 @@ bool PythonModule::reinstall_after_restart() {
     chargen_remove_owner(python_owner);   // and their clan rules
     clear_button_sounds(python_owner);    // and their button sounds
     native_ = nullptr; // the old module went with sys.modules; plugin functions are added again
+    key_main_ = nullptr; // old interpreter objects discarded on restart
+    key_blse_native_ = nullptr;
     return install();
 }
 
@@ -1504,6 +1512,11 @@ bool PythonModule::publish_function(const Function& f) {
 void PythonModule::publish_native_module() {
     native_ = api_.ImportAddModule("blse_native"); // borrowed; registers it in sys.modules
     if (!native_) { api_.ErrClear(); log_("Python: blse_native module could not be created"); return; }
+    if (api_.DictGetItem) {
+        if (!key_main_) key_main_ = api_.StringFromString("__main__");
+        if (!key_blse_native_) key_blse_native_ = api_.StringFromString("blse_native");
+        if (api_.ErrOccurred()) api_.ErrClear();
+    }
     for (auto& f : functions_) publish_function(*f);
     ensure_main_reference();
 }
@@ -1512,10 +1525,18 @@ void PythonModule::publish_native_module() {
 // an import. Checked at every safe point in case the game rebuilt __main__.
 void PythonModule::ensure_main_reference() {
     if (!native_ || GetCurrentThreadId() != thread_ || api_.ErrOccurred()) return;
-    py::Object* main = api_.ImportAddModule("__main__");
+    py::Object* main = nullptr;
+    if (api_.DictGetItem && key_main_) {
+        if (py::Object* modules = api_.ImportGetModuleDict())
+            main = api_.DictGetItem(modules, key_main_);
+    }
+    if (!main) main = api_.ImportAddModule("__main__");
     py::Object* globals = main ? api_.ModuleGetDict(main) : nullptr;
     if (!globals) { api_.ErrClear(); return; }
-    if (api_.DictGetItemString(globals, "blse_native") == native_) return;
+    py::Object* cur = (api_.DictGetItem && key_blse_native_)
+        ? api_.DictGetItem(globals, key_blse_native_)
+        : api_.DictGetItemString(globals, "blse_native");
+    if (cur == native_) return;
     if (api_.DictSetItemString(globals, "blse_native", native_) != 0) api_.ErrClear();
 }
 
@@ -3727,6 +3748,20 @@ py::Object* PythonModule::m_hud_clip(py::Object*, py::Object* args) {
     if (!(x >= -1.0f && x <= 2.0f) || !(y >= -1.0f && y <= 2.0f) || !(w > 0.0f && w <= 3.0f) || !(h > 0.0f && h <= 3.0f))
         return self->fail(self->api_.ExcValueError, "clip rectangle: x, y -1..2, w, h more than 0 and at most 3");
     const bool ok = self->hud_->set_clip(python_owner, id, x, y, w, h);
+    if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
+    return self->integer(ok ? 1 : 0);
+}
+
+py::Object* PythonModule::m_hud_text_arc(py::Object*, py::Object* args) {
+    auto* self = enter();
+    const char* id = nullptr;
+    float radius = 0, angle = 0, spacing = 0;
+    int inside = 0;
+    if (!self || !self->api_.ArgParseTuple(args, "sf|ffi:hud_text_arc", &id, &radius, &angle, &spacing, &inside)) return nullptr;
+    if (!(radius >= 0.0f && radius <= 2.0f)) return self->fail(self->api_.ExcValueError, "radius must be 0..2 (a fraction of screen height)");
+    if (!(spacing >= -0.5f && spacing <= 4.0f)) return self->fail(self->api_.ExcValueError, "spacing must be -0.5..4 (a part of the letter size)");
+    if (!(angle > -1e6f && angle < 1e6f)) return self->fail(self->api_.ExcValueError, "angle must be a number of degrees");
+    const bool ok = self->hud_ && self->hud_->set_text_arc(python_owner, id, radius, angle, spacing, inside != 0);
     if (ok) hud_bridge_sync_element(*self->hud_, python_owner, id, false);
     return self->integer(ok ? 1 : 0);
 }

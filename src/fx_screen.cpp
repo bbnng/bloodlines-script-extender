@@ -1014,13 +1014,11 @@ void maybe_draw_prop_glow(void* view_render, void* view) {
         prop_glow_last_ent = 0;
         return;
     }
-    if (prop_glow_faults >= 4 || !level_running() || d3d9_device_lost() || sign_is_open()) {
+    if (prop_glow_faults >= 4 || !level_running() || d3d9_device_lost()) {
         prop_glow_alpha = 0.0f;
         prop_glow_last_ent = 0;
         return;
     }
-    auto* dev = static_cast<IDirect3DDevice9*>(d3d9_device());
-    if (!dev) return;
 
     int cur_ent = 0;
     int cur_hl = 0;
@@ -1029,21 +1027,37 @@ void maybe_draw_prop_glow(void* view_render, void* view) {
         if (player) {
             const auto* pb = static_cast<const unsigned char*>(player);
             const int target = *reinterpret_cast<const int*>(pb + off_player_use_target);
-            const int hl = *reinterpret_cast<const int*>(pb + off_player_hl_type);
-            const bool allow_containers = ((cfg->flags == 0u) || ((cfg->flags & BLSE_PROP_GLOW_CONTAINERS) != 0u)) && cont_int > 0.005f;
-            const bool allow_pickups = ((cfg->flags == 0u) || ((cfg->flags & BLSE_PROP_GLOW_PICKUPS) != 0u)) && pick_int > 0.005f;
-            const bool allow_doors = ((cfg->flags == 0u) || ((cfg->flags & BLSE_PROP_GLOW_DOORS) != 0u)) && cont_int > 0.005f;
-            const bool hl_ok = ((hl == 1 || hl == 5) && allow_containers) ||
-                               (hl == 7 && allow_pickups) ||
-                               ((hl == 2 || hl == 3 || hl == 4) && allow_doors);
-            if (target > 0 && hl_ok) {
-                cur_ent = target;
-                cur_hl = hl;
+            if (target > 0) {
+                const int hl = *reinterpret_cast<const int*>(pb + off_player_hl_type);
+                const bool allow_containers = ((cfg->flags == 0u) || ((cfg->flags & BLSE_PROP_GLOW_CONTAINERS) != 0u)) && cont_int > 0.005f;
+                const bool allow_pickups = ((cfg->flags == 0u) || ((cfg->flags & BLSE_PROP_GLOW_PICKUPS) != 0u)) && pick_int > 0.005f;
+                const bool allow_doors = ((cfg->flags == 0u) || ((cfg->flags & BLSE_PROP_GLOW_DOORS) != 0u)) && cont_int > 0.005f;
+                const bool hl_ok = ((hl == 1 || hl == 5) && allow_containers) ||
+                                   (hl == 7 && allow_pickups) ||
+                                   ((hl == 2 || hl == 3 || hl == 4) && allow_doors);
+                if (hl_ok) {
+                    cur_ent = target;
+                    cur_hl = hl;
+                }
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         cur_ent = 0;
     }
+
+    // Fast path when no highlightable prop is targeted and none is fading out:
+    // skip sign_is_open(), d3d9_device(), barter_overlay_active(), and std::exp().
+    if (cur_ent == 0 && prop_glow_last_ent == 0) {
+        prop_glow_alpha = 0.0f;
+        return;
+    }
+    if (sign_is_open()) {
+        prop_glow_alpha = 0.0f;
+        prop_glow_last_ent = 0;
+        return;
+    }
+    auto* dev = static_cast<IDirect3DDevice9*>(d3d9_device());
+    if (!dev) return;
 
     const DWORD now = GetTickCount();
     static DWORD prop_glow_barter_grace_ms = 0;
@@ -1609,7 +1623,21 @@ void screen_overlays_tick() {
     if (split_role() == split_world) return;
     const PropHighlightConfig* cfg = prop_highlights.active();
     if (!overlays.size() && !cfg) return;
-    if (patched_client != GetModuleHandleW(L"client.dll")) install();
+    // Cached per engine start (screen_overlays_engine_restart clears patched_client,
+    // checked_materials, prop_glow_mat, and overlay handles) so steady-state frames avoid
+    // calling GetModuleHandleW for client.dll and MaterialSystem.dll.
+    if (!patched_client) install();
+    bool need_mat_check = false;
+    if (cfg) {
+        if (!prop_glow_mat || prop_glow_mat_name != cfg->material || prop_glow_mat_module != checked_materials)
+            need_mat_check = true;
+    }
+    if (!need_mat_check) {
+        for (const auto& o : overlays.all()) {
+            if (!o.handle || o.handle_module != checked_materials) { need_mat_check = true; break; }
+        }
+    }
+    if (!need_mat_check) return;
     // Materials from a material system that was loaded again are looked up again.
     const HMODULE ms = GetModuleHandleW(L"MaterialSystem.dll");
     if (cfg) {

@@ -244,6 +244,10 @@ void publish(const char* topic, const std::string& payload) {
     if (!bus) return;
     try { bus->publish(topic, payload.data(), payload.size()); } catch (...) {}
 }
+void publish_raw(const char* topic, const void* payload, std::size_t size) {
+    if (!bus) return;
+    try { bus->publish(topic, payload, size); } catch (...) {}
+}
 
 #ifdef BLSE_OFFLINE_TESTS
 KeyEventFn test_key_event = nullptr; // input_test_bind
@@ -871,13 +875,22 @@ std::string custom_cursor_path;
 int custom_cursor_px = 0;
 DWORD custom_cursor_last_try = 0;
 int blse_show_cursor_adds = 0;
+int cached_cursor_px = 0;
+DWORD cached_cursor_px_at = 0;
+bool native_cursor_dirty = true;
+bool native_cursor_is_visible = false;
+DWORD last_cursor_sync_at = 0;
+bool cursor_ui_was_blocked = false;
 
 int desired_cursor_px() {
     // Match Windows' native hardware cursor size (32px at 100% DPI, 48px at 150%, 64px at 200%)
     // so DWM renders 1:1 physical pixels with zero resampling blur.
+    const DWORD now = GetTickCount() | 1;
+    if (cached_cursor_px && (now - cached_cursor_px_at) < 2000) return cached_cursor_px;
     const int sys = GetSystemMetrics(SM_CXCURSOR);
-    if (sys >= 32 && sys <= 96) return sys;
-    return 32;
+    cached_cursor_px = (sys >= 32 && sys <= 96) ? sys : 32;
+    cached_cursor_px_at = now;
+    return cached_cursor_px;
 }
 
 void destroy_custom_cursor() {
@@ -917,21 +930,35 @@ void sync_native_cursor_visibility(bool want_visible) {
         CURSORINFO ci = {};
         ci.cbSize = sizeof(ci);
         const bool ok = GetCursorInfo(&ci) != FALSE;
-        if (!ok || !(ci.flags & CURSOR_SHOWING)) {
+        bool showing = ok && (ci.flags & CURSOR_SHOWING) != 0;
+        if (!showing) {
             for (int i = 0; i < 16; ++i) {
                 const int cnt = ::ShowCursor(TRUE);
                 ++blse_show_cursor_adds;
-                if (cnt >= 0) break;
+                if (cnt >= 0) {
+                    showing = true;
+                    break;
+                }
             }
         }
+        HCURSOR cur_hc = ok ? ci.hCursor : nullptr;
         if (HCURSOR hc = effective_native_cursor()) {
-            if (!ok || ci.hCursor != hc) ::SetCursor(hc);
+            if (!ok || cur_hc != hc) {
+                ::SetCursor(hc);
+                cur_hc = hc;
+            }
         }
+        native_cursor_is_visible = showing && cur_hc != nullptr;
+        native_cursor_dirty = false;
+        last_cursor_sync_at = GetTickCount() | 1;
     } else {
         while (blse_show_cursor_adds > 0) {
             ::ShowCursor(FALSE);
             --blse_show_cursor_adds;
         }
+        native_cursor_is_visible = false;
+        native_cursor_dirty = true;
+        last_cursor_sync_at = 0;
     }
 }
 
@@ -953,16 +980,24 @@ BOOL WINAPI hook_set_cursor_pos_surface(int x, int y) {
 int WINAPI hook_show_cursor_vgui(BOOL show) {
     ShowCursorFn orig = original_show_cursor_vgui ? original_show_cursor_vgui : ::ShowCursor;
     const int r = orig(show);
-    if (show && GetCurrentThreadId() == main_thread && (pointer_hidden() || (barter_overlay_active() && !cursor_on))) {
-        ::SetCursor(nullptr);
+    if (GetCurrentThreadId() == main_thread) {
+        if (show && (pointer_hidden() || (barter_overlay_active() && !cursor_on))) {
+            ::SetCursor(nullptr);
+        } else if (!show && cursor_on && !pointer_hidden()) {
+            native_cursor_dirty = true;
+        }
     }
     return r;
 }
 int WINAPI hook_show_cursor_surface(BOOL show) {
     ShowCursorFn orig = original_show_cursor_surface ? original_show_cursor_surface : ::ShowCursor;
     const int r = orig(show);
-    if (show && GetCurrentThreadId() == main_thread && (pointer_hidden() || (barter_overlay_active() && !cursor_on))) {
-        ::SetCursor(nullptr);
+    if (GetCurrentThreadId() == main_thread) {
+        if (show && (pointer_hidden() || (barter_overlay_active() && !cursor_on))) {
+            ::SetCursor(nullptr);
+        } else if (!show && cursor_on && !pointer_hidden()) {
+            native_cursor_dirty = true;
+        }
     }
     return r;
 }
@@ -991,6 +1026,9 @@ HCURSOR WINAPI hook_set_cursor_surface(HCURSOR c) {
     return orig(c);
 }
 void hook_ui_set_cursor() {
+    if (original_set_cursor_vgui && original_set_cursor_pos_vgui && original_show_cursor_vgui &&
+        original_set_cursor_surface && original_set_cursor_pos_surface && original_show_cursor_surface)
+        return;
     struct Target {
         const wchar_t* module;
         void* detour; SetCursorFn* original;
@@ -1601,12 +1639,48 @@ bool key_binding(int key, std::string& out) {
     }
 }
 
+namespace {
+int scan_bound_keys_raw(const char* command, int* out, int cap) {
+    int n = 0;
+    __try {
+        for (int k = 0; k < key_count; ++k) {
+            const char* b = keybindings[k];
+            if (b && *b && same_name(b, command)) {
+                if (n < cap) out[n++] = k;
+                if (n == cap) break;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return n;
+}
+}
+
+int first_key_bound_to(const char* command) {
+    if (!command || !*command) return -1;
+    if (split_role() == split_world) {
+        if (!split_linked()) return -1;
+        for (int k = 0; k < key_count; ++k)
+            if (!mirrored_bindings[k].empty() && same_name(mirrored_bindings[k].c_str(), command)) return k;
+        return -1;
+    }
+    if (!input_available()) return -1;
+    int key = -1;
+    return scan_bound_keys_raw(command, &key, 1) > 0 ? key : -1;
+}
+
 std::vector<int> keys_bound_to(const char* command) {
     std::vector<int> keys;
     if (!command || !*command) return keys;
-    std::string binding;
-    for (int k = 0; k < key_count; ++k)
-        if (key_binding(k, binding) && !binding.empty() && same_name(binding.c_str(), command)) keys.push_back(k);
+    if (split_role() == split_world) {
+        if (!split_linked()) return keys;
+        for (int k = 0; k < key_count; ++k)
+            if (!mirrored_bindings[k].empty() && same_name(mirrored_bindings[k].c_str(), command)) keys.push_back(k);
+        return keys;
+    }
+    if (!input_available()) return keys;
+    int found[key_count];
+    const int n = scan_bound_keys_raw(command, found, key_count);
+    keys.assign(found, found + n);
     return keys;
 }
 
@@ -1670,25 +1744,34 @@ void input_tick(bool game_frame) {
         try { update_hover(); } catch (...) {}
     }
     if (!game_frame) {
+        const bool barter_active = barter_overlay_active();
+        const bool ui_active = game_ui_active();
+        const bool ptr_hidden = pointer_hidden();
+        const bool ptr_blocked = screen_open(pointer_blocks_hide);
         if (!custom_cursor_path.empty()) {
             hook_ui_set_cursor();
             HCURSOR prev_cursor = custom_cursor;
             ensure_custom_cursor_loaded();
-            if (custom_cursor && custom_cursor != prev_cursor && !pointer_hidden() &&
-                !(barter_overlay_active() && !cursor_on) &&
-                (cursor_on || !level_running() || screen_open(pointer_blocks_hide) || game_ui_active())) {
+            if (custom_cursor && custom_cursor != prev_cursor && !ptr_hidden &&
+                !(barter_active && !cursor_on) &&
+                (cursor_on || !level_running() || ptr_blocked || ui_active)) {
                 ::SetCursor(custom_cursor);
+                native_cursor_dirty = true;
             }
         }
-        if (barter_overlay_active() && !cursor_on && !game_ui_active() && !screen_open(is_console)) {
+        if (barter_active && !cursor_on && !ui_active && !screen_open(is_console)) {
             ::SetCursor(nullptr);
         }
-        if (cursor_on && !pointer_hidden() && !screen_open(pointer_blocks_hide) && !game_ui_active()) {
-            sync_native_cursor_visibility(true);
+        if (cursor_on && !ptr_hidden && !ptr_blocked && !ui_active) {
+            const DWORD now = GetTickCount() | 1;
+            if (native_cursor_dirty || cursor_ui_was_blocked || !last_cursor_sync_at || (now - last_cursor_sync_at) >= 250) {
+                sync_native_cursor_visibility(true);
+            }
         }
+        cursor_ui_was_blocked = cursor_on && (ptr_blocked || ui_active);
         // The pointer shows (a loading screen, a menu) and the game did not say that it let go of the mouse.
-        if (pointer_place.parked && !game_mouse_active && !cursor_on && !barter_overlay_active() &&
-            (!level_running() || game_ui_active() || screen_open(pointer_blocks_hide)))
+        if (pointer_place.parked && !game_mouse_active && !cursor_on && !barter_active &&
+            (!level_running() || ui_active || ptr_blocked))
             unpark_pointer();
         if (hud_overlay().menus_only()) poll_menu_mouse();
         else for (int i = 0; i < 3; ++i) { poll_mouse_down[i] = false; poll_mouse_pending[i] = 0; }
@@ -1755,7 +1838,7 @@ void input_tick(bool game_frame) {
                     char text[96];
                     const int n = sprintf_s(text, "%ld%c%ld%c%.4f%c%.4f%c%s", dx, 0, dy, 0, static_cast<double>(x), 0, static_cast<double>(y), 0,
                                             input_context(key_mouse1));
-                    if (n > 0) publish(BLSE_MSG_MOUSE_MOVE, std::string(text, static_cast<std::size_t>(n)));
+                    if (n > 0) publish_raw(BLSE_MSG_MOUSE_MOVE, text, static_cast<std::size_t>(n));
                     if (!mouse_logged) {
                         mouse_logged = true;
                         logf("input: first mouse movement reported (%ld, %ld)", dx, dy);
@@ -1800,6 +1883,22 @@ bool set_cursor_pointer(Owner owner, bool shown) {
 }
 
 bool cursor_pointer_shown() { return split_role() == split_world ? (world_cursor_on && world_cursor_pointer) : (cursor_on && cursor_requests.pointer_shown()); }
+
+bool native_cursor_showing() {
+    if (GetCurrentThreadId() == main_thread && !native_cursor_dirty && last_cursor_sync_at != 0) {
+        const DWORD now = GetTickCount() | 1;
+        if ((now - last_cursor_sync_at) < 250) return native_cursor_is_visible;
+    }
+    CURSORINFO info = {};
+    info.cbSize = sizeof(info);
+    const bool showing = GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING) && info.hCursor;
+    if (GetCurrentThreadId() == main_thread) {
+        native_cursor_is_visible = showing;
+        native_cursor_dirty = false;
+        last_cursor_sync_at = GetTickCount() | 1;
+    }
+    return showing;
+}
 
 HCURSOR create_cursor_from_cur_bytes(const void* data, std::size_t size, int target_px) {
     if (!data || size < 22) return nullptr;
@@ -1860,6 +1959,7 @@ bool set_cursor_image(Owner owner, const char* path) {
             custom_cursor_owner = 0;
             custom_cursor_path.clear();
             destroy_custom_cursor();
+            native_cursor_dirty = true;
             if (main_thread != 0 && !pointer_hidden() && (cursor_on || !level_running() || screen_open(not_loading) || game_ui_active())) {
                 ::SetCursor(LoadCursor(nullptr, IDC_ARROW));
             }
@@ -1869,6 +1969,7 @@ bool set_cursor_image(Owner owner, const char* path) {
     custom_cursor_owner = owner;
     custom_cursor_path = path;
     destroy_custom_cursor();
+    native_cursor_dirty = true;
     if (main_thread != 0) {
         hook_ui_set_cursor();
         ensure_custom_cursor_loaded();
@@ -1958,6 +2059,9 @@ void input_engine_restart(bool engine_reloaded) {
     // client.dll (always loaded again): no call into the old client object; install_input resets
     // cursor_checked, so the new client is looked at only once it is ready.
     sync_native_cursor_visibility(false);
+    cached_cursor_px = 0;
+    cached_cursor_px_at = 0;
+    cursor_ui_was_blocked = false;
     std::memset(routed_button, 0, sizeof(routed_button));
     client_object = nullptr;
     g_input_ptr = nullptr;

@@ -18,10 +18,14 @@
 namespace blse {
 // Binds to engine.dll's ICvar (after every engine start). False if unavailable.
 bool init_cvars(HMODULE engine_dll);
+// Clears cached ConVar pointers across an engine restart (client.dll/vampire.dll reload even if engine.dll stays).
+void cvars_engine_restart();
 bool cvars_available();
 struct CvarInfo { std::string value, default_value, help; int flags = 0; float number = 0; };
 // False if there is no such variable (or it is a command), or outside the main thread.
 bool cvar_get(const char* name, CvarInfo& out);
+// Reads only the numeric float value of a ConVar (avoids copying strings on hot per-frame checks).
+bool cvar_get_float(const char* name, float& out);
 bool cvar_set(const char* name, const char* value);
 // For tests: use these functions instead of the engine (null restores the engine binding).
 typedef void* (*CvarFindFn)(const char* name);

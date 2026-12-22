@@ -40,6 +40,7 @@ constexpr std::size_t off_color_b = 0xD4;
 typedef void(__fastcall* PaintFn)(void*, void*);
 
 HMODULE client = nullptr;
+std::uintptr_t client_end = 0;
 bool looked = false;
 void** chat_global = nullptr;
 InlineHook paint_hook;
@@ -64,8 +65,8 @@ std::uintptr_t image_end(HMODULE m) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 bool in_client(const void* p, std::size_t n) {
-    const auto at = reinterpret_cast<std::uintptr_t>(p), lo = reinterpret_cast<std::uintptr_t>(client), hi = image_end(client);
-    return client && at >= lo && at < hi && n <= hi - at;
+    const auto at = reinterpret_cast<std::uintptr_t>(p), lo = reinterpret_cast<std::uintptr_t>(client), hi = client_end;
+    return client && hi > lo && at >= lo && at < hi && n <= hi - at;
 }
 int hex_digit(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -111,10 +112,13 @@ bool names_chat(const unsigned char* code) {
 }
 
 bool find_client() {
+    // Cached per engine start (subtitle_hud_engine_restart clears client / looked).
+    if (looked && client) return chat_global != nullptr;
     HMODULE m = GetModuleHandleW(L"client.dll");
     if (!m) return false;
     if (m != client || !looked) {
         client = m;
+        client_end = image_end(m);
         looked = true;
         chat_global = nullptr;
         reported_missing = false;
@@ -147,7 +151,8 @@ void __fastcall hook_paint(void* self, void* edx) {
 
 void ensure_paint_hook() {
     if (!find_client()) return;
-    if (paint_hook.original() && hooked_in == client && paint_hook.in_place()) return;
+    if (paint_hook.original() && hooked_in == client) return;
+    if (paint_hook.original() && paint_hook.in_place()) { hooked_in = client; return; }
     void* chat = current_chat();
     void* line = chat_line_at(chat, 0);
     if (!line) return;
@@ -188,31 +193,38 @@ struct RawLine {
     wchar_t wtext[512];
 };
 
-bool read_raw_line(void* line, RawLine& out) {
-    out = {};
-    if (!line) return false;
+// Reads all 6 CHudChatLine slots in a single SEH block. Returns the number of visible non-empty lines.
+int read_visible_lines_raw(void* chat, RawLine (&out)[kMaxLines], int (&slot_idx)[kMaxLines]) {
+    int found = 0;
     __try {
-        const auto* p = static_cast<const unsigned char*>(line);
-        const auto* vp = *reinterpret_cast<const unsigned char* const*>(p + off_vpanel);
-        if (!vp) return false;
-        out.visible = *(vp + off_vp_visible) != 0;
-        if (!out.visible) return true;
-        out.expire_time = *reinterpret_cast<const float*>(p + off_expire_time);
-        out.start_time = *reinterpret_cast<const float*>(p + off_start_time);
-        out.r = *reinterpret_cast<const int*>(p + off_color_r);
-        out.g = *reinterpret_cast<const int*>(p + off_color_g);
-        out.b = *reinterpret_cast<const int*>(p + off_color_b);
-        const auto* img = *reinterpret_cast<const unsigned char* const*>(p + off_label_image);
-        if (!img) return true;
-        const wchar_t* ws = *reinterpret_cast<const wchar_t* const*>(img + off_image_text);
-        if (!ws) return true;
-        std::size_t i = 0;
-        for (; i + 1 < 512 && ws[i]; ++i) out.wtext[i] = ws[i];
-        out.wtext[i] = 0;
-        return true;
+        const auto* c = static_cast<const unsigned char*>(chat);
+        void* const* lines = reinterpret_cast<void* const*>(c + off_chat_lines);
+        for (int i = 0; i < kMaxLines; ++i) {
+            const auto* p = static_cast<const unsigned char*>(lines[i]);
+            if (!p) continue;
+            const auto* vp = *reinterpret_cast<const unsigned char* const*>(p + off_vpanel);
+            if (!vp || *(vp + off_vp_visible) == 0) continue;
+            const auto* img = *reinterpret_cast<const unsigned char* const*>(p + off_label_image);
+            if (!img) continue;
+            const wchar_t* ws = *reinterpret_cast<const wchar_t* const*>(img + off_image_text);
+            if (!ws || !ws[0]) continue;
+            RawLine& dst = out[found];
+            dst.visible = true;
+            dst.expire_time = *reinterpret_cast<const float*>(p + off_expire_time);
+            dst.start_time = *reinterpret_cast<const float*>(p + off_start_time);
+            dst.r = *reinterpret_cast<const int*>(p + off_color_r);
+            dst.g = *reinterpret_cast<const int*>(p + off_color_g);
+            dst.b = *reinterpret_cast<const int*>(p + off_color_b);
+            std::size_t k = 0;
+            for (; k + 1 < 512 && ws[k]; ++k) dst.wtext[k] = ws[k];
+            dst.wtext[k] = 0;
+            slot_idx[found] = i;
+            ++found;
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return found;
     }
+    return found;
 }
 
 std::string wide_to_utf8(const wchar_t* w) {
@@ -226,14 +238,19 @@ std::string wide_to_utf8(const wchar_t* w) {
 
 } // namespace
 
-void init_subtitle_hud(void (*log)(const char*)) {
-    log_fn = log;
-    hide_subtitles = false;
+void subtitle_hud_engine_restart() {
     client = nullptr;
+    client_end = 0;
     looked = false;
     chat_global = nullptr;
     hooked_in = nullptr;
     reported_missing = false;
+}
+
+void init_subtitle_hud(void (*log)(const char*)) {
+    log_fn = log;
+    hide_subtitles = false;
+    subtitle_hud_engine_restart();
     last_serial = 0;
     last_signature.clear();
     for (auto& t : tracked) t = TrackedLine{};
@@ -255,6 +272,20 @@ bool read_subtitle_state(BLSE_SubtitleState& out) {
     if (!chat) return false;
     if (hide_subtitles) ensure_paint_hook();
 
+    RawLine visible_lines[kMaxLines];
+    int slot_idx[kMaxLines];
+    const int vis_count = read_visible_lines_raw(chat, visible_lines, slot_idx);
+    if (vis_count == 0) {
+        if (!last_signature.empty()) {
+            for (auto& t : tracked) t.text.clear();
+            last_signature.clear();
+            ++last_serial;
+        }
+        out.serial = last_serial;
+        return true;
+    }
+
+    bool seen_slot[kMaxLines] = {};
     struct Item {
         float start_time;
         float alpha;
@@ -262,20 +293,15 @@ bool read_subtitle_state(BLSE_SubtitleState& out) {
         std::string text;
     };
     std::vector<Item> items;
+    items.reserve(static_cast<std::size_t>(vis_count));
     const ULONGLONG now_ms = GetTickCount64();
 
-    for (int i = 0; i < kMaxLines; ++i) {
-        void* line = chat_line_at(chat, i);
-        RawLine raw{};
-        if (!read_raw_line(line, raw) || !raw.visible || !raw.wtext[0]) {
-            tracked[i].text.clear();
-            continue;
-        }
+    for (int v = 0; v < vis_count; ++v) {
+        const int i = slot_idx[v];
+        const RawLine& raw = visible_lines[v];
         std::string text = wide_to_utf8(raw.wtext);
-        if (text.empty()) {
-            tracked[i].text.clear();
-            continue;
-        }
+        if (text.empty()) continue;
+        seen_slot[i] = true;
         if (tracked[i].text != text || tracked[i].start_time != raw.start_time) {
             tracked[i].text = text;
             tracked[i].start_time = raw.start_time;
@@ -295,6 +321,9 @@ bool read_subtitle_state(BLSE_SubtitleState& out) {
         if (remaining < 0.6f) alpha = std::clamp(remaining / 0.6f, 0.0f, 1.0f);
         items.push_back({raw.start_time, alpha, std::clamp(raw.r, 0, 255), std::clamp(raw.g, 0, 255), std::clamp(raw.b, 0, 255),
                          std::move(text)});
+    }
+    for (int i = 0; i < kMaxLines; ++i) {
+        if (!seen_slot[i]) tracked[i].text.clear();
     }
 
     // Oldest line first (top), newest last (bottom).

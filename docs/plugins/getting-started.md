@@ -500,6 +500,9 @@ Every field, grouped by subject, with the page where it is described in full. "S
 | [`hud_cursor_pointer`](interface.md#hud-overlay) | 0.7 | Hiding the mouse pointer in cursor mode |
 | [`time_scale`, `time_scale_current`](world-and-data.md#game-speed) | 0.7 | Slow motion and a near stop, shared by mods |
 | [`camera_override_ex`](world-and-data.md#camera_view-camera_override) | 0.7 | The camera hold, also in first person |
+| [`camera_shift`, `player_motion`](world-and-data.md#camera_shift-player_motion) | 0.8.1 | Moving the view a little (head bob, shake); how fast the player moves |
+| [`hud_prepare_image`](interface.md#hud_sprite-hud_sprite_uv-hud_image_size-hud_prepare_image) | 0.8.1 | Getting a picture ready before it is shown |
+| [`hud_text_arc`](interface.md#hud_line-hud_polygon-hud_circle-hud_ring-hud_rotate-hud_font) | 0.8.1 | Text along a circle; `hud_rotate` also turns text |
 | [`hide_game_hud`, `game_hud_hidden`](interface.md#hide_game_hud-game_hud_hidden) | 0.7 | Hiding the game's HUD, shared by mods |
 | [`split_role`, `split_linked`, `split_send`](process-split.md) | 0.7.1 | Memory Expansion's process split: which process this is, messages to the other one |
 | [`add_client_bone_callback`, `remove_client_bone_callback`](world-and-data.md#add_client_bone_callback-remove_client_bone_callback) | 0.7.1 | Reading or overwriting world-space bone matrices in `client.dll` (ragdolls, IK) |

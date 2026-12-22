@@ -25,7 +25,7 @@ bool valid_plugin_name(const char* name);
 bool parse_dependencies(const char* text, std::vector<PluginDependency>& out, std::string& error);
 // Copies a plugin's declared information (the strings may be in the plugin's memory; read under a
 // fault guard). False with `error` if it is malformed. `file` is the DLL name without .dll.
-bool read_plugin_info(const BLSE_PluginInfo* info, const std::string& file, PluginMeta& out, std::string& error);
+bool read_plugin_info(const BLSE_PluginInfo* info, std::string file, PluginMeta& out, std::string& error); // file by value: callers pass out.file
 
 // The load order for `plugins`: dependencies first, otherwise by file name. `refused[i]` receives
 // the reason plugin i is not loaded ("" if it is): BLSE too old, a missing, too old or refused

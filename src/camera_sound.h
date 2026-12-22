@@ -50,6 +50,20 @@ void camera_level_changed();
 void camera_tick();
 bool camera_view_overridden();
 
+// Moves the game's own view a little (0.8.1, head bob and the like): per owner, added up, applied in the same
+// hook as set_camera_view, but only while no view is placed. The view models (the hands and weapon,
+// CViewRender +0x2b8, two of 44 bytes: origin +8, angles +0x14) move with it. All null ends the owner's shift.
+struct CameraShift {
+    float move[3] = {}, turn[3] = {};             // forward, right, up; pitch, yaw, roll
+    float hands_move[3] = {}, hands_turn[3] = {}; // of the hands and weapon, in the view
+};
+bool set_camera_shift(Owner owner, const float* move, const float* turn, const float* hands_move, const float* hands_turn);
+void clear_camera_shift_of(Owner owner);
+// Exposed for tests: the shifted view, and a view model's place in it.
+void shift_view(const CameraShift& shift, float (&origin)[3], float (&angles)[3], float (*hands)[2][3], int hands_count);
+struct PlayerMotion { float velocity[3]; float frame_time; int flags; };
+bool player_motion(PlayerMotion& out);
+
 bool init_sound(HMODULE engine_dll);
 // Music (files below sound/music/) goes on while a menu pauses the game, as long as an owner asks for it.
 // The mixer (engine.dll 0x134530) leaves out channels without the flag that StartSound sets for SND flag

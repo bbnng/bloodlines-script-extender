@@ -207,9 +207,7 @@ int texture_for(void** vt, void* surface, const std::string& material) {
 
 // An arrow pointer at the mouse position, when cursor mode is on and the system pointer is hidden.
 void draw_cursor(void** vt, void* surface, int wide, int tall) {
-    CURSORINFO info = {};
-    info.cbSize = sizeof(info);
-    if (GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING) && info.hCursor) return;
+    if (native_cursor_showing()) return;
     float fx = 0, fy = 0;
     if (!cursor_position(fx, fy)) return;
     const int x = static_cast<int>(fx * wide), y = static_cast<int>(fy * tall);
@@ -629,6 +627,18 @@ void draw_text_lines_vgui(void** vt, void* surface, HudElement& e, std::uint32_t
 }
 
 void draw_element_vgui(void** vt, void* surface, HudElement& e, int wide, int tall) {
+    if (e.kind == HudKind::text && e.arc_radius > 0) { // the surface cannot turn letters: straight, at its place on the circle
+        const float a = (e.arc_angle + e.angle) * 3.14159265358979f / 180.0f, r = e.arc_radius * tall;
+        HudElement flat = e;
+        flat.arc_radius = 0;
+        flat.angle = 0;
+        flat.x = e.x + r * std::sin(a) / static_cast<float>(wide);
+        flat.y = e.y - r * std::cos(a) / static_cast<float>(tall);
+        flat.valign = HudVAlign::middle;
+        draw_element_vgui(vt, surface, flat, wide, tall);
+        set_measured_size(e, flat.text_wide, flat.text_tall);
+        return;
+    }
     const int x0 = static_cast<int>(e.x * wide), y0 = static_cast<int>(e.y * tall);
     // The surface cannot clip to a rectangle of its own: elements wholly outside the clip are skipped,
     // upright boxes and images are cut to it, the rest is drawn whole.
@@ -726,9 +736,7 @@ void end_active_d3d9_pass() {
 
 bool want_blse_cursor_now(float& fx, float& fy) {
     if (!cursor_mode() || !cursor_pointer_shown()) return false;
-    CURSORINFO info = {};
-    info.cbSize = sizeof(info);
-    if (GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING) && info.hCursor) return false;
+    if (native_cursor_showing()) return false;
     return cursor_position(fx, fy);
 }
 
@@ -1339,7 +1347,7 @@ HudSet HudOverlay::set(Owner owner, const char* id, const char* text_utf8, float
     } else if (e->x != x || e->y != y) {
         ++layout_version_;
     }
-    if (kind_changed) { e->material.clear(); e->points.clear(); }
+    if (kind_changed) { e->material.clear(); e->points.clear(); e->angle = 0; e->arc_radius = 0; }
     e->kind = HudKind::text;
     e->x = x; e->y = y; e->w = e->h = 0; e->color = color; e->border = 0; e->size = size;
     return HudSet::ok;
@@ -1475,9 +1483,25 @@ HudSet HudOverlay::set_ring(Owner owner, const char* id, float cx, float cy, flo
 bool HudOverlay::set_rotation(Owner owner, const char* id, float degrees) {
     if (!(degrees > -1e6f && degrees < 1e6f)) return false; // also NaN
     HudElement* e = find_mutable(owner, id);
-    if (!e || (e->kind != HudKind::box && e->kind != HudKind::image && e->kind != HudKind::sprite)) return false;
+    if (!e || (e->kind != HudKind::box && e->kind != HudKind::image && e->kind != HudKind::sprite && e->kind != HudKind::text)) return false;
     const float a = std::fmod(degrees, 360.0f);
     if (e->angle != a) { e->angle = a; ++layout_version_; }
+    return true;
+}
+
+bool HudOverlay::set_text_arc(Owner owner, const char* id, float radius, float angle, float spacing, bool inside) {
+    if (!(radius >= 0.0f && radius <= 2.0f) || !(angle > -1e6f && angle < 1e6f) || !(spacing >= -0.5f && spacing <= 4.0f)) return false; // also NaN
+    HudElement* e = find_mutable(owner, id);
+    if (!e || e->kind != HudKind::text) return false;
+    const float a = std::fmod(angle, 360.0f);
+    if (e->arc_radius == radius && e->arc_angle == a && e->arc_spacing == spacing && e->arc_inside == inside) return true;
+    e->arc_radius = radius;
+    e->arc_angle = a;
+    e->arc_spacing = spacing;
+    e->arc_inside = inside;
+    e->text_wide = e->text_tall = 0; // measured again when drawn
+    e->layout_font = 0;
+    ++layout_version_;
     return true;
 }
 
@@ -1499,6 +1523,13 @@ bool HudOverlay::set_font(Owner owner, const char* id, const char* face, int wei
         ++layout_version_;
     }
     return true;
+}
+
+void hud_arc_span(const HudElement& e, float width, float radius, float& from, float& span) {
+    span = radius > 0.0f ? std::min(360.0f, width / radius * 180.0f / 3.14159265358979f) : 0.0f;
+    const float at = e.arc_angle + e.angle;
+    if (e.align == HudAlign::center) from = at - span / 2;
+    else from = (e.align == HudAlign::left) != e.arc_inside ? at : at - span; // read clockwise, inside: the other way
 }
 
 void rotated_corners(float cx, float cy, float w, float h, float degrees, float out[8]) {
@@ -1647,6 +1678,20 @@ bool shape_hit(const HudElement& e, float x, float y, int wide, int tall) {
         }
         return false;
     }
+    if (e.kind == HudKind::text) {
+        const float w = static_cast<float>(e.text_wide), h = static_cast<float>(e.text_tall);
+        if (e.arc_radius > 0) { // the piece of the ring it covers
+            const float r = e.arc_radius * tall, dx = px - e.x * wide, dy = py - e.y * tall;
+            if (!(r > 0.0f) || std::fabs(std::sqrt(dx * dx + dy * dy) - r) > h / 2) return false;
+            float from = 0, span = 0;
+            hud_arc_span(e, w, r, from, span);
+            const float at = std::fmod(std::atan2(dx, -dy) * 180.0f / 3.14159265358979f - from + 1080.0f, 360.0f);
+            return at <= span;
+        }
+        float t[8];
+        rotated_corners(hud_overlay().left_of(e) * wide + w / 2, hud_overlay().top_of(e) * tall + h / 2, w, h, e.angle, t);
+        return point_in_polygon(t, 4, px, py);
+    }
     if (e.kind == HudKind::circle) {
         const float dx = px - e.x * wide, dy = py - e.y * tall, r = e.radius * tall;
         return dx * dx + dy * dy <= r * r;
@@ -1766,6 +1811,7 @@ bool HudOverlay::hit_test(float x, float y, std::string& id, Owner& owner) const
         // b0.5.49: shapes and turned boxes/images by their outline (needs the drawn screen size).
         const bool shaped = it->kind == HudKind::line || it->kind == HudKind::polygon ||
                             it->kind == HudKind::circle || it->kind == HudKind::ring ||
+                            (it->kind == HudKind::text && it->text_tall > 0 && (it->arc_radius > 0 || it->angle != 0)) ||
                             (it->angle != 0 && (it->kind == HudKind::box || it->kind == HudKind::image || it->kind == HudKind::sprite)) ||
                             ((it->kind == HudKind::box || it->kind == HudKind::input) && it->corner_radius > 0);
         if (shaped) {
@@ -2305,7 +2351,7 @@ bool HudOverlay::apply_remote_element(Owner owner, const HudElement& src, bool r
     const bool text_same = same_kind && e->text == src.text && e->size == src.size &&
                            e->font_face == src.font_face && e->font_weight == src.font_weight &&
                            e->font_flags == src.font_flags && e->wrap_width == src.wrap_width &&
-                           e->line_spacing == src.line_spacing;
+                           e->line_spacing == src.line_spacing && e->arc_radius == src.arc_radius && e->arc_spacing == src.arc_spacing;
     const bool sprite_same = same_kind && e->path == src.path;
     e->kind = src.kind;
     if (!keep_input_text) {
@@ -2353,6 +2399,7 @@ bool HudOverlay::apply_remote_element(Owner owner, const HudElement& src, bool r
     e->gradient = src.gradient;
     e->wrap_width = src.wrap_width;
     e->line_spacing = src.line_spacing;
+    e->arc_radius = src.arc_radius; e->arc_angle = src.arc_angle; e->arc_spacing = src.arc_spacing; e->arc_inside = src.arc_inside;
     e->u0 = src.u0; e->v0 = src.v0; e->u1 = src.u1; e->v1 = src.v1;
     if (text_same) {
         e->text_wide = saved_tw;
@@ -2415,7 +2462,7 @@ void write_hud_upsert(LinkWriter& w, const HudElement& e, bool replace_input_tex
     w.u32(e.color); w.u32(e.border); w.u32(e.text_color); w.u32(e.color2);
     w.i32(e.size); w.i32(e.max_chars); w.i32(e.thickness); w.i32(e.font_weight); w.i32(e.font_flags); w.i32(e.z);
     const std::uint8_t flags = (e.clickable ? 1u : 0u) | (e.in_menus ? 2u : 0u) | (e.multiline ? 4u : 0u) |
-                               (e.strip ? 8u : 0u) | (e.has_clip ? 16u : 0u);
+                               (e.strip ? 8u : 0u) | (e.has_clip ? 16u : 0u) | (e.arc_inside ? 32u : 0u);
     w.u8(flags);
     w.u8(static_cast<std::uint8_t>(e.align));
     w.u8(static_cast<std::uint8_t>(e.valign));
@@ -2425,6 +2472,7 @@ void write_hud_upsert(LinkWriter& w, const HudElement& e, bool replace_input_tex
     w.f32(e.angle); w.f32(e.radius); w.f32(e.inner_radius); w.f32(e.start_angle); w.f32(e.end_angle);
     w.f32(e.clip_x); w.f32(e.clip_y); w.f32(e.clip_w); w.f32(e.clip_h);
     w.f32(e.corner_radius); w.f32(e.wrap_width); w.f32(e.line_spacing);
+    w.f32(e.arc_radius); w.f32(e.arc_angle); w.f32(e.arc_spacing);
     w.f32(e.u0); w.f32(e.v0); w.f32(e.u1); w.f32(e.v1);
     const std::size_t n = e.points.size() <= static_cast<std::size_t>(max_shape_points * 2) ? e.points.size() : static_cast<std::size_t>(max_shape_points * 2);
     w.u16(static_cast<std::uint16_t>(n));
@@ -2451,6 +2499,7 @@ bool read_hud_upsert(LinkReader& r, HudElement& e, bool& replace_input_text) {
     e.multiline = (flags & 4u) != 0;
     e.strip = (flags & 8u) != 0;
     e.has_clip = (flags & 16u) != 0;
+    e.arc_inside = (flags & 32u) != 0;
     const std::uint8_t align = r.u8();
     const std::uint8_t valign = r.u8();
     const std::uint8_t grad = r.u8();
@@ -2464,6 +2513,7 @@ bool read_hud_upsert(LinkReader& r, HudElement& e, bool& replace_input_text) {
     e.angle = r.f32(); e.radius = r.f32(); e.inner_radius = r.f32(); e.start_angle = r.f32(); e.end_angle = r.f32();
     e.clip_x = r.f32(); e.clip_y = r.f32(); e.clip_w = r.f32(); e.clip_h = r.f32();
     e.corner_radius = r.f32(); e.wrap_width = r.f32(); e.line_spacing = r.f32();
+    e.arc_radius = r.f32(); e.arc_angle = r.f32(); e.arc_spacing = r.f32();
     e.u0 = r.f32(); e.v0 = r.f32(); e.u1 = r.f32(); e.v1 = r.f32();
     const std::uint16_t n = r.u16();
     if (n > static_cast<std::uint16_t>(max_shape_points * 2)) return false;

@@ -367,9 +367,11 @@ void install_transparent_hooks(HMODULE client, void* menu_object) {
 }
 
 void install_load_dialog_hook() {
+    // Cached per engine start (screen_backdrop_engine_restart clears load_cmd_hooked_in).
+    if (load_cmd_hooked_in) return;
     HMODULE gameui = GetModuleHandleW(L"GameUI.dll");
     if (!gameui) return;
-    if (load_cmd_hook.original() && load_cmd_hooked_in == gameui && load_cmd_hook.in_place()) return;
+    if (load_cmd_hook.original() && load_cmd_hook.in_place()) { load_cmd_hooked_in = gameui; return; }
     auto* fn = reinterpret_cast<unsigned char*>(gameui) + 0x13E20;
     const unsigned char head[16] = {0x81, 0xEC, 0x00, 0x01, 0x00, 0x00, 0x56, 0x57, 0x8B, 0xBC, 0x24, 0x0C, 0x01, 0x00, 0x00, 0x68};
     const unsigned char mid[3] = {0x57, 0x8B, 0xF1};
@@ -391,14 +393,19 @@ void install_load_dialog_hook() {
 }
 
 void install(int screen) {
+    // Fast path: once hooked in the current client.dll (cleared on screen_backdrop_engine_restart),
+    // skip GetModuleHandleW and SEH checks on every painted frame.
+    if (hooked_in[screen] && (screen != 0 || transparent_hooked_in == hooked_in[screen])) return;
+    void* object = open_screen_object(screen_names[screen]);
+    if (!object) return;
     HMODULE client = GetModuleHandleW(L"client.dll");
     if (!client) return;
-    void* object = open_screen_object(screen_names[screen]);
-    if (screen == 0 && object && rtti_class_name(object) == screen_classes[0]) {
+    if (screen == 0 && rtti_class_name(object) == screen_classes[0]) {
         install_transparent_hooks(client, object);
     }
-    if (hooks[screen].original() && hooked_in[screen] == client && hooks[screen].in_place()) return;
-    if (!object || rtti_class_name(object) != screen_classes[screen]) return;
+    if (hooks[screen].original() && hooked_in[screen] == client) return;
+    if (hooks[screen].original() && hooks[screen].in_place()) { hooked_in[screen] = client; return; }
+    if (rtti_class_name(object) != screen_classes[screen]) return;
     void* paint = vtable_slot_of(object, slot_paint);
     if (!in_module(client, paint) || !code_is(paint, paint_code[screen], paint_size[screen])) {
         if (!reported[screen]) {
@@ -571,14 +578,12 @@ int world_loading_progress() {
 int loading_progress() {
     if (split_role() == split_world) return world_loading_progress();
     if (is_loading_fading()) return -1;
-    HMODULE engine = GetModuleHandleW(L"engine.dll");
-    if (!engine) return -1;
-    if (engine != progress_engine_module) {
+    // Cached per engine start (screen_backdrop_engine_restart / init_screen_backdrop clear progress_checked).
+    if (!progress_checked) {
+        HMODULE engine = GetModuleHandleW(L"engine.dll");
+        if (!engine) return -1;
         progress_engine_module = engine;
         progress_engine_client = nullptr;
-        progress_checked = false;
-    }
-    if (!progress_checked) {
         progress_checked = true;
         auto create = reinterpret_cast<CreateInterfaceFn>(GetProcAddress(engine, "CreateInterface"));
         void* ec = create ? create("VEngineClient006", nullptr) : nullptr;
@@ -681,6 +686,17 @@ void on_backdrop_drop() {
 }
 
 void screen_backdrop_engine_restart() {
+    for (HMODULE& h : hooked_in) h = nullptr;
+    for (bool& r : reported) r = false;
+    transparent_hooked_in = nullptr;
+    load_cmd_hooked_in = nullptr;
+    load_cmd_reported = false;
+    pending_load_dialog = nullptr;
+    pending_load_since = 0;
+    committing_load = false;
+    progress_engine_client = nullptr;
+    progress_engine_module = nullptr;
+    progress_checked = false;
     world_loading_watch_wanted = false;
     world_loading_watch_sent = false;
     screen_loading_watch = false;

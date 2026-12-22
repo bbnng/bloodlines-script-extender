@@ -103,7 +103,7 @@ const unsigned char mask_client_lookup[38] = {
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 const unsigned char* find_client_tree() {
     if (client_tree_set) return client_tree;
-    if (!tree) return nullptr; // only with the analyzed build
+    if (!tree || split_role() == split_world) return nullptr; // world process never loads client.dll
     HMODULE client = GetModuleHandleW(L"client.dll");
     if (!client) return nullptr; // not loaded yet: tried again later
     client_tree_set = true;

@@ -193,7 +193,7 @@ const std::vector<PluginManager::Release>& PluginManager::releases() {
         {{"menu labels and styles", unload_or_crash, nullptr, game_state},
          [](PluginManager&, Session& s) { remove_menu_labels(s.owner); }},
         {{"camera view", unload_or_crash, nullptr, game_state},
-         [](PluginManager&, Session& s) { clear_camera_view_of(s.owner); }},
+         [](PluginManager&, Session& s) { clear_camera_view_of(s.owner); clear_camera_shift_of(s.owner); }},
         {{"music over the paused game", unload_or_crash, nullptr, game_state},
          [](PluginManager&, Session& s) { music_while_paused_remove_owner(s.owner); }},
         {{"particle effects and screen overlays", unload_or_crash, nullptr, game_state},
@@ -934,7 +934,8 @@ LoadResult PluginManager::load(const std::wstring& path, DWORD* system_error) {
               menu_set_alignment, subtitle_state, menu_set_model_center_x,
               transition_defer, transition_commit, game_hud_suppressed, chargen_can_accept, menu_input_flags,
               hud_cursor_image, player_name, sign_state, barter_state, barter_action, hud_live_state,
-              fx_prop_highlight, menu_block_key, close_sign, set_inventory_cap, music_while_paused, weapon_ammo};
+              fx_prop_highlight, menu_block_key, close_sign, set_inventory_cap, music_while_paused, weapon_ammo,
+              hud_prepare_image, camera_shift, player_motion, hud_text_arc};
     const BLSE_HostAPI* api = &s->api;
     int accepted = 0;
     bool ok = true;
@@ -3596,6 +3597,24 @@ int BLSE_CALL PluginManager::camera_override_ex(void* ctx, const float* origin, 
     try { return set_camera_view(s->owner, origin, angles, (flags & BLSE_CAMERA_KEEP_MODE) != 0) ? 1 : 0; } catch (...) { return 0; }
 }
 
+int BLSE_CALL PluginManager::camera_shift(void* ctx, const float* move, const float* turn, const float* hands_move, const float* hands_turn) {
+    HostCallScope host_call_("camera_shift");
+    auto* s = session(ctx);
+    if (!s || s->crashed) return 0;
+    try { return set_camera_shift(s->owner, move, turn, hands_move, hands_turn) ? 1 : 0; } catch (...) { return 0; }
+}
+
+int BLSE_CALL PluginManager::player_motion(void* ctx, BLSE_PlayerMotion* motion, size_t size) {
+    HostCallScope host_call_("player_motion");
+    if (!session(ctx) || !motion || size < sizeof(BLSE_PlayerMotion)) return 0;
+    blse::PlayerMotion m{};
+    if (!blse::player_motion(m)) { *motion = BLSE_PlayerMotion{}; return 0; }
+    for (int i = 0; i < 3; ++i) motion->velocity[i] = m.velocity[i];
+    motion->frame_time = m.frame_time;
+    motion->flags = m.flags;
+    return 1;
+}
+
 int BLSE_CALL PluginManager::hide_game_hud(void* ctx, int hide) {
     HostCallScope host_call_("hide_game_hud");
     auto* s = session(ctx);
@@ -4023,6 +4042,12 @@ int BLSE_CALL PluginManager::hud_clip(void* ctx, const char* id, float x, float 
         return s->manager->hud_->set_clip(s->owner, id, x, y, w, h) ? 1 : 0;
     } catch (...) { return 0; }
 }
+int BLSE_CALL PluginManager::hud_text_arc(void* ctx, const char* id, float radius, float angle, float spacing, int flags) {
+    HostCallScope host_call_("hud_text_arc");
+    auto* s = session(ctx);
+    if (!s || !s->manager->hud_ || refuse_world_hud() || (flags & ~BLSE_ARC_INSIDE)) return 0;
+    try { return s->manager->hud_->set_text_arc(s->owner, id, radius, angle, spacing, (flags & BLSE_ARC_INSIDE) != 0) ? 1 : 0; } catch (...) { return 0; }
+}
 int BLSE_CALL PluginManager::hud_corner_radius(void* ctx, const char* id, float radius) {
     HostCallScope host_call_("hud_corner_radius");
     auto* s = session(ctx);
@@ -4080,6 +4105,12 @@ int BLSE_CALL PluginManager::hud_image_size(void* ctx, const char* path, int* w,
     auto* s = session(ctx);
     if (!s || !w || !h || !s->manager->on_thread()) return 0; // main thread: the game's file system and the cache
     try { return hud_image_file_size(path, *w, *h) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hud_prepare_image(void* ctx, const char* path) {
+    HostCallScope host_call_("hud_prepare_image");
+    auto* s = session(ctx);
+    if (!s || !path || !s->manager->on_thread() || refuse_world_hud()) return 0;
+    try { return hud_prepare_image_file(path) ? 1 : 0; } catch (...) { return 0; }
 }
 int BLSE_CALL PluginManager::hud_cursor_pos(void* ctx, float* x, float* y) {
     HostCallScope host_call_("hud_cursor_pos");

@@ -7,6 +7,7 @@
 #include "split_bridge.h"
 #include "split_link.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -237,10 +238,12 @@ bool bind_camera() {
 }
 
 void ensure_camera_sound_split();
+void forget_camera_shifts();
 
 bool init_camera(HMODULE client) {
     input_object = nullptr;
     toggle_fn = nullptr;
+    forget_camera_shifts(); // a new engine: plugins ask again
     camera_module = client;
     camera_thread = GetCurrentThreadId();
     ensure_camera_sound_split();
@@ -715,9 +718,56 @@ void write_view(void* self) {
         if (view_override.angles) std::memcpy(p + view_angles, view_override.a, sizeof(view_override.a));
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
+// ---- small shifts of the game's own view (0.8.1)
+struct OwnedShift { Owner owner; CameraShift shift; };
+std::vector<OwnedShift> shifts;
+CameraShift shift_sum;
+constexpr std::size_t view_origin_2 = 0x54;                                    // SetUpView's second copy of the origin
+constexpr std::size_t view_hands = 0x2B8, hands_size = 44, hands_origin = 8, hands_angles = 0x14; // CViewModelInfo[2]
+constexpr int hands_count = 2;
+struct ViewParts { float origin[3], angles[3], origin_2[3], hands[hands_count][2][3]; };
+bool read_parts(void* self, ViewParts& v) {
+    __try {
+        const auto* p = static_cast<const unsigned char*>(self);
+        std::memcpy(v.origin, p + view_origin, 12);
+        std::memcpy(v.angles, p + view_angles, 12);
+        std::memcpy(v.origin_2, p + view_origin_2, 12);
+        for (int i = 0; i < hands_count; ++i) {
+            std::memcpy(v.hands[i][0], p + view_hands + hands_size * i + hands_origin, 12);
+            std::memcpy(v.hands[i][1], p + view_hands + hands_size * i + hands_angles, 12);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void write_parts(void* self, const ViewParts& v) {
+    __try {
+        auto* p = static_cast<unsigned char*>(self);
+        std::memcpy(p + view_origin, v.origin, 12);
+        std::memcpy(p + view_angles, v.angles, 12);
+        std::memcpy(p + view_origin_2, v.origin_2, 12);
+        for (int i = 0; i < hands_count; ++i) {
+            std::memcpy(p + view_hands + hands_size * i + hands_origin, v.hands[i][0], 12);
+            std::memcpy(p + view_hands + hands_size * i + hands_angles, v.hands[i][1], 12);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
 void __fastcall hook_render(void* self, void* edx, void* rect) {
-    if ((view_override.origin || view_override.angles) && level_running()) write_view(self);
-    reinterpret_cast<RenderFn>(render_hook.original())(self, edx, rect);
+    const auto original = reinterpret_cast<RenderFn>(render_hook.original());
+    if (view_override.origin || view_override.angles) {
+        if (level_running()) write_view(self);
+    } else if (!shifts.empty() && level_running()) {
+        ViewParts own;
+        if (read_parts(self, own)) {
+            ViewParts moved = own;
+            shift_view(shift_sum, moved.origin, moved.angles, moved.hands, hands_count);
+            std::memcpy(moved.origin_2, moved.origin, sizeof(moved.origin_2));
+            write_parts(self, moved);
+            original(self, edx, rect);
+            write_parts(self, own); // whoever looks at it before the next frame's setup finds the game's
+            return;
+        }
+    }
+    original(self, edx, rect);
 }
 HMODULE render_module = nullptr; // the client.dll the render hook was installed in
 bool install_render_hook() {
@@ -736,6 +786,17 @@ bool install_render_hook() {
     return ok;
 }
 bool finite_value(float v) { return v == v && v < 1e7f && v > -1e7f; }
+void sum_shifts() {
+    CameraShift all;
+    for (const OwnedShift& s : shifts)
+        for (int i = 0; i < 3; ++i) {
+            all.move[i] += s.shift.move[i];
+            all.turn[i] += s.shift.turn[i];
+            all.hands_move[i] += s.shift.hands_move[i];
+            all.hands_turn[i] += s.shift.hands_turn[i];
+        }
+    shift_sum = all;
+}
 Owner camera_owner = 0; // who placed the camera
 bool shadow_keep_mode = false;
 bool camera_from_link = false;
@@ -899,7 +960,118 @@ void clear_camera_view_of(Owner owner) {
     if (camera_view_overridden() && camera_owner == owner) clear_camera_view();
 }
 
+// ---- the view moved a little (0.8.1)
+namespace {
+using Matrix = float[3][3]; // columns: forward, left, up
+void to_matrix(const float (&a)[3], Matrix& m) {
+    constexpr float deg = 3.14159265358979f / 180.0f;
+    const float sp = std::sin(a[0] * deg), cp = std::cos(a[0] * deg), sy = std::sin(a[1] * deg), cy = std::cos(a[1] * deg),
+                sr = std::sin(a[2] * deg), cr = std::cos(a[2] * deg);
+    m[0][0] = cp * cy; m[0][1] = sr * sp * cy - cr * sy; m[0][2] = cr * sp * cy + sr * sy;
+    m[1][0] = cp * sy; m[1][1] = sr * sp * sy + cr * cy; m[1][2] = cr * sp * sy - sr * cy;
+    m[2][0] = -sp;     m[2][1] = sr * cp;                m[2][2] = cr * cp;
+}
+void to_angles(const Matrix& m, float (&a)[3]) {
+    constexpr float rad = 180.0f / 3.14159265358979f;
+    const float flat = std::sqrt(m[0][0] * m[0][0] + m[1][0] * m[1][0]);
+    a[0] = std::atan2(-m[2][0], flat) * rad;
+    if (flat > 0.001f) {
+        a[1] = std::atan2(m[1][0], m[0][0]) * rad;
+        a[2] = std::atan2(m[2][1], m[2][2]) * rad;
+    } else { // straight up or down: yaw and roll are the same turn
+        a[1] = std::atan2(-m[0][1], m[1][1]) * rad;
+        a[2] = 0.0f;
+    }
+}
+void multiply(const Matrix& a, const Matrix& b, Matrix& out) {
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+}
+}
+
+void shift_view(const CameraShift& s, float (&origin)[3], float (&angles)[3], float (*hands)[2][3], int count) {
+    Matrix was, now, hands_turn, back;
+    to_matrix(angles, was);
+    const float o[3] = {origin[0], origin[1], origin[2]};
+    for (int i = 0; i < 3; ++i) origin[i] += was[i][0] * s.move[0] - was[i][1] * s.move[1] + was[i][2] * s.move[2];
+    float a[3] = {std::clamp(angles[0] + s.turn[0], -89.9f, 89.9f), angles[1] + s.turn[1], angles[2] + s.turn[2]};
+    if (angles[0] > 89.9f || angles[0] < -89.9f) a[0] = angles[0];
+    to_matrix(a, now);
+    to_matrix(s.hands_turn, hands_turn);
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) back[i][j] = was[j][i];
+    for (int n = 0; n < count; ++n) {
+        float(&at)[3] = hands[n][0];
+        const float d[3] = {at[0] - o[0], at[1] - o[1], at[2] - o[2]};
+        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 128.0f * 128.0f) continue; // not in use: no place near the eye
+        float in_view[3]; // forward, left, up
+        for (int i = 0; i < 3; ++i) in_view[i] = back[i][0] * d[0] + back[i][1] * d[1] + back[i][2] * d[2];
+        in_view[0] += s.hands_move[0];
+        in_view[1] -= s.hands_move[1];
+        in_view[2] += s.hands_move[2];
+        for (int i = 0; i < 3; ++i) at[i] = origin[i] + now[i][0] * in_view[0] + now[i][1] * in_view[1] + now[i][2] * in_view[2];
+        Matrix own, rel, turned, all;
+        to_matrix(hands[n][1], own);
+        multiply(back, own, rel);
+        multiply(hands_turn, rel, turned);
+        multiply(now, turned, all);
+        to_angles(all, hands[n][1]);
+    }
+    for (int i = 0; i < 3; ++i) angles[i] = a[i];
+}
+
+bool set_camera_shift(Owner owner, const float* move, const float* turn, const float* hands_move, const float* hands_turn) {
+    if (split_role() == split_world) return false; // nothing is drawn there
+    if (!camera_module || GetCurrentThreadId() != camera_thread) return false;
+    if (!move && !turn && !hands_move && !hands_turn) { clear_camera_shift_of(owner); return true; }
+    CameraShift s;
+    auto take = [](const float* from, float (&to)[3], float limit) {
+        for (int i = 0; from && i < 3; ++i) {
+            if (!finite_value(from[i])) return false;
+            to[i] = std::clamp(from[i], -limit, limit);
+        }
+        return true;
+    };
+    if (!take(move, s.move, 16.0f) || !take(turn, s.turn, 45.0f) || !take(hands_move, s.hands_move, 16.0f) || !take(hands_turn, s.hands_turn, 45.0f)) return false;
+    if (!level_running() || !install_render_hook()) return false;
+    auto it = std::find_if(shifts.begin(), shifts.end(), [&](const OwnedShift& o) { return o.owner == owner; });
+    if (it == shifts.end()) shifts.push_back({owner, s});
+    else it->shift = s;
+    sum_shifts();
+    return true;
+}
+
+void clear_camera_shift_of(Owner owner) {
+    shifts.erase(std::remove_if(shifts.begin(), shifts.end(), [&](const OwnedShift& o) { return o.owner == owner; }), shifts.end());
+    sum_shifts();
+}
+
+// The client's player (0x104a0d50): the velocity at +0xa8 and the flags at +0x2cc (C_BasePlayer::GetFlags,
+// 0x100a2450) are what the game's own CalcBob (0x1018ffd0) uses; the engine's slot 41 is the frame's time.
+bool player_motion(PlayerMotion& out) {
+    if (split_role() == split_world || !camera_module || GetCurrentThreadId() != camera_thread || !level_running()) return false;
+    auto* base = reinterpret_cast<unsigned char*>(camera_module);
+    __try {
+        static const unsigned char get_flags[7] = {0x8B, 0x81, 0xCC, 0x02, 0x00, 0x00, 0xC3};
+        if (std::memcmp(base + 0xA2450, get_flags, sizeof(get_flags)) != 0) return false; // another client.dll
+        const auto* player = *reinterpret_cast<unsigned char* const*>(base + 0x4A0D50);
+        void* engine = *reinterpret_cast<void**>(base + 0x4A57D4);
+        if (!player || !engine) return false;
+        std::memcpy(out.velocity, player + 0xA8, sizeof(out.velocity));
+        out.flags = *reinterpret_cast<const int*>(player + 0x2CC) & 3; // FL_ONGROUND, FL_DUCKING
+        typedef double(__fastcall * FrameTimeFn)(void*, void*, int);
+        out.frame_time = static_cast<float>(reinterpret_cast<FrameTimeFn>((*static_cast<void***>(engine))[41])(engine, nullptr, 0));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+void forget_camera_shifts() {
+    shifts.clear();
+    sum_shifts();
+}
+
 void camera_level_changed() {
+    forget_camera_shifts();
     view_override.origin = view_override.angles = false;
     camera_owner = 0;
     shadow_keep_mode = false;

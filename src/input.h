@@ -90,6 +90,8 @@ std::vector<std::pair<int, std::string>> input_active_controls();
 bool key_binding(int key, std::string& out);
 // The keys bound to exactly `command` (case-insensitive), in key-number order.
 std::vector<int> keys_bound_to(const char* command);
+// First key bound to `command` (case-insensitive, lowest key number), or -1 if none/unavailable.
+int first_key_bound_to(const char* command);
 // Simulated input: mode 0 releases, 1 presses and holds, 2 taps (press now, release after the next
 // game frame). Runs the key's binding or console input as a real press would; not reported as
 // blse.key_down/key_up and not blocked. Main thread only. False if unavailable.
@@ -104,6 +106,9 @@ bool cursor_mode();
 bool set_cursor_pointer(Owner owner, bool shown);
 // True when the pointer should be drawn (cursor mode is on and some owner did not hide it).
 bool cursor_pointer_shown();
+// True when Windows' native hardware cursor is currently visible (cached across painted frames;
+// refreshed immediately on cursor/UI state changes and every 250 ms as a safety heartbeat).
+bool native_cursor_showing();
 // 0.8: sets (or clears when path is null/empty) a custom native hardware .cur pointer from a game/mod path.
 bool set_cursor_image(Owner owner, const char* path);
 // Parses a .cur file from bytes and creates a native Win32 HCURSOR for the target pixel size (helper for tests too).

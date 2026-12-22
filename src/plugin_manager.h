@@ -493,6 +493,10 @@ private:
     static int BLSE_CALL set_inventory_cap(void*, int);
     static int BLSE_CALL music_while_paused(void*, int);
     static int BLSE_CALL weapon_ammo(void*, const char*, BLSE_WeaponAmmo*);
+    static int BLSE_CALL hud_prepare_image(void*, const char*);
+    static int BLSE_CALL camera_shift(void*, const float*, const float*, const float*, const float*);
+    static int BLSE_CALL player_motion(void*, BLSE_PlayerMotion*, size_t);
+    static int BLSE_CALL hud_text_arc(void*, const char*, float, float, float, int);
     struct NativeClientBone { BLSE_ClientBonesFn callback; void* user; Session* session; };
     static void run_client_bone(void* user, const ClientBones& bones);
     std::vector<std::unique_ptr<NativeClientBone>> client_bones_;

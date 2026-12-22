@@ -85,6 +85,10 @@ inline Object* __cdecl DictGetItemString(Object* d, const char* k) {
     if (d == &modules_dict) { auto it = modules.find(k); return it == modules.end() ? nullptr : it->second; }
     auto& m = as(d)->dict; auto it = m.find(k); return it == m.end() ? nullptr : it->second;
 }
+inline Object* __cdecl DictGetItem(Object* d, Object* k) {
+    if (!k || as(k)->kind != k_str) return nullptr;
+    return DictGetItemString(d, as(k)->s.c_str());
+}
 inline int __cdecl DictDelItemString(Object* d, const char* k) {
     if (d == &modules_dict) return modules.erase(k) ? 0 : -1;
     auto& m = as(d)->dict; auto it = m.find(k);

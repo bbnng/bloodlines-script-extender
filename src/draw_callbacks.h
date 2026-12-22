@@ -79,11 +79,18 @@ struct D3D9SavedState {
     void* block;
     void* targets[4];
     void* depth;
+    bool reused;                 // `block` is BLSE's persistent one (not released on restore)
+    // Vertex streams with an offset: IDirect3DStateBlock9::Capture keeps the offset the block was made
+    // with (both Windows' d3d9 and DXVK), so a reused block does not put it back by itself.
+    void* streams[16];
+    unsigned stream_offsets[16];
+    unsigned stream_strides[16];
 };
 bool d3d9_save_state(void* device, D3D9SavedState& saved);
 void d3d9_restore_state(void* device, D3D9SavedState& saved);
 // Lightweight save/restore for BLSE's own HUD pass, which never changes render targets or depth
-// stencil: saves/restores only the D3DSBT_ALL state block, avoiding per-frame SetRenderTarget flushes.
+// stencil: a reused block of just the states hud_d3d9.cpp sets (create_minimal_hud_sb), without
+// per-frame SetRenderTarget flushes; a fresh D3DSBT_ALL block if that is unavailable.
 bool d3d9_save_hud_state(void* device, D3D9SavedState& saved);
 void d3d9_restore_hud_state(void* device, D3D9SavedState& saved);
 void set_internal_device_release(void (*fn)());

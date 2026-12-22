@@ -85,12 +85,29 @@ typedef void(__fastcall* PanelSetVisibleFn)(void*, void*, int);
 typedef char(__fastcall* PanelVisibleFn)(void*, void*);
 
 HMODULE hud_module = nullptr;      // the client.dll the manager was looked for in
+std::uintptr_t hud_module_end = 0; // cached PE image end of hud_module (avoids per-frame PE header parse)
 void** manager_global = nullptr;
 bool manager_failed = false;       // a fault while walking the list (until client.dll changes)
 void* parts_off[max_remembered];   // the parts BLSE switched off
 int parts_off_count = 0;
 void* panels_hidden[max_remembered];
 int panels_hidden_count = 0;
+
+// Cached CHudManager part panel pointers keyed by (manager instance, part_flag), cleared on
+// level shutdown, engine restart, or whenever *manager_global changes.
+constexpr int part_panel_cache_cap = 8;
+struct CachedPartPanel {
+    int flag;
+    void* panel;
+};
+void* cached_panel_manager = nullptr;
+CachedPartPanel part_panel_cache[part_panel_cache_cap] = {};
+int part_panel_cache_count = 0;
+
+void clear_part_panel_cache() {
+    cached_panel_manager = nullptr;
+    part_panel_cache_count = 0;
+}
 
 // cl_drawhud / hidehud before the first request
 struct SavedCvar { const char* name; std::string saved; bool changed; };
@@ -106,11 +123,19 @@ std::uintptr_t image_end(HMODULE m) {
         return reinterpret_cast<std::uintptr_t>(base) + nt->OptionalHeader.SizeOfImage;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
-bool in_module_of(HMODULE m, const void* p, std::size_t n) {
-    const auto at = reinterpret_cast<std::uintptr_t>(p), lo = reinterpret_cast<std::uintptr_t>(m), hi = image_end(m);
-    return m && at >= lo && at < hi && n <= hi - at;
+bool in_range(std::uintptr_t lo, std::uintptr_t hi, const void* p, std::size_t n) {
+    const auto at = reinterpret_cast<std::uintptr_t>(p);
+    return lo != 0 && hi > lo && at >= lo && at < hi && n <= hi - at;
 }
-bool in_module(const void* p, std::size_t n) { return in_module_of(hud_module, p, n); }
+bool in_module_of(HMODULE m, const void* p, std::size_t n) {
+    if (!m) return false;
+    const auto lo = reinterpret_cast<std::uintptr_t>(m);
+    const auto hi = (m == hud_module && hud_module_end) ? hud_module_end : image_end(m);
+    return in_range(lo, hi, p, n);
+}
+bool in_module(const void* p, std::size_t n) {
+    return in_range(reinterpret_cast<std::uintptr_t>(hud_module), hud_module_end, p, n);
+}
 int hex_digit(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
@@ -299,28 +324,31 @@ constexpr std::size_t client_mode_global_at = 30;
 constexpr int slot_cinematic_bars_height = 52; // +0xD0
 
 HMODULE suppress_module = nullptr;
+std::uintptr_t suppress_module_end = 0;
 void** local_player_global = nullptr;
 void** client_mode_global = nullptr;
 
 void ensure_suppress_globals(HMODULE client) {
     if (!client || client == suppress_module) return;
     suppress_module = client;
+    suppress_module_end = image_end(client);
     local_player_global = nullptr;
     client_mode_global = nullptr;
     if (const unsigned char* hit = find_code(client, hud_cutscene_pattern)) {
         void** lp = nullptr;
         std::memcpy(&lp, hit + local_player_global_at, 4);
-        if (in_module_of(client, lp, 4)) local_player_global = lp;
+        if (in_range(reinterpret_cast<std::uintptr_t>(client), suppress_module_end, lp, 4)) local_player_global = lp;
     }
     if (const unsigned char* hit = find_code(client, cinematic_bars_pattern)) {
         void** cm = nullptr;
         std::memcpy(&cm, hit + client_mode_global_at, 4);
-        if (in_module_of(client, cm, 4)) client_mode_global = cm;
+        if (in_range(reinterpret_cast<std::uintptr_t>(client), suppress_module_end, cm, 4)) client_mode_global = cm;
     }
 }
 
-int probe_hud_suppressed_raw(HMODULE client) {
+int probe_hud_suppressed_raw(HMODULE client, std::uintptr_t client_end) {
     int mask = 0;
+    const auto lo = reinterpret_cast<std::uintptr_t>(client);
     __try {
         if (local_player_global) {
             auto* player = static_cast<const unsigned char*>(*local_player_global);
@@ -335,8 +363,8 @@ int probe_hud_suppressed_raw(HMODULE client) {
             void* cm = *client_mode_global;
             if (cm) {
                 void** vt = *static_cast<void***>(cm);
-                if (vt && in_module_of(client, vt, (slot_cinematic_bars_height + 1) * sizeof(void*)) &&
-                    in_module_of(client, vt[slot_cinematic_bars_height], 1)) {
+                if (vt && in_range(lo, client_end, vt, (slot_cinematic_bars_height + 1) * sizeof(void*)) &&
+                    in_range(lo, client_end, vt[slot_cinematic_bars_height], 1)) {
                     typedef float(__fastcall* GetBarsFn)(void*, void*);
                     const float bars = reinterpret_cast<GetBarsFn>(vt[slot_cinematic_bars_height])(cm, nullptr);
                     if (bars > 0.001f) mask |= 4;
@@ -349,10 +377,17 @@ int probe_hud_suppressed_raw(HMODULE client) {
     return mask;
 }
 
+bool crosshair_ready = false;
 void set_crosshair_hidden(bool hidden) {
     hide_crosshair_now = hidden;
-    if (hidden) {
-        if (HMODULE client = GetModuleHandleW(L"client.dll")) ensure_crosshair_hooks(client);
+    if (hidden && !crosshair_ready) {
+        HMODULE client = crosshair_module ? crosshair_module : GetModuleHandleW(L"client.dll");
+        if (client) {
+            ensure_crosshair_hooks(client);
+            // in_place, not original(): that stays set when the hook is taken off for a new client.dll
+            crosshair_ready = (tp_hook_site != nullptr || tp_target_missing) &&
+                              (sprite_crosshair_hook.in_place() || sprite_crosshair_missing);
+        }
     }
 }
 
@@ -432,21 +467,29 @@ void ensure_use_icon_hook(HMODULE client) {
     }
 }
 
+bool use_icon_ready = false;
 void set_use_icon_filter(int parts) {
     hide_use_icon_mask = parts & (hud_part_use_loot | hud_part_use_talk | hud_part_use_grab);
-    if (hide_use_icon_mask != 0) {
-        if (HMODULE client = GetModuleHandleW(L"client.dll")) ensure_use_icon_hook(client);
+    if (hide_use_icon_mask != 0 && !use_icon_ready) {
+        HMODULE client = use_icon_module ? use_icon_module : GetModuleHandleW(L"client.dll");
+        if (client) {
+            ensure_use_icon_hook(client);
+            use_icon_ready = use_icon_paint_hook.in_place();
+        }
     }
 }
 
 bool find_manager() {
+    // Cached per engine start (game_hud_engine_restart clears hud_module).
+    if (hud_module) return manager_global != nullptr && !manager_failed;
     HMODULE client = GetModuleHandleW(L"client.dll");
     if (!client) return false;
-    if (client == hud_module) return manager_global != nullptr && !manager_failed;
     hud_module = client; // a new client.dll (engine restart): what was remembered is gone
+    hud_module_end = image_end(client);
     manager_global = nullptr;
     manager_failed = false;
     parts_off_count = panels_hidden_count = 0;
+    clear_part_panel_cache();
     const unsigned char* call = find_code(client, manager_pattern);
     const unsigned char* getter = nullptr;
     if (call) {
@@ -628,6 +671,7 @@ void on_hud_hide_drop() {
 }
 
 void on_level_end(const char*, const void*, std::size_t, void*) {
+    clear_part_panel_cache();
     if (!requests.active() && !applied && !remote_hidden) return;
     const bool was = requests.active();
     requests.clear();
@@ -640,13 +684,35 @@ void on_level_end(const char*, const void*, std::size_t, void*) {
 }
 }
 
+void game_hud_engine_restart() {
+    hud_module = nullptr;
+    hud_module_end = 0;
+    manager_global = nullptr;
+    manager_failed = false;
+    parts_off_count = panels_hidden_count = 0;
+    clear_part_panel_cache();
+    suppress_module = nullptr;
+    suppress_module_end = 0;
+    local_player_global = nullptr;
+    client_mode_global = nullptr;
+    crosshair_module = nullptr;
+    tp_hook_site = nullptr;
+    orig_tp_target_draw = nullptr;
+    tp_target_destroy = nullptr;
+    tp_target_missing = sprite_crosshair_missing = false;
+    sprite_crosshair_global = nullptr;
+    crosshair_ready = false;
+    use_icon_module = nullptr;
+    use_icon_ready = false;
+}
+
 void init_game_hud(MessageBus& bus, DWORD thread, void (*log)(const char*)) {
     main_thread = thread;
     log_fn = log;
     requests.clear();
     remote_hidden = remote_full = false;
     remote_parts = 0;
-    tp_target_missing = sprite_crosshair_missing = false; // client.dll may be another copy now
+    game_hud_engine_restart(); // client.dll may be another copy now
     if (applied || applied_parts || cvars_applied) {
         try { apply(); } catch (...) {}
     }
@@ -682,12 +748,14 @@ bool game_hud_hidden_by(Owner owner) { return requests.of(owner); }
 int game_hud_suppressed() {
     if (split_role() == split_world) return 0;
     int mask = 0;
-    if (HMODULE client = GetModuleHandleW(L"client.dll")) {
-        ensure_suppress_globals(client);
-        mask |= probe_hud_suppressed_raw(client);
+    HMODULE client = suppress_module;
+    if (!client) {
+        client = GetModuleHandleW(L"client.dll");
+        if (client) ensure_suppress_globals(client);
     }
-    CvarInfo info;
-    if (cvar_get("v_hidevgui", info) && info.number != 0.0) mask |= 8;
+    if (client) mask |= probe_hud_suppressed_raw(client, suppress_module_end);
+    float hidevgui = 0.0f;
+    if (cvar_get_float("v_hidevgui", hidevgui) && hidevgui != 0.0f) mask |= 8;
     return mask;
 }
 
@@ -697,6 +765,14 @@ void* game_hud_find_part_panel(int part_flag) {
     __try {
         auto* manager = static_cast<unsigned char*>(*manager_global);
         if (!manager) return nullptr;
+        if (manager == cached_panel_manager) {
+            for (int i = 0; i < part_panel_cache_count; ++i) {
+                if (part_panel_cache[i].flag == part_flag) return part_panel_cache[i].panel;
+            }
+        } else {
+            cached_panel_manager = manager;
+            part_panel_cache_count = 0;
+        }
         void** node = *reinterpret_cast<void***>(manager + list_offset);
         for (int n = 0; node && n < 128; ++n) {
             void* part = node[0];
@@ -705,7 +781,11 @@ void* game_hud_find_part_panel(int part_flag) {
             void** vtable = *static_cast<void***>(part);
             const int flag = reinterpret_cast<PartFlagsFn>(vtable[4])(part, nullptr);
             if (flag == part_flag) {
-                return static_cast<unsigned char*>(part) - part_panel;
+                void* panel = static_cast<unsigned char*>(part) - part_panel;
+                if (part_panel_cache_count < part_panel_cache_cap) {
+                    part_panel_cache[part_panel_cache_count++] = {part_flag, panel};
+                }
+                return panel;
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {

@@ -14,6 +14,8 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <atomic>
+#include <memory>
 #include <vector>
 
 #pragma comment(lib, "gdi32.lib")
@@ -34,7 +36,7 @@ constexpr int kMaxTextBitmapH = 256;
 constexpr std::size_t kMaxCachedFonts = 64;
 constexpr std::size_t kMaxAdvances = 65536;
 constexpr std::size_t kMaxSprites = 64;
-constexpr std::size_t kMaxSpriteBytes = 96u * 1024u * 1024u;
+constexpr std::size_t kMaxSpriteBytes = 128u * 1024u * 1024u;
 constexpr std::size_t kMaxImageFileBytes = 32u * 1024u * 1024u;
 constexpr int kMaxImageSide = 4096;
 
@@ -394,9 +396,9 @@ void HudGlyphAtlas::set_backend(HudGlyphAtlasBackend* backend) {
     backend_ = backend;
 }
 
-int HudGlyphAtlas::font(const std::string& face, int size, int weight, bool italic) {
+int HudGlyphAtlas::font(const std::string& face, int size, int weight, bool italic, bool framed) {
     if (size < 1 || size > 256 || weight < 1 || weight > 1000 || face.size() > 63) return 0;
-    auto same = [&](const Font& f) { return f.size == size && f.weight == weight && f.italic == italic && face_equals_norm(face, f.face); };
+    auto same = [&](const Font& f) { return f.size == size && f.weight == weight && f.italic == italic && f.framed == framed && face_equals_norm(face, f.face); };
     if (last_font_ > 0 && last_font_ <= static_cast<int>(fonts_.size()) && same(fonts_[static_cast<std::size_t>(last_font_ - 1)]))
         return last_font_;
     for (std::size_t i = 0; i < fonts_.size(); ++i)
@@ -415,6 +417,7 @@ int HudGlyphAtlas::font(const std::string& face, int size, int weight, bool ital
     f.size = size;
     f.weight = weight;
     f.italic = italic;
+    f.framed = framed;
     f.height2 = static_cast<int>(tm.tmHeight);
     f.line_h = (f.height2 + 1) / kTextScale;
     f.hfont = hf;
@@ -517,6 +520,15 @@ bool HudGlyphAtlas::rasterize(Font& f, std::uint32_t cp, int phase, HudGlyph& g,
     for (int j = 0; j < g.h; ++j)
         std::memcpy(alpha.data() + static_cast<std::size_t>(j) * g.w, scratch_.data() + static_cast<std::size_t>(by0 + j) * w1 + bx0,
                     static_cast<std::size_t>(g.w));
+    if (f.framed) {
+        const int w = g.w + 2, h = g.h + 2;
+        std::vector<std::uint8_t> framed(static_cast<std::size_t>(w) * h, 0);
+        for (int j = 0; j < g.h; ++j)
+            std::memcpy(framed.data() + static_cast<std::size_t>(j + 1) * w + 1, alpha.data() + static_cast<std::size_t>(j) * g.w, static_cast<std::size_t>(g.w));
+        alpha.swap(framed);
+        g.w = w; g.h = h;
+        --g.ox; --g.oy;
+    }
     return true;
 }
 
@@ -811,6 +823,10 @@ void safe_release(IUnknown* p) {
 HudD3D9Pass* g_active_pass = nullptr;
 void* g_cached_device = nullptr;
 IDirect3DStateBlock9* g_hud_state_block = nullptr;
+IDirect3DVertexBuffer9* g_dyn_vb = nullptr;
+std::size_t g_dyn_vb_verts = 0;
+std::size_t g_dyn_vb_pos = 0;
+bool g_dyn_vb_failed = false;
 bool g_device_pow2 = false;
 std::size_t g_max_batch_tris = 4000;
 std::uint32_t g_frame = 0;
@@ -938,6 +954,90 @@ void make_sprite_room(std::size_t bytes) {
     if (evicted) ++g_sprite_gen;
 }
 
+// ---- images prepared on another thread (hud_prepare_image): decoding a picture takes from one to
+// dozens of milliseconds, which otherwise falls into the first frame that shows it.
+constexpr std::size_t kMaxPreparedBytes = kMaxSpriteBytes; // decoded and not yet made into textures
+constexpr std::size_t kMaxPrepared = 64;
+std::atomic<std::size_t> g_prepared_bytes{0};
+struct PreparedImage {
+    std::string key, data;
+    int w = 0, h = 0;
+    std::vector<std::vector<std::uint32_t>> levels; // the image and its mip levels; empty: could not be prepared
+    std::size_t bytes = 0;
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    PreparedImage() = default;
+    PreparedImage(const PreparedImage&) = delete;
+    PreparedImage& operator=(const PreparedImage&) = delete;
+    ~PreparedImage() {
+        g_prepared_bytes -= bytes;
+        if (done) CloseHandle(done);
+    }
+};
+std::vector<std::shared_ptr<PreparedImage>> g_prepared; // main thread
+
+void prepare_levels(PreparedImage& p) {
+    std::vector<std::uint32_t> pixels;
+    int w = 0, h = 0;
+    if (!hud_decode_image(reinterpret_cast<const unsigned char*>(p.data.data()), p.data.size(), w, h, pixels)) return;
+    std::size_t bytes = 0;
+    for (int lw = w, lh = h;; lw = std::max(1, lw / 2), lh = std::max(1, lh / 2)) {
+        bytes += static_cast<std::size_t>(lw) * lh * 4;
+        if (lw == 1 && lh == 1) break;
+    }
+    if (g_prepared_bytes.fetch_add(bytes) + bytes > kMaxPreparedBytes) { g_prepared_bytes -= bytes; return; }
+    p.bytes = bytes;
+    std::vector<std::vector<std::uint32_t>> levels;
+    levels.push_back(std::move(pixels));
+    for (int lw = w, lh = h; lw > 1 || lh > 1;) {
+        std::vector<std::uint32_t> next;
+        int nw = 0, nh = 0;
+        hud_mip_down(levels.back(), lw, lh, next, nw, nh);
+        levels.push_back(std::move(next));
+        lw = nw;
+        lh = nh;
+    }
+    p.w = w;
+    p.h = h;
+    p.levels = std::move(levels);
+}
+void CALLBACK prepare_on_worker(PTP_CALLBACK_INSTANCE, void* context) {
+    const std::unique_ptr<std::shared_ptr<PreparedImage>> image(static_cast<std::shared_ptr<PreparedImage>*>(context));
+    PreparedImage& p = **image;
+    try { prepare_levels(p); } catch (...) { p.levels.clear(); }
+    std::string().swap(p.data);
+    SetEvent(p.done);
+}
+
+// The prepared image for `key`, taken out of the list (waits for one still being decoded), or null.
+std::shared_ptr<PreparedImage> take_prepared(const std::string& key) {
+    for (auto it = g_prepared.begin(); it != g_prepared.end(); ++it) {
+        if ((*it)->key != key) continue;
+        const std::shared_ptr<PreparedImage> p = *it;
+        g_prepared.erase(it);
+        WaitForSingleObject(p->done, INFINITE);
+        return p->levels.empty() ? nullptr : p;
+    }
+    return nullptr;
+}
+
+SpriteTex load_sprite(IDirect3DDevice9* d, const std::string& path, const std::string& key);
+
+// One prepared image becomes a texture (once per drawn frame, so that no frame gets them all).
+void adopt_prepared(IDirect3DDevice9* d) {
+    for (std::size_t i = 0; i < g_prepared.size(); ++i) {
+        if (WaitForSingleObject(g_prepared[i]->done, 0) != WAIT_OBJECT_0) continue;
+        const std::string key = g_prepared[i]->key;
+        if (g_prepared[i]->levels.empty()) { // left to the first draw
+            g_prepared.erase(g_prepared.begin() + static_cast<std::ptrdiff_t>(i));
+            return;
+        }
+        SpriteTex s = load_sprite(d, key, key);
+        if (s.tex) s.tex->PreLoad();
+        g_sprites.push_back(std::move(s));
+        return;
+    }
+}
+
 const SpriteTex* sprite_texture(IDirect3DDevice9* d, HudElement& e) {
     if (e.cached_sprite_gen == g_sprite_gen && e.cached_sprite_idx < g_sprites.size()) {
         SpriteTex& s = g_sprites[e.cached_sprite_idx];
@@ -952,18 +1052,32 @@ const SpriteTex* sprite_texture(IDirect3DDevice9* d, HudElement& e) {
         e.cached_sprite_gen = g_sprite_gen;
         return g_sprites[i].failed ? nullptr : &g_sprites[i];
     }
-    const std::string key = path_key(path);
-    std::string data;
+    g_sprites.push_back(load_sprite(d, path, path_key(path)));
+    e.cached_sprite_idx = g_sprites.size() - 1;
+    e.cached_sprite_gen = g_sprite_gen;
+    return g_sprites.back().failed ? nullptr : &g_sprites.back();
+}
+
+SpriteTex load_sprite(IDirect3DDevice9* d, const std::string& path, const std::string& key) {
     int w = 0, h = 0;
     std::vector<std::uint32_t> pixels;
-    const bool read = read_game_file(path.c_str(), data, kMaxImageFileBytes);
-    const bool decoded = read && hud_decode_image(reinterpret_cast<const unsigned char*>(data.data()), data.size(), w, h, pixels);
-    std::string().swap(data);
+    bool read = true, decoded = true;
+    const std::shared_ptr<PreparedImage> prepared = take_prepared(key);
+    if (prepared) {
+        w = prepared->w;
+        h = prepared->h;
+        pixels.swap(prepared->levels[0]);
+    } else {
+        std::string data;
+        read = read_game_file(path.c_str(), data, kMaxImageFileBytes);
+        decoded = read && hud_decode_image(reinterpret_cast<const unsigned char*>(data.data()), data.size(), w, h, pixels);
+    }
     SpriteTex s;
     s.key = key;
     s.last_used = g_frame;
     if (decoded) {
         const int tw = g_device_pow2 ? next_pow2(w) : w, th = g_device_pow2 ? next_pow2(h) : h;
+        const bool ready_levels = prepared && tw == w && th == h; // not padded: the prepared mip levels fit
         if (tw != w || th != h) { // padded to power-of-two; duplicate edge texels by 1 px so linear filtering does not bleed transparent black
             std::vector<std::uint32_t> padded(static_cast<std::size_t>(tw) * th, 0u);
             for (int j = 0; j < h; ++j) {
@@ -1014,8 +1128,9 @@ const SpriteTex* sprite_texture(IDirect3DDevice9* d, HudElement& e) {
                                 pixels.data() + static_cast<std::size_t>(j) * lw, static_cast<std::size_t>(lw) * sizeof(std::uint32_t));
                 tex->UnlockRect(static_cast<UINT>(l));
                 if (l + 1 < levels) {
-                    int nw = 0, nh = 0;
-                    hud_mip_down(pixels, lw, lh, next, nw, nh);
+                    int nw = std::max(1, lw / 2), nh = std::max(1, lh / 2);
+                    if (ready_levels && static_cast<std::size_t>(l) + 1 < prepared->levels.size()) next.swap(prepared->levels[static_cast<std::size_t>(l) + 1]);
+                    else hud_mip_down(pixels, lw, lh, next, nw, nh);
                     pixels.swap(next);
                     lw = nw;
                     lh = nh;
@@ -1040,10 +1155,7 @@ const SpriteTex* sprite_texture(IDirect3DDevice9* d, HudElement& e) {
                                      : "could not be made into a texture");
         make_sprite_room(0);
     }
-    g_sprites.push_back(std::move(s));
-    e.cached_sprite_idx = g_sprites.size() - 1;
-    e.cached_sprite_gen = g_sprite_gen;
-    return g_sprites.back().failed ? nullptr : &g_sprites.back();
+    return s;
 }
 
 // ---- the cursor
@@ -1061,6 +1173,7 @@ void release_d3d9_textures() {
         flush_active_pass();
         g_active_pass->texture = nullptr;
         g_active_pass->device_texture = nullptr;
+        g_active_pass->vb_bound = false;
         g_active_pass->texture_is_page = false;
     }
     hud_glyph_atlas().drop_pages();
@@ -1075,6 +1188,11 @@ void release_d3d9_textures() {
     g_cursor_tex.scale_key = 0;
     safe_release(g_hud_state_block);
     g_hud_state_block = nullptr;
+    safe_release(g_dyn_vb);
+    g_dyn_vb = nullptr;
+    g_dyn_vb_verts = 0;
+    g_dyn_vb_pos = 0;
+    g_dyn_vb_failed = false;
     g_cached_device = nullptr;
 }
 
@@ -1327,10 +1445,49 @@ void flush_stream(HudD3D9Pass& pass) {
         apply_sampler(d, pass.sampler);
         pass.device_sampler = pass.sampler;
     }
+    const std::size_t total = pass.stream.size();
     const std::size_t batch = 3 * g_max_batch_tris;
-    for (std::size_t i = 0; i < pass.stream.size(); i += batch) {
-        const std::size_t n = std::min(batch, pass.stream.size() - i);
+    constexpr std::size_t kDynVbVerts = 65536;
+    if (!g_dyn_vb && !g_dyn_vb_failed) {
+        if (SUCCEEDED(d->CreateVertexBuffer(static_cast<UINT>(kDynVbVerts * sizeof(TexVertex)),
+                                            D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, kFvfTex,
+                                            D3DPOOL_DEFAULT, &g_dyn_vb, nullptr)) && g_dyn_vb) {
+            g_dyn_vb_verts = kDynVbVerts;
+            g_dyn_vb_pos = 0;
+        } else {
+            g_dyn_vb = nullptr;
+            g_dyn_vb_failed = true;
+        }
+    }
+    std::size_t i = 0;
+    if (g_dyn_vb && g_dyn_vb_verts >= batch) {
+        if (!pass.vb_bound) {
+            d->SetStreamSource(0, g_dyn_vb, 0, sizeof(TexVertex));
+            pass.vb_bound = true;
+        }
+        for (; i < total; i += batch) {
+            const std::size_t n = std::min(batch, total - i);
+            DWORD lock_flags = D3DLOCK_NOOVERWRITE;
+            if (g_dyn_vb_pos + n > g_dyn_vb_verts) {
+                g_dyn_vb_pos = 0;
+                lock_flags = D3DLOCK_DISCARD;
+            }
+            void* dst = nullptr;
+            if (FAILED(g_dyn_vb->Lock(static_cast<UINT>(g_dyn_vb_pos * sizeof(TexVertex)),
+                                      static_cast<UINT>(n * sizeof(TexVertex)), &dst, lock_flags)) || !dst) {
+                break;
+            }
+            std::memcpy(dst, pass.stream.data() + i, n * sizeof(TexVertex));
+            g_dyn_vb->Unlock();
+            d->DrawPrimitive(D3DPT_TRIANGLELIST, static_cast<UINT>(g_dyn_vb_pos), static_cast<UINT>(n / 3));
+            g_dyn_vb_pos += n;
+            ++pass.draw_calls;
+        }
+    }
+    for (; i < total; i += batch) {
+        const std::size_t n = std::min(batch, total - i);
         d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(n / 3), pass.stream.data() + i, sizeof(TexVertex));
+        pass.vb_bound = false;
         ++pass.draw_calls;
     }
     pass.stream.clear();
@@ -1366,6 +1523,7 @@ void commit_shapes(HudD3D9Pass& pass) {
         for (std::size_t i = 0; i < pass.verts.size(); i += batch) {
             const std::size_t n = std::min(batch, pass.verts.size() - i);
             d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(n / 3), pass.verts.data() + i, sizeof(HudD3D9ColorVertex));
+            pass.vb_bound = false;
             ++pass.draw_calls;
         }
         pass.verts.clear();
@@ -1487,6 +1645,85 @@ void draw_glyph_run(HudD3D9Pass& pass, int font, const wchar_t* text, int start,
         }
         pen2 += g->adv2;
     }
+}
+
+// Text turned round its centre or laid along a circle: every letter is a quad of its own, taken from the font at
+// twice the size and drawn at half of it, which keeps turned letters sharp. No underline or strikeout.
+bool draw_turned_text_d3d9(HudD3D9Pass& pass, HudElement& e, int line_h, int advance, D3DCOLOR tint) {
+    HudGlyphAtlas& atlas = hud_glyph_atlas();
+    const int weight = e.font_face.empty() ? 700 : e.font_weight;
+    const int font = atlas.font(e.font_face, std::min(256, e.size * 2), weight, (e.font_flags & hud_font_italic) != 0, true);
+    if (!font) return true;
+    const float k = static_cast<float>(line_h) / static_cast<float>(std::max(1, atlas.line_height(font))); // about a half
+    const float half_h = static_cast<float>(atlas.line_height(font)) * 0.5f;
+    constexpr float rad = 3.14159265358979f / 180.0f;
+    const bool arc = e.arc_radius > 0.0f;
+    const float cx = e.x * static_cast<float>(pass.wide), cy = e.y * static_cast<float>(pass.tall);
+    const float inv = 1.0f / static_cast<float>(atlas.page_size());
+    const int length = static_cast<int>(e.text.size());
+    // One letter: its middle at (mx, my), turned by (c, s); (lx, ly) the pen from that middle, in the large font's pixels.
+    auto letter = [&](std::uint32_t cp, float mx, float my, float c, float s, float lx, float ly) {
+        const HudGlyph* g = atlas.glyph(font, cp, 0);
+        if (!g || g->w <= 0 || g->page < 0) return;
+        IDirect3DTexture9* page = g_atlas_backend.texture(g->page);
+        if (!page) return;
+        if (pass.texture != page || pass.sampler != 1) bind_texture(pass, page, 1, true);
+        const float x0 = (lx + static_cast<float>(g->ox)) * k, y0 = (ly + static_cast<float>(g->oy)) * k;
+        const float x1 = x0 + static_cast<float>(g->w) * k, y1 = y0 + static_cast<float>(g->h) * k;
+        const float u0 = static_cast<float>(g->x) * inv, v0 = static_cast<float>(g->y) * inv;
+        const float u1 = static_cast<float>(g->x + g->w) * inv, v1 = static_cast<float>(g->y + g->h) * inv;
+        auto at = [&](float x, float y, float u, float v) { return TexVertex{mx + x * c - y * s - 0.5f, my + x * s + y * c - 0.5f, 0.0f, 1.0f, tint, u, v}; };
+        const TexVertex q[4] = {at(x0, y0, u0, v0), at(x1, y0, u1, v0), at(x1, y1, u1, v1), at(x0, y1, u0, v1)};
+        const std::size_t base = pass.stream.size();
+        pass.stream.resize(base + 6);
+        TexVertex* o = pass.stream.data() + base;
+        o[0] = q[0]; o[1] = q[1]; o[2] = q[2]; o[3] = q[0]; o[4] = q[2]; o[5] = q[3];
+    };
+    commit_shapes(pass);
+    if (arc) {
+        const float r = std::max(1.0f, e.arc_radius * static_cast<float>(pass.tall));
+        const float width = static_cast<float>(e.text_wide), reach = r + static_cast<float>(line_h) + static_cast<float>(e.size);
+        if (!sync_scissor_for_bounds(pass, cx - reach, cy - reach, cx + reach, cy + reach)) return true;
+        float from = 0, span = 0;
+        hud_arc_span(e, width, r, from, span);
+        const float gap = e.arc_spacing * static_cast<float>(e.size);
+        float pen = 0.0f;
+        for (int i = 0; i < length && e.text[static_cast<std::size_t>(i)] != L'\n';) {
+            int units = 1;
+            const std::uint32_t cp = code_point(e.text.c_str(), length, i, units);
+            i += units;
+            if (cp < 32) continue;
+            const float adv = static_cast<float>(atlas.advance2(font, cp)) * 0.5f; // the large font's pixels
+            const float deg = (pen + adv * k * 0.5f) / r / rad;
+            const float a = (e.arc_inside ? from + span - deg : from + deg) * rad;
+            const float turn = e.arc_inside ? a + 3.14159265358979f : a;
+            letter(cp, cx + r * std::sin(a), cy - r * std::cos(a), std::cos(turn), std::sin(turn), -adv * 0.5f, -half_h);
+            pen += adv * k + gap;
+        }
+        return true;
+    }
+    const float w = static_cast<float>(e.text_wide), h = static_cast<float>(e.text_tall);
+    const float mx = cx + (e.align == HudAlign::center ? 0.0f : e.align == HudAlign::right ? -w * 0.5f : w * 0.5f);
+    const float my = cy + (e.valign == HudVAlign::middle ? 0.0f : e.valign == HudVAlign::bottom ? -h * 0.5f : h * 0.5f);
+    const float reach = std::sqrt(w * w + h * h) * 0.5f + static_cast<float>(e.size);
+    if (!sync_scissor_for_bounds(pass, mx - reach, my - reach, mx + reach, my + reach)) return true;
+    const float c = std::cos(e.angle * rad), s = std::sin(e.angle * rad);
+    for (std::size_t n = 0; n < e.layout_lines.size(); ++n) {
+        const HudTextLine& l = e.layout_lines[n];
+        float lw = 0.0f; // in the large font's pixels
+        for (int i = l.start; i < l.end;) { int units = 1; const std::uint32_t cp = code_point(e.text.c_str(), l.end, i, units); i += units; if (cp >= 32) lw += static_cast<float>(atlas.advance2(font, cp)) * 0.5f; }
+        float x = e.align == HudAlign::center ? -lw * 0.5f : e.align == HudAlign::right ? w * 0.5f / k - lw : -w * 0.5f / k;
+        const float y = (-h * 0.5f + static_cast<float>(static_cast<int>(n) * advance)) / k;
+        for (int i = l.start; i < l.end;) {
+            int units = 1;
+            const std::uint32_t cp = code_point(e.text.c_str(), l.end, i, units);
+            i += units;
+            if (cp < 32) continue;
+            letter(cp, mx, my, c, s, x, y);
+            x += static_cast<float>(atlas.advance2(font, cp)) * 0.5f;
+        }
+    }
+    return true;
 }
 
 int element_font(HudElement& e) {
@@ -1724,8 +1961,20 @@ bool ensure_text_layout(HudElement& e, int wide, int& font_out, int& line_h_out,
     const int count = static_cast<int>(e.layout_lines.size());
     const int line_h = atlas.line_height(font);
     const int advance = hud_line_advance(line_h, e.line_spacing);
-    const int block_w = (e.layout_widest + 1) / kTextScale;
-    const int block_h = count > 0 ? line_h + (count - 1) * advance : 0;
+    int block_w = (e.layout_widest + 1) / kTextScale;
+    int block_h = count > 0 ? line_h + (count - 1) * advance : 0;
+    if (e.arc_radius > 0.0f && count > 0) { // along a circle: the first line, with its extra room
+        const std::size_t end = std::min(e.text.find(L'\n'), e.text.size());
+        float w = 0.0f;
+        for (int i = 0, letters = 0; i < static_cast<int>(end);) {
+            int units = 1;
+            const std::uint32_t cp = code_point(e.text.c_str(), static_cast<int>(end), i, units);
+            i += units;
+            if (cp >= 32) w += static_cast<float>(atlas.advance2(font, cp)) / kTextScale + (letters++ ? e.arc_spacing * static_cast<float>(e.size) : 0.0f);
+        }
+        block_w = std::max(1, static_cast<int>(w + 0.5f));
+        block_h = line_h;
+    }
     if (e.text_wide != block_w || e.text_tall != block_h) {
         e.text_wide = block_w;
         e.text_tall = block_h;
@@ -1744,6 +1993,7 @@ bool draw_text_d3d9(HudD3D9Pass& pass, HudElement& e, int opacity) {
     if (e.text.empty()) return true;
     const D3DCOLOR tint = hud_d3d9_color(e.color, opacity);
     if ((tint >> 24) == 0) return true;
+    if (e.arc_radius > 0.0f || e.angle != 0.0f) return draw_turned_text_d3d9(pass, e, line_h, advance, tint);
     const int x0 = static_cast<int>(e.x * pass.wide), y0 = static_cast<int>(e.y * pass.tall);
     const int block_w = e.text_wide, block_h = e.text_tall;
     const int top = e.valign == HudVAlign::middle ? y0 - block_h / 2 : e.valign == HudVAlign::bottom ? y0 - block_h : y0;
@@ -2719,6 +2969,33 @@ void hud_mip_down(const std::vector<std::uint32_t>& src, int w, int h, std::vect
     }
 }
 
+bool hud_prepare_image_file(const char* path) {
+    if (!valid_sprite_path(path)) return false;
+    const std::string key = path_key(path);
+    for (const auto& s : g_sprites) if (s.key == key) return !s.failed;
+    for (const auto& p : g_prepared) if (p->key == key) return true;
+    if (g_prepared.size() >= kMaxPrepared) return false;
+    auto image = std::make_shared<PreparedImage>();
+    if (!image->done) return false;
+    image->key = key;
+    if (!read_game_file(path, image->data, kMaxImageFileBytes)) return false; // the game's file system: this thread only
+    auto context = std::make_unique<std::shared_ptr<PreparedImage>>(image);
+    g_prepared.push_back(image);
+    if (!TrySubmitThreadpoolCallback(prepare_on_worker, context.get(), nullptr)) {
+        g_prepared.pop_back();
+        return false;
+    }
+    context.release();
+    return true;
+}
+
+std::size_t hud_prepared_images(bool wait) {
+    std::size_t n = 0;
+    for (const auto& p : g_prepared)
+        if (WaitForSingleObject(p->done, wait ? INFINITE : 0) == WAIT_OBJECT_0 && !p->levels.empty()) ++n;
+    return n;
+}
+
 bool hud_image_file_size(const char* path, int& w, int& h) {
     w = h = 0;
     if (!valid_sprite_path(path)) return false;
@@ -2770,6 +3047,7 @@ bool hud_d3d9_begin(void* device, int screen_w, int screen_h, HudD3D9Pass& pass)
     }
     auto* d = static_cast<IDirect3DDevice9*>(device);
     ensure_device_match(d);
+    if (!g_prepared.empty()) try { adopt_prepared(d); } catch (...) {}
     setup_common_state(d, screen_w, screen_h);
     pass.device = device;
     pass.wide = screen_w;
@@ -2780,6 +3058,7 @@ bool hud_d3d9_begin(void* device, int screen_w, int screen_h, HudD3D9Pass& pass)
     pass.texture_is_page = false;
     pass.sampler = 0;
     pass.device_sampler = -1;
+    pass.vb_bound = false;
     pass.clip_on = false;
     pass.scissor_on = false;
     pass.draw_calls = 0;
@@ -2801,6 +3080,7 @@ void hud_d3d9_end(HudD3D9Pass& pass) {
     pass.texture = nullptr;
     pass.device_texture = nullptr;
     pass.device_sampler = -1;
+    pass.vb_bound = false;
     pass.texture_is_page = false;
     pass.active = false;
     if (g_active_pass == &pass) g_active_pass = nullptr;
@@ -2843,10 +3123,11 @@ bool hud_d3d9_draw_element(HudD3D9Pass& pass, HudElement& e, int opacity) {
         else if (e.gradient == HudGradient::vertical) corners[2] = corners[3] = c1;
         const float radius = e.corner_radius * static_cast<float>(tall);
         if (e.angle == 0.0f && !(radius > 0.0f)) {
-            const float x0 = static_cast<float>(static_cast<int>(e.x * wide));
-            const float y0 = static_cast<float>(static_cast<int>(e.y * tall));
-            const float x1 = static_cast<float>(static_cast<int>((e.x + e.w) * wide));
-            const float y1 = static_cast<float>(static_cast<int>((e.y + e.h) * tall));
+            // Whole pixels; the small amount keeps "row 776 of 1080, one high" from landing at 775.9999
+            // on one edge only, which made such a line vanish.
+            auto pixel = [](float v) { return static_cast<float>(static_cast<int>(v + 0.01f)); };
+            const float x0 = pixel(e.x * wide), y0 = pixel(e.y * tall);
+            const float x1 = pixel((e.x + e.w) * wide), y1 = pixel((e.y + e.h) * tall);
             if (!sync_scissor_for_bounds(pass, x0, y0, x1, y1)) return true;
             if (fill) {
                 if (gradient) hud_gradient_rect(pass.verts, x0, y0, x1, y1, corners);

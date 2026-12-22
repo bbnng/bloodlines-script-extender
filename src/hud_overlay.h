@@ -101,6 +101,13 @@ struct HudElement {
     // breaks) and the distance between lines as a multiple of the font's line height.
     float wrap_width = 0;
     float line_spacing = 1.0f;
+    // Text along a circle (0.8.1): x, y is the circle's centre, arc_radius a fraction of screen height
+    // (0 = straight), arc_angle where the text sits (0 = up, clockwise), arc_spacing extra room between
+    // the letters as a part of the letter size; arc_inside: heads towards the centre.
+    float arc_radius = 0;
+    float arc_angle = 0;
+    float arc_spacing = 0;
+    bool arc_inside = false;
     // Sprites: the image file and the part of it drawn (u0, v0) - (u1, v1), fractions of the image.
     std::string path;
     float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
@@ -119,6 +126,8 @@ struct HudElement {
 // The corners of a w x h rectangle centred on (cx, cy), turned `degrees` clockwise: top-left,
 // top-right, bottom-right, bottom-left as x, y pairs.
 void rotated_corners(float cx, float cy, float w, float h, float degrees, float out[8]);
+// The piece of its circle a text `width` pixels long covers, clockwise from `from` (degrees, 0 = up).
+void hud_arc_span(const HudElement& e, float width, float radius, float& from, float& span);
 // Whether (px, py) lies inside the polygon (even-odd rule; points on an edge may go either way).
 bool point_in_polygon(const float* xy, int count, float px, float py);
 // The four corners of a line `width` pixels wide from (x0, y0) to (x1, y1); false if it has no length.
@@ -195,9 +204,11 @@ public:
     // |end - start| >= 360 draws a full closed ring).
     HudSet set_ring(Owner owner, const char* id, float cx, float cy, float radius, float inner_radius,
                     std::uint32_t color, std::uint32_t border, float start_angle = 0.0f, float end_angle = 360.0f);
-    // Turns a box or image around its centre (degrees, clockwise; 0 = upright). False if it does not
-    // exist, is another kind or the angle is not finite.
+    // Turns a box, image, sprite or text around its centre (degrees, clockwise; 0 = upright). False if it
+    // does not exist, is another kind or the angle is not finite.
     bool set_rotation(Owner owner, const char* id, float degrees);
+    // Text only: along a circle (see HudElement::arc_radius); radius 0..2, 0 makes it straight again.
+    bool set_text_arc(Owner owner, const char* id, float radius, float angle, float spacing, bool inside);
     // b0.5.49. The font of a text element or input: a face ("" or null: the default font),
     // weight 100..900 and HudFontFlag bits. False if it does not exist, is another kind or invalid.
     bool set_font(Owner owner, const char* id, const char* face, int weight, int flags);

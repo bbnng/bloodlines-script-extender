@@ -1199,6 +1199,46 @@ host->camera_override(host->context, eye, down);   /* look straight down from ab
 /* later */ host->camera_override(host->context, NULL, NULL);
 ```
 
+### camera_shift, player_motion
+
+```c
+int camera_shift(void *context, const float move[3], const float turn[3],
+                 const float hands_move[3], const float hands_turn[3]);        /* 0.8.1 */
+int player_motion(void *context, BLSE_PlayerMotion *motion, size_t size);      /* 0.8.1 */
+```
+
+`camera_shift` moves the game's own view a little: for head bob, sway, a shaking camera or a limp. `camera_override` replaces the view and only one plugin can do that at a time; shifts are added to the game's view, and those of several plugins add up.
+
+- `move`: how far to move the view, in game units (one is about 2.5 cm), as forward, right and up, seen from the player. At most 16 each.
+- `turn`: how far to turn it in degrees, as pitch (positive looks down), yaw (positive looks left) and roll (positive tilts to the right). At most 45 each.
+- The hands and weapon move along with the view. `hands_move` and `hands_turn` move them in the view on top of that, so they can sway a little on their own.
+- `NULL` means nothing for that one. All four `NULL` ends your plugin's shift. It also ends when the level ends and when your plugin is disabled or unloaded.
+- A shift stays until you change it, so call this once per frame, for example at `BLSE_MSG_UI_FRAME`. Only the picture moves: the player walks and aims as before. Large turns let the crosshair point past where shots go, so keep them small.
+- Returns 1, or 0 if it was refused (no level running, or a number that is not finite).
+
+`player_motion` tells how the player moved in the last drawn frame. Set `size` to `sizeof(BLSE_PlayerMotion)`.
+
+| Field | What it is |
+|---|---|
+| `velocity[3]` | Speed along the world's x, y and z axes, in units per second |
+| `frame_time` | The game time the frame took, in seconds. 0 while the game is paused, less in slow motion |
+| `flags` | `BLSE_PLAYER_ON_GROUND`, `BLSE_PLAYER_CROUCHED` |
+
+It returns 0 outside a level. With Memory Expansion's process split both work in the window process, where the game is drawn, and return 0 in the world process.
+
+```c
+/* A simple head bob: up and down with the steps while the player walks. */
+static float phase = 0.0f;
+BLSE_PlayerMotion m;
+if (host->player_motion(host->context, &m, sizeof(m)) == 1) {
+    float speed = sqrtf(m.velocity[0] * m.velocity[0] + m.velocity[1] * m.velocity[1]);
+    if (!(m.flags & BLSE_PLAYER_ON_GROUND)) speed = 0.0f;
+    phase += m.frame_time * 12.0f;
+    float move[3] = {0.0f, 0.0f, sinf(phase) * speed * 0.004f};
+    host->camera_shift(host->context, move, NULL, NULL, NULL);
+}
+```
+
 ### play_sound, stop_sound, play_ui_sound
 
 ```c

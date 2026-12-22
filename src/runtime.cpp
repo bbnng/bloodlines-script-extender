@@ -816,6 +816,7 @@ void restart(State& s) {
     // (Host_Init, engine.dll 0x2008ec20), so the new copy's ICvar works now. Sounds: S_Init runs only
     // after vampire.dll is loaded, so they stay off until attach_console binds them again.
     input_engine_restart(engine_again);
+    cvars_engine_restart();
     if (engine_again) {
         if (!init_cvars(engine_now)) log::write("console variables unavailable until the engine console is bound");
         init_sound(nullptr);
@@ -833,6 +834,8 @@ void restart(State& s) {
     world_saveload_done = false;
     menus_done = false;   // menu events and the HUD overlay are checked again at the final callback
     reset_menu_state();
+    game_hud_engine_restart();
+    subtitle_hud_engine_restart();
     sign_hud_engine_restart();
     barter_hud_engine_restart();
     terminal_engine_restart();

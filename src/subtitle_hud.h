@@ -8,6 +8,7 @@
 namespace blse {
 
 void init_subtitle_hud(void (*log)(const char*));
+void subtitle_hud_engine_restart();
 // From game_hud: suppresses CHudChatLine::Paint while `hide` (installs the inline hook on first use).
 void set_subtitles_hidden(bool hide);
 // Main thread, window (or single) process. Reads up to 6 currently visible ambient subtitle lines.

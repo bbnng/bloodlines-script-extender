@@ -98,6 +98,7 @@ typedef void(__fastcall* PaintFn)(void*, void*);
 typedef int(__fastcall* PickFn)(void*, void*, unsigned, int);
 
 HMODULE client = nullptr;
+std::uintptr_t client_end = 0;
 bool looked = false;
 void** instance_global = nullptr;
 unsigned char* paint = nullptr;
@@ -115,8 +116,8 @@ std::uintptr_t image_end(HMODULE m) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 bool in_client(const void* p, std::size_t n) {
-    const auto at = reinterpret_cast<std::uintptr_t>(p), lo = reinterpret_cast<std::uintptr_t>(client), hi = image_end(client);
-    return client && at >= lo && at < hi && n <= hi - at;
+    const auto at = reinterpret_cast<std::uintptr_t>(p), lo = reinterpret_cast<std::uintptr_t>(client), hi = client_end;
+    return client && hi > lo && at >= lo && at < hi && n <= hi - at;
 }
 int hex_digit(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -166,10 +167,13 @@ bool names_itself(const unsigned char* code, std::size_t at, const char* name) {
 
 // Finds the code in the current client.dll (again after an engine restart). False: unavailable.
 bool find_client() {
+    // Cached per engine start (dialog_hud_engine_restart clears client / looked).
+    if (looked && client) return instance_global && paint && pick;
     HMODULE m = GetModuleHandleW(L"client.dll");
     if (!m) return false;
     if (m != client || !looked) {
         client = m;
+        client_end = image_end(m);
         looked = true;
         layout_checked = layout_ok = false;
         const unsigned char* g = find_code(m, global_pattern);
@@ -212,7 +216,8 @@ void __fastcall hook_paint(void* self, void* edx) {
 
 bool install_paint_hook() {
     if (!find_client()) return false;
-    if (paint_hook.original() && hooked_in == client && jumps_to(paint, reinterpret_cast<void*>(&hook_paint))) return true;
+    if (paint_hook.original() && hooked_in == client) return true;
+    if (paint_hook.original() && jumps_to(paint, reinterpret_cast<void*>(&hook_paint))) { hooked_in = client; return true; }
     unsigned char expected[5];
     std::memcpy(expected, paint, sizeof(expected)); // mov eax,[g_ScopeTraceStackDepth] (checked by the pattern)
     const HookResult r = paint_hook.install(paint, expected, sizeof(expected), reinterpret_cast<void*>(&hook_paint),
@@ -242,6 +247,11 @@ std::size_t field_len(const char* s) {
 bool read_state(const unsigned char* self, BLSE_DialogState& out) {
     __try {
         out.active = self[off_active] ? 1 : 0;
+        if (!out.active) {
+            out.picked = -1;
+            out.serial = 0;
+            return true;
+        }
         out.replies_shown = self[off_replies_shown] ? 1 : 0;
         out.history_shown = self[off_history_shown] ? 1 : 0;
         out.picked_shown = self[off_picked_shown] ? 1 : 0;
@@ -448,6 +458,14 @@ void dialog_hud_level_shutdown() {
 }
 
 void dialog_hud_engine_restart() {
+    client = nullptr;
+    client_end = 0;
+    looked = false;
+    instance_global = nullptr;
+    paint = nullptr;
+    pick = nullptr;
+    layout_checked = layout_ok = false;
+    hooked_in = nullptr;
     // screen_dialog_watch stays: the world process asks once per link, and the link outlives this restart.
     world_dialog_watch_wanted = false;
     world_dialog_watch_sent = false;

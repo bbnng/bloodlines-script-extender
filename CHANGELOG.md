@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.1 (2026-12-22)
+
+- **Less work per frame:** what BLSE itself costs per frame with a HUD mod such as GiltUI is about a third of what it was in 0.8. Two occasional stalls in the HUD drawing and the mouse pointer check are gone.
+- **Shorter hitch when new characters appear:** the more mods were installed, the longer the game took to look for the files of a character it shows for the first time, because it looked for every missing file in every mod folder. BLSE now remembers which folders each mod has and skips the mods that cannot have the file. With nine mods, on a street in downtown Los Angeles, the longest hitch went from 115 to 50 ms, and the level loads almost a second faster. New files and folders are still found while the game runs. Under Mod Organizer the game searches as before.
+- **Pictures ready before they are shown:** plugins can have an image file decoded on another thread while a level loads (`hud_prepare_image`), so a HUD or menu mod's first frame no longer waits for it. See [hud_sprite](docs/plugins/interface.md#hud_sprite-hud_sprite_uv-hud_image_size-hud_prepare_image).
+- **Head bob, sway and camera shake:** a plugin can move the game's own view a little each frame (`camera_shift`), and the hands and weapon move along. Shifts from several plugins add up. `player_motion` tells how fast the player moves and whether they stand on the ground. See [camera_shift](docs/plugins/world-and-data.md#camera_shift-player_motion).
+- **Turned and curved text:** `hud_rotate` now turns text too, and `hud_text_arc` lays a text along a circle, for round menus, clocks and seals. Sharp at every resolution, for plugins and Python. See [hud_text_arc](docs/plugins/interface.md#hud_line-hud_polygon-hud_circle-hud_ring-hud_rotate-hud_font).
+- **Main menu buttons that did nothing:** with `-console` in the game's launch options the game's own console stayed open behind a mod that draws its own (GiltUI), and the game ignores its main menu's buttons while that console is open. It is hidden now.
+- **More room for HUD pictures:** up to 128 MB are kept ready (96 MB before).
+- HUD boxes one pixel high or wide no longer vanish at some positions.
+- **C++ plugins without a name:** two plugins that do not state a name no longer clash with each other. Each is now known by its file name, as documented.
+
 ## 0.8 (2026-12-22)
 
 This version is about interface mods: a mod can now replace the game's HUD, menus and screens with its own. It also makes split mode work for Python mods without changes, and BLSE does less work per frame.
