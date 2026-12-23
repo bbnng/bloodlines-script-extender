@@ -199,7 +199,7 @@ int menu_command(void *context, const char *screen, const char *path, const char
 (b0.5.31)
 
 - `menu_set_image` shows another image in an image panel (kind `image`): a name below `materials/vgui/`, as in the game's `.res` files (the game's own look like `"hud/signs/ventrue"`).
-- `menu_press` presses a button as a mouse click does: it does whatever the button does.
+- `menu_press` presses a button as a mouse click does: it does whatever the button does. On the main menu and Esc menu (`game_menu`) it returns 0 while a window or question is open there, because the game ignores the button then.
 - `menu_command` gives a panel (usually the screen, path `""`) a command, the way its buttons do (`Panel::OnCommand`). Source's standard dialogs take `"Close"` (Options, Load, Save, ...). Bloodlines' own screens (Esc menu, inventory, character) do not use commands: press their buttons instead.
 
 ### menu_hover

@@ -68,6 +68,7 @@
 #include "split_bridge.h"
 #include "chargen.h"
 #include "menu_sounds.h"
+#include "main_menu_press.h"
 #include "draw_callbacks.h"
 #include <d3d9.h>
 #include <cmath>
@@ -2845,6 +2846,30 @@ static void test_hud_ui_framework() {
         bool whole = true;
         for (const auto& l : lines) whole = whole && !(pair[static_cast<std::size_t>(l.start)] >= 0xDC00 && pair[static_cast<std::size_t>(l.start)] <= 0xDFFF);
         CHECK(whole && lines.size() == 5);
+        // Chinese: between any two characters, but no line starts with a full stop or ends with an opening quote,
+        // and a word in Latin letters stays whole.
+        {
+            const std::wstring han = L"\u4F60\u597D\u3002\u6211\u5728 Los Angeles \u7B49\u4F60";
+            const std::size_t latin = han.find(L"Los");
+            for (int extra = 0; extra < 120; extra += 7) {
+                hud_layout_text(atlas, f, han.c_str(), static_cast<int>(han.size()), adv(L"Angeles") + 2 + extra, lines);
+                std::wstring all;
+                bool good = lines.size() >= 2;
+                for (const auto& l : lines) {
+                    all += text_of(han, l);
+                    good = good && han[static_cast<std::size_t>(l.start)] != L'\u3002' && l.width2 <= adv(L"Angeles") + 2 + extra &&
+                           (l.start <= static_cast<int>(latin) || l.start == static_cast<int>(latin) + 4 || l.start >= static_cast<int>(latin) + 12);
+                }
+                CHECK(good);
+                all.erase(std::remove(all.begin(), all.end(), L' '), all.end());
+                std::wstring want = han;
+                want.erase(std::remove(want.begin(), want.end(), L' '), want.end());
+                CHECK(all == want);
+            }
+            const std::wstring quote = L"\u4ED6\u8BF4\u201C\u597D";
+            hud_layout_text(atlas, f, quote.c_str(), 4, adv(L"\u4ED6\u8BF4\u201C"), lines);
+            CHECK(lines.size() == 2 && lines[0].end == 2 && lines[1].start == 2);
+        }
         const std::wstring blank = L"a\n\nb";
         hud_layout_text(atlas, f, blank.c_str(), static_cast<int>(blank.size()), 0, lines);
         CHECK(lines.size() == 3 && lines[1].width2 == 0);
@@ -9238,6 +9263,187 @@ static void test_custom_cursor() {
     CHECK(set_cursor_image(1, ""));
 }
 
+// ---- main_menu_press.cpp, with client.dll's own bytes of the two functions it reads and calls
+namespace menu_press_test {
+int pressed = -1, ran = -1, sounds = 0, closed = 0, opened = -1, console_open = 0, stuck = 0;
+int question[3] = {};
+unsigned char menu_object[0x400] = {};
+bool screen_menu = true, screen_options = false, screen_console = false, menu_visible = true;
+unsigned screen(const char* name) {
+    if (!std::strcmp(name, "game_menu")) return screen_menu ? 1u : 0u;
+    if (!std::strcmp(name, "console")) return screen_console ? 3u : 0u;
+    return !std::strcmp(name, "options") && screen_options ? 2u : 0u;
+}
+bool __fastcall yes_no_visible(void*, void*) { return menu_visible; }
+bool __fastcall load_open(void*, void*) { return stuck > 0; }
+bool __fastcall no(void*, void*) { return false; }
+bool __fastcall options_open(void*, void*) { return screen_options; }
+bool __fastcall console(void*, void*) { return console_open != 0; }
+void __fastcall close_all(void*, void*) { ++closed; if (stuck) --stuck; }
+void __fastcall open_options(void*, void*) { opened = 4; }
+void __fastcall open_load(void*, void*) { opened = 1; }
+void __fastcall act(void* menu, void*, int id) {
+    pressed = id;
+    if (id == 10 || id == 0) *reinterpret_cast<int*>(static_cast<unsigned char*>(menu) + 0x2E8) = id;
+}
+void __fastcall run(void* menu, void*, int id) { ran = id; *reinterpret_cast<int*>(static_cast<unsigned char*>(menu) + 0x2E8) = -1; }
+void __fastcall sound(void*, void*, const char*, float, int) { ++sounds; }
+void reset() {
+    pressed = ran = opened = -1; sounds = closed = console_open = stuck = 0;
+    question[0] = question[1] = question[2] = 0;
+    *reinterpret_cast<int*>(menu_object + 0x2E8) = -1;
+    screen_menu = menu_visible = true; screen_options = screen_console = false;
+    main_menu_press_engine_restart();
+}
+}
+static void test_main_menu_press() {
+    SECTION("main menu presses that the game would drop");
+    using namespace menu_press_test;
+    const unsigned char press_bytes[] = {0x56,0x8B,0xF1,0xE8,0xA8,0xE6,0xFF,0xFF,0x84,0xC0,0x75,0x1F,0x8B,0x44,0x24,0x08,0x8B,0xCE,0x50,0xE8,0,0,0,0,
+        0x6A,0x01,0x68,0x00,0x00,0x80,0x3F,0x68,0,0,0,0,0x8B,0xCE,0xE8,0,0,0,0,0x5E,0xC2,0x04,0x00};
+    const unsigned char blocked_bytes[] = {0x56,0x57,0x8B,0xF9,0x8B,0x07,0xFF,0x50,0x58,0x84,0xC0,0x75,0x05,0x5F,0xB0,0x01,0x5E,0xC3,
+        0x8B,0x0D,0,0,0,0,0x8B,0x11,0xFF,0x52,0x60,0x84,0xC0,0x74,0x05,0x5F,0xB0,0x01,0x5E,0xC3,
+        0x8B,0x0D,0,0,0,0,0x8B,0x01,0xFF,0x50,0x64,0x84,0xC0,0x74,0x05,0x5F,0xB0,0x01,0x5E,0xC3,
+        0x8B,0x0D,0,0,0,0,0x8B,0x11,0xFF,0x52,0x68,0x84,0xC0,0x74,0x05,0x5F,0xB0,0x01,0x5E,0xC3,
+        0xA1,0,0,0,0,0x83,0xCE,0xFF,0x3B,0xC6,0x75,0x05,0x5F,0xB0,0x01,0x5E,0xC3,
+        0x39,0x35,0,0,0,0,0x75,0x05,0x5F,0xB0,0x01,0x5E,0xC3, 0x39,0x35,0,0,0,0,0x75,0x05,0x5F,0xB0,0x01,0x5E,0xC3,
+        0x8B,0x0D,0,0,0,0,0x8B,0x01,0xFF,0x50,0x18,0x84,0xC0,0x74,0x05,0x5F,0xB0,0x01,0x5E,0xC3,
+        0x8B,0x8F,0xE8,0x02,0x00,0x00,0x33,0xC0,0x3B,0xCE,0x5F,0x0F,0x95,0xC0,0x5E,0xC3};
+    auto* code = static_cast<unsigned char*>(VirtualAlloc(nullptr, 0x3000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!code) { CHECK(false); return; }
+    unsigned char* base = code - 0x65000; // the functions at their distances in client.dll
+    unsigned char *press = base + 0x675E0, *blocked = base + 0x65C90, *runner = base + 0x67750;
+    std::memcpy(press, press_bytes, sizeof(press_bytes));
+    std::memcpy(blocked, blocked_bytes, sizeof(blocked_bytes));
+    const auto put = [](unsigned char* at, const void* value) { std::memcpy(at, &value, 4); };
+    const auto call_to = [](unsigned char* at, void* fn) { const std::intptr_t rel = static_cast<unsigned char*>(fn) - (at + 4); std::memcpy(at, &rel, 4); };
+    static void *ui_vt[27] = {}, *engine_vt[27] = {}, *menu_vt[27] = {};
+    for (int i = 0; i < 27; ++i) ui_vt[i] = engine_vt[i] = menu_vt[i] = reinterpret_cast<void*>(&no);
+    ui_vt[15] = reinterpret_cast<void*>(&open_options); ui_vt[17] = reinterpret_cast<void*>(&open_load);
+    ui_vt[23] = reinterpret_cast<void*>(&close_all); ui_vt[24] = reinterpret_cast<void*>(&load_open);
+    ui_vt[26] = reinterpret_cast<void*>(&options_open);
+    engine_vt[6] = reinterpret_cast<void*>(&console); menu_vt[22] = reinterpret_cast<void*>(&yes_no_visible);
+    static void* ui_object = ui_vt; static void* engine_object = engine_vt;
+    static void* ui = &ui_object; static void* engine = &engine_object;
+    void* vt = menu_vt; std::memcpy(menu_object, &vt, 4);
+    static void* menu = menu_object;
+    for (int at : {0x14, 0x28, 0x3C}) put(blocked + at, &ui);
+    put(blocked + 0x4F, &question[0]); put(blocked + 0x61, &question[1]); put(blocked + 0x6E, &question[2]); put(blocked + 0x7B, &engine);
+    call_to(press + 0x14, reinterpret_cast<void*>(&act));
+    call_to(press + 0x27, reinterpret_cast<void*>(&sound));
+    const unsigned char run_bytes[] = {0x8B,0x44,0x24,0x04,0x56,0x83,0xF8,0x0B,0x8B,0xF1, 0x50, 0xE8,0,0,0,0, 0x5E,0xC2,0x04,0x00};
+    std::memcpy(runner, run_bytes, sizeof(run_bytes));
+    call_to(runner + 0x0C, reinterpret_cast<void*>(&run));
+    set_menu_test_panels(nullptr, screen, GetCurrentThreadId());
+
+    reset(); // the ordinary press: the game takes it, and its window comes up
+    CHECK(main_menu_block(&menu, press) == MenuBlock::none);
+    CHECK(main_menu_press(&menu, press, 4) && pressed == 4 && sounds == 1 && closed == 0);
+    screen_options = true;
+    main_menu_press_tick(GetTickCount());
+    screen_options = false; // closed by the player: not opened again
+    main_menu_press_tick(GetTickCount() + 9000);
+    CHECK(opened == -1);
+
+    reset(); // a window on screen: refused, nothing is closed
+    screen_options = true;
+    CHECK(!main_menu_press(&menu, press, 1) && pressed == -1 && closed == 0);
+    main_menu_press_tick(GetTickCount() + 9000);
+    CHECK(pressed == -1 && opened == -1);
+
+    reset(); // a window that counts as open but is not on screen
+    stuck = 1;
+    CHECK(main_menu_block(&menu, press) == MenuBlock::load_window);
+    CHECK(main_menu_press(&menu, press, 4) && closed == 1 && pressed == 4);
+
+    reset(); // ... and goes away only a few frames later
+    stuck = 3;
+    CHECK(main_menu_press(&menu, press, 4) && pressed == -1);
+    for (int i = 0; i < 3 && pressed == -1; ++i) main_menu_press_tick(GetTickCount());
+    CHECK(pressed == 4 && opened == -1);
+
+    reset(); // a question never answered, not on screen
+    question[1] = -1;
+    CHECK(main_menu_block(&menu, press) == MenuBlock::question);
+    CHECK(main_menu_press(&menu, press, 10) && question[1] == 0 && pressed == 10);
+
+    reset(); // taken, but its action never runs: run after a while; not once the menu has closed
+    CHECK(main_menu_press(&menu, press, 10));
+    main_menu_press_tick(GetTickCount() + 3000);
+    CHECK(ran == -1);
+    main_menu_press_tick(GetTickCount() + 7000);
+    CHECK(ran == 10 && *reinterpret_cast<int*>(menu_object + 0x2E8) == -1);
+    reset();
+    CHECK(main_menu_press(&menu, press, 0));
+    screen_menu = false;
+    main_menu_press_tick(GetTickCount() + 7000);
+    CHECK(ran == -1);
+
+    reset(); // an earlier press that hangs: given time, then the action runs
+    *reinterpret_cast<int*>(menu_object + 0x2E8) = 11;
+    CHECK(main_menu_press(&menu, press, 1) && pressed == -1);
+    float& target = *reinterpret_cast<float*>(menu_object + 0x2DC);
+    target = 0.0f;
+    main_menu_press_tick(GetTickCount() + 2200); // the game's own fade-out takes 2 s
+    CHECK(opened == -1 && target == 0.0f);
+    main_menu_press_tick(GetTickCount() + 3500);
+    CHECK(opened == 1 && target == 255.0f);
+
+    reset(); // another button while the menu closes for the first: refused; the same one again: fine
+    CHECK(main_menu_press(&menu, press, 0) && pressed == 0);
+    CHECK(!main_menu_press(&menu, press, 10) && pressed == 0 && main_menu_press(&menu, press, 0));
+
+    reset(); // Continue without a level would leave no menu at all; over a level it runs
+    int& state = *reinterpret_cast<int*>(menu_object + 0x190);
+    state = 0;
+    console_open = 1;
+    CHECK(main_menu_press(&menu, press, 11));
+    main_menu_press_tick(GetTickCount() + 1000);
+    CHECK(ran == -1);
+    state = 1;
+    CHECK(main_menu_press(&menu, press, 11));
+    main_menu_press_tick(GetTickCount() + 1000);
+    CHECK(ran == 11);
+    state = 0;
+
+    reset(); // the game's console, opened by the player: refused
+    console_open = 1;
+    screen_console = true;
+    CHECK(!main_menu_press(&menu, press, 1) && pressed == -1);
+
+    reset(); // blocked for good (the console cannot be closed here), and a menu that counts as hidden
+    console_open = 1;
+    CHECK(main_menu_press(&menu, press, 1));
+    main_menu_press_tick(GetTickCount() + 1000);
+    CHECK(pressed == -1 && opened == 1);
+    reset();
+    menu_visible = false;
+    CHECK(main_menu_block(&menu, press) == MenuBlock::hidden && main_menu_press(&menu, press, 10));
+    main_menu_press_tick(GetTickCount() + 1000);
+    CHECK(ran == 10);
+
+    reset(); // the game took it, but no window came
+    CHECK(main_menu_press(&menu, press, 1) && pressed == 1);
+    main_menu_press_tick(GetTickCount() + 1000);
+    CHECK(opened == -1);
+    main_menu_press_tick(GetTickCount() + 2000);
+    CHECK(opened == 1);
+
+    reset(); // Main Menu loses progress: never without the game's question
+    console_open = 1;
+    CHECK(main_menu_press(&menu, press, 9));
+    main_menu_press_tick(GetTickCount() + 1000);
+    CHECK(ran == -1 && pressed == -1);
+
+    reset(); // other code: pressed as it is
+    blocked[0x81] = 0x90;
+    CHECK(main_menu_block(&menu, press) == MenuBlock::unreadable);
+    blocked[0x81] = 0xFF;
+    reset();
+    set_menu_test_panels(nullptr, nullptr, 0);
+    VirtualFree(code, 0, MEM_RELEASE);
+}
+
 static void test_console_ui() {
     SECTION("console overhaul bridge (0.8)");
     console_ui_reset_for_tests();
@@ -10092,6 +10298,7 @@ int main() {
     test_terminal();
     test_custom_cursor();
     test_console_ui();
+    test_main_menu_press();
     test_073_ui_and_fx_helpers();
     test_perf_hotpaths();
     // Last: the shared input-string pool deliberately lives for the process lifetime.

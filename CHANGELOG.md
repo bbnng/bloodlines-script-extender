@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.2 (2026-12-23)
+
+- **Main menu buttons that did nothing, with button sounds:** as soon as a mod gave the main menu's buttons sounds (`set_button_sound`) or listened to `blse.menu_hover`, `menu_press` on them did nothing and still returned 1. With GiltUI, every button of the main menu except Mod Configuration was dead then.
+- **Main menu buttons the game ignores:** the game ignores a press on its main menu while it believes that one of its windows, a question or its console is still open, and says nothing about it. When a mod presses such a button (GiltUI does) and nothing of that is on screen, BLSE now clears the leftover, tries again and at last runs the button's action itself. What blocked the press is written to `blse.log`. `menu_press` returns 0 when a window or question is really open.
+- **Chinese and Japanese text in HUD mods** now breaks lines between any two characters, as it should, instead of only at spaces. No line starts with a full stop or ends with an opening quotation mark.
+
 ## 0.8.1 (2026-12-22)
 
 - **Less work per frame:** what BLSE itself costs per frame with a HUD mod such as GiltUI is about a third of what it was in 0.8. Two occasional stalls in the HUD drawing and the mouse pointer check are gone.

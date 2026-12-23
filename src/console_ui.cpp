@@ -512,6 +512,16 @@ void hide_game_console() {
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
+bool close_game_console() {
+    if (!g_game_console || GetCurrentThreadId() != g_main_thread) return false;
+    __try {
+        void** vt = *static_cast<void***>(g_game_console);
+        if (!vt || !vt[3] || !g_orig_hide || !reinterpret_cast<ConsoleIsVisibleFn>(vt[3])(g_game_console, nullptr)) return false;
+        g_orig_hide(g_game_console, nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 void console_ui_set_overhaul(Owner owner, bool enabled) {
     if (split_role() == split_world) return;
     g_overhaul_owners.erase(std::remove(g_overhaul_owners.begin(), g_overhaul_owners.end(), owner), g_overhaul_owners.end());

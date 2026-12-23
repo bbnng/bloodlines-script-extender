@@ -78,6 +78,7 @@
 #include "subtitle_hud.h"
 #include "sign_hud.h"
 #include "barter_hud.h"
+#include "main_menu_press.h"
 #include "screen_backdrop.h"
 #include "screen_capture.h"
 #include "terminal.h"
@@ -422,6 +423,7 @@ void paint_tick() {
     terminal_tick();
     console_ui_tick();
     try { screen_backdrop_tick(); } catch (...) {} // 0.8: hooks the menu / loading paints once they were open
+    main_menu_press_tick(GetTickCount()); // mods' presses of the main menu's buttons, until the game acts on them
     cvar_tick(state ? &state->bus : nullptr);
     if (split_client_level_shown()) split_game_frame();
     else {
@@ -478,6 +480,7 @@ void attach_console(State& s, bool final) {
     init_sign_hud(plugin_log);                         // 0.8: tutorial popups (CSignUI) & quest InfoBar notices
     init_barter_hud(plugin_log);                       // 0.8: shop barter state, actions & VBarterUI suppression
     init_terminal(plugin_log);                         // 0.8: in-game computer terminals
+    init_main_menu_press(plugin_log);
     init_screen_backdrop(plugin_log);                  // 0.8: main menu / loading screen backdrops
     init_game_hud(s.bus, s.main_thread, plugin_log);   // 0.7: hiding the game's HUD, shared by mods
     if (engine || final) {
@@ -842,6 +845,7 @@ void restart(State& s) {
     dialog_hud_engine_restart();
     weapon_select_engine_restart();
     screen_backdrop_engine_restart();
+    main_menu_press_engine_restart();
     split_bridge_engine_restart();
     console_ui_engine_restart();
     screen_capture_reset();

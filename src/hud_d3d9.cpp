@@ -687,6 +687,23 @@ bool hud_rasterize_glyph_for_tests(std::uint32_t cp, const std::string& face, in
 
 // ================================================================ Text layout
 
+// Chinese and Japanese are written without spaces: a line may end between any two characters, only not
+// before closing punctuation or after an opening bracket.
+static bool may_break_between(std::uint32_t a, std::uint32_t b) {
+    auto wide = [](std::uint32_t c) {
+        return (c >= 0x3000 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF) || (c >= 0x20000 && c <= 0x3FFFF);
+    };
+    auto one_of = [](std::uint32_t c, const wchar_t* set) {
+        for (; *set; ++set) if (c == static_cast<std::uint32_t>(*set)) return true;
+        return false;
+    };
+    if (!wide(a) && !wide(b)) return false;
+    if (b == L' ' || b == L'\t' || b == L'\n') return false; // the space is where it breaks
+    // , . : ; ! ? ) ] } and their wide forms, closing quotes, the dash and dots that are written twice
+    if (one_of(b, L",.:;!?)]}%\u3001\u3002\u3009\u300B\u300D\u300F\u3011\u3015\u30FC\u2019\u201D\u2026\u2014\u00B7\uFF01\uFF05\uFF09\uFF0C\uFF0E\uFF1A\uFF1B\uFF1F\uFF3D\uFF5D")) return false;
+    return !one_of(a, L"([{\u3008\u300A\u300C\u300E\u3010\u3014\u2018\u201C\uFF08\uFF3B\uFF5B");
+}
+
 int hud_layout_text(HudGlyphAtlas& atlas, int font, const wchar_t* text, int length, int max_width2, std::vector<HudTextLine>& lines) {
     lines.clear();
     if (!text || length <= 0 || font <= 0) return 0;
@@ -701,7 +718,7 @@ int hud_layout_text(HudGlyphAtlas& atlas, int font, const wchar_t* text, int len
     };
     int start = 0, i = 0, pen = 0;
     int vis_end = 0, vis_width = 0;      // after the last non-space character of the line
-    int break_at = -1;                   // where the next line starts if the line breaks at its last space run
+    int break_at = -1;                   // where the next line starts if the line breaks at its last space run (or between two Chinese characters)
     int cand_end = 0, cand_width = 0;    // the line's visible end and width if it breaks there
     for (int guard = 0; guard < 4 * length + 8; ++guard) {
         if (i >= length || text[i] == L'\n') {
@@ -755,6 +772,12 @@ int hud_layout_text(HudGlyphAtlas& atlas, int font, const wchar_t* text, int len
         } else {
             vis_end = i;
             vis_width = pen;
+            int u = 1;
+            if (i < length && may_break_between(cp, code_point(text, length, i, u))) {
+                cand_end = i;
+                cand_width = pen;
+                break_at = i;
+            }
         }
     }
     return widest;

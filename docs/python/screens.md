@@ -92,7 +92,7 @@ Every game screen is a tree of panels (VGUI). Mods can read it, change texts, im
 | `blse.menu_set_text(screen, path, text)` | Changes the text of a label, button or text field (b0.5.31); 1 or 0 |
 | `blse.menu_set_visible(screen, path, visible)` | Shows (1) or hides (0) a panel; 1 or 0 |
 | `blse.menu_move(screen, path, x, y[, w, h])` | Moves a panel (and resizes it); 1 or 0 |
-| `blse.menu_press(screen, path)` | Presses a button as a mouse click does: it does whatever the button does (b0.5.31); 1 or 0 |
+| `blse.menu_press(screen, path)` | Presses a button as a mouse click does: it does whatever the button does (b0.5.31); 1 or 0. On the main menu and Esc menu (`game_menu`) 0 while a window or question is open there, because the game ignores the button then |
 | `blse.menu_hover(screen, path[, entered])` | Tells a panel the mouse came over it (`entered` 1, the default) or left it (0). Some game controls act on hover: the character sheet's dots buy a point only after it (0.8); 1 or 0 |
 | `blse.menu_command(screen, path, command)` | Gives a panel a command, the way its buttons do (`Panel::OnCommand`). Source's standard dialogs take `'Close'` (Options, Load, Save, ...); Bloodlines' own screens (Esc menu, inventory, character) do not use commands: press their buttons instead (b0.5.31); 1 or 0 |
 | `blse.menu_set_image(screen, path, image)` | Shows another image in an image panel (`kind == 'image'`): a name below `materials/vgui/`, as in the game's `.res` files (b0.5.31). The game's own image names look like `'hud/signs/ventrue'` |

@@ -349,7 +349,7 @@ void report_menu_click(int key, const char* how = nullptr) {
     std::string id;
     Owner owner = 0;
     if (!hud.hit_test(x, y, id, owner)) return;
-    if (menu_click_logs < 6) {
+    if (menu_click_logs < 30) {
         ++menu_click_logs;
         logf("input: %s over a menu on HUD element '%s' (%s)", key_name(key) ? key_name(key) : "?", id.c_str(), how);
     }

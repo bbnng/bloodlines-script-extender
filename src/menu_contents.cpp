@@ -1,4 +1,5 @@
 #include "scene_view.h"
+#include "main_menu_press.h"
 #include "menu_contents.h"
 #include "menu_sounds.h"
 #include "camera_sound.h"
@@ -53,6 +54,7 @@ const unsigned char code_do_click[13] = {0x56, 0x8B, 0xF1, 0x6A, 0x01, 0x8B, 0x0
 constexpr int slot_on_mouse_pressed = 87;
 const unsigned char code_menu_button_a[5] = {0x56, 0x8B, 0xF1, 0x8B, 0x0D};                         // + menu global
 const unsigned char code_menu_button_b[8] = {0x8B, 0x86, 0xF0, 0x00, 0x00, 0x00, 0x50, 0xE8};       // + rel32
+constexpr std::uint32_t rva_menu_press = 0x675e0, rva_menu_global = 0x3ef0b4;
 const unsigned char code_menu_press[4] = {0x56, 0x8B, 0xF1, 0xE8};                                  // push esi; mov esi,ecx; call
 // vgui2.dll CSchemeManager::GetIScheme(HScheme): this + 4 + scheme * 0x154
 const unsigned char code_get_scheme[21] = {0x8B, 0x54, 0x24, 0x04, 0x8B, 0xC2, 0xC1, 0xE0, 0x04, 0x03, 0xC2, 0x8D, 0x04, 0x80, 0x8D, 0x44, 0x81, 0x04, 0xC2, 0x04, 0x00};
@@ -1428,6 +1430,7 @@ MenuResult menu_set_image(const char* screen, const char* path, const char* imag
     return set_image_of(object, image);
 }
 
+namespace { const void* without_sounds(const void* vtable); } // a sound copy's original vtable
 MenuResult menu_press(const char* screen, const char* path) {
     if (world_py_call()) {
         if (!screen || !*screen) return MenuResult::failed;
@@ -1443,7 +1446,10 @@ MenuResult menu_press(const char* screen, const char* path) {
     if (found != MenuResult::ok) return found;
     if (kind_of(object) != kind_button) return MenuResult::wrong_kind;
     // A game menu button: press it as its mouse handler does (it works hidden too).
-    auto* pressed = static_cast<unsigned char*>(slot_of(object, slot_on_mouse_pressed));
+    // Read from the button's own class: with button sounds it has a BLSE copy, whose handler is a wrapper
+    // (0.8 and 0.8.1 did not know the button then and called DoClick, which does nothing on it).
+    const void* const vtable = without_sounds(pointer_at(object, 0));
+    auto* pressed = static_cast<unsigned char*>(pointer_at(vtable, slot_on_mouse_pressed * sizeof(void*)));
     if (code_is(pressed, code_menu_button_a, sizeof(code_menu_button_a)) &&
         code_is(pressed + 9, code_menu_button_b, sizeof(code_menu_button_b))) {
         void* const* menu_global = static_cast<void* const*>(pointer_at(pressed, 5));
@@ -1453,8 +1459,17 @@ MenuResult menu_press(const char* screen, const char* path) {
         const int id = int_at(object, 0xF0);
         if (!menu || !code_is(press, code_menu_press, sizeof(code_menu_press)) || !same_module(press, pressed))
             return MenuResult::failed;
-        return call_pointer(press, menu, reinterpret_cast<void*>(static_cast<std::intptr_t>(id))) ? MenuResult::ok
-                                                                                                 : MenuResult::failed;
+        return main_menu_press(menu_global, press, id) ? MenuResult::ok : MenuResult::failed;
+    }
+    if (rtti_class_name(object) == "CVMenuButton") {
+        // Its handler was changed by another mod. DoClick does nothing on these buttons, so the menu's own
+        // press function is used where the known client.dll has it.
+        const HMODULE client = GetModuleHandleW(L"client.dll");
+        if (!client) return MenuResult::failed;
+        auto* base = reinterpret_cast<unsigned char*>(client);
+        void* const* menu_global = reinterpret_cast<void* const*>(base + rva_menu_global);
+        if (main_menu_block(menu_global, base + rva_menu_press) == MenuBlock::unreadable) return MenuResult::failed;
+        return main_menu_press(menu_global, base + rva_menu_press, int_at(object, 0xF0)) ? MenuResult::ok : MenuResult::failed;
     }
     void* fn = slot_of(object, slot_do_click);
     if (!code_is(fn, code_do_click, sizeof(code_do_click))) return MenuResult::failed;

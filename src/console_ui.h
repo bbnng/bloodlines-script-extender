@@ -31,6 +31,7 @@ struct ConsoleCompletion {
 void init_console_ui(MessageBus& bus, DWORD main_thread, ConsoleRegistry* registry, void (*log)(const char*));
 void attach_console_ui(HMODULE engine_dll, HMODULE gameui_dll);
 void console_ui_engine_restart();
+bool close_game_console();    // the game's own console, if it is open (main_menu_press.cpp); true if it was
 void console_ui_tick(); // flushes any queued off-thread lines on the main thread
 
 bool console_overhaul_active(); // true when any plugin enabled overhaul via console_ui.overhaul
