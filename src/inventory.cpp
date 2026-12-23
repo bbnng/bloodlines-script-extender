@@ -44,7 +44,7 @@ HMODULE g_vampire = nullptr;
 //   CacheInventorySections     : +0x340180 (shl eax, 5 at +0x3402C0: C1 E0 05 89 83)
 //   Section indices [8]        : +0x619D28, section bases [8] : +0x937CD0
 //   Sections cached flag       : +0x937CF0
-//   GetInvenSlot               : +0x32E8B0 (10 bytes: 85 C9 74 11 8B 91 6C 02 00 00)
+//   GetInvenSlot               : +0x32E8B0 (hooked at +0x32E8CA, see kRvaGetInvenSlotBody)
 //   SetInvenSlot               : +0x32E9F0 (6 bytes:  56 8B F1 85 F6 57)
 //   DT_BaseCombatWeapon m_iInvenPos SendPropInt push 8 : +0x256F28 (6A 08 -> 6A 0C = 12 bits, 0..4095)
 //   DT_BaseCombatWeapon m_iInvenPos SendProp object    : +0x899FFC (+12 m_nBits, +48 m_pVarName, +60 m_Flags, +76 m_Offset)
@@ -91,7 +91,14 @@ constexpr std::uint32_t kRvaSectionIndices    = 0x619D28;
 constexpr std::uint32_t kRvaSectionBases      = 0x937CD0;
 constexpr std::uint32_t kRvaSectionsCached    = 0x937CF0;
 constexpr std::uint32_t kRvaGetInvenSlot      = 0x32E8B0;
+// Every path through GetInvenSlot's first instructions meets here, with the stack and ecx still as at the
+// entry (mov eax, ds:[0x9F3680], 5 bytes). Hooked here, not at the entry: other mods recognize the game's
+// DLL by the entry's bytes and read the inventory only then (Weapon Wheel checks the first 14).
+constexpr std::uint32_t kRvaGetInvenSlotBody  = 0x32E8CA;
+constexpr std::uint32_t kRvaScopeDepth        = 0x9F3680;
 constexpr std::uint32_t kRvaSetInvenSlot      = 0x32E9F0;
+// The console command `inven_wield <slot>` (+0xD5BE0) asks GetInvenSlot twice: `call` at these places.
+constexpr std::uint32_t kRvaWieldCalls[2]     = {0x0D5C26, 0x0D5C32};
 constexpr std::uint32_t kRvaGetInvenSection   = 0x255CF0;
 constexpr std::uint32_t kRvaInvenPosSendInit  = 0x256F22;
 constexpr std::uint32_t kRvaInvenPosSendProp  = 0x899FFC;
@@ -170,6 +177,13 @@ void* __fastcall hook_get_inven_slot(void* self, void*, int slot) {
         return nullptr;
     }
     return ent;
+}
+
+// GetInvenSlot as `inven_wield` calls it: the game's own slot numbers work too.
+void* __fastcall wield_inven_slot(void* self, void*, int slot) {
+    if (void* item = hook_get_inven_slot(self, nullptr, slot)) return item;
+    const int real = expanded_wield_slot(slot);
+    return real == slot ? nullptr : hook_get_inven_slot(self, nullptr, real);
 }
 
 int __fastcall hook_set_inven_slot(void* self, void*, int slot, void* item) {
@@ -511,6 +525,11 @@ void* const detours[method_count] = {reinterpret_cast<void*>(hook_carry<added>),
                                      reinterpret_cast<void*>(hook_equip<equipped>), reinterpret_cast<void*>(hook_equip<unequipped>)};
 }
 
+int expanded_wield_slot(int slot) {
+    if (slot < kVanillaPerSection || slot >= inventory_slots) return slot; // the same in both, or no slot of the game's own
+    return slot / kVanillaPerSection * kExpandedPerSection + slot % kVanillaPerSection;
+}
+
 std::vector<int> game_inventory_layout(const std::vector<int>& expanded, bool player) {
     static const int player_sizes[7] = {7, 7, 7, 7, 24, 24, 7};
     std::vector<int> out(expanded.size(), -1);
@@ -704,8 +723,15 @@ int set_inventory_cap(int slots_per_section) {
     }
 
     // Install GetInvenSlot and SetInvenSlot detours first so overflow slots work immediately.
-    const HookResult rg = g_hook_get_slot.install(base + kRvaGetInvenSlot, exp_get, sizeof(exp_get),
-                                                  reinterpret_cast<void*>(&hook_get_inven_slot));
+    unsigned char exp_body[5] = {0xA1};
+    const std::uint32_t scope_depth = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(base)) + kRvaScopeDepth;
+    std::memcpy(exp_body + 1, &scope_depth, sizeof(scope_depth));
+    HookResult rg = g_hook_get_slot.install(base + kRvaGetInvenSlotBody, exp_body, sizeof(exp_body),
+                                            reinterpret_cast<void*>(&hook_get_inven_slot));
+    if (rg != HookResult::installed && rg != HookResult::already_installed) {
+        log::writef("inventory cap: hooked at the function's entry (%s)", describe(rg));
+        rg = g_hook_get_slot.install(base + kRvaGetInvenSlot, exp_get, sizeof(exp_get), reinterpret_cast<void*>(&hook_get_inven_slot));
+    }
     if (rg != HookResult::installed && rg != HookResult::already_installed) return inventory_slots;
     const HookResult rs = g_hook_set_slot.install(base + kRvaSetInvenSlot, exp_set, sizeof(exp_set),
                                                   reinterpret_cast<void*>(&hook_set_inven_slot));
@@ -736,6 +762,20 @@ int set_inventory_cap(int slots_per_section) {
     patch_bytes(base + kRvaCacheShl + 2, &new_shift, 1);
     for (const auto& site : kCmpSites) {
         patch_bytes(base + site.rva + 2, &new_total, 4);
+    }
+
+    // `inven_wield` with one of the game's own slot numbers (other mods send those).
+    const unsigned char exp_calls[2][5] = {{0xE8, 0x89, 0xA4, 0xF3, 0xFF}, {0xE8, 0x7D, 0xA4, 0xF3, 0xFF}};
+    if (std::memcmp(base + kRvaWieldCalls[0], exp_calls[0], 5) == 0 && std::memcmp(base + kRvaWieldCalls[1], exp_calls[1], 5) == 0) {
+        for (const std::uint32_t rva : kRvaWieldCalls) {
+            unsigned char call[5] = {0xE8};
+            const std::int32_t rel = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(&wield_inven_slot) -
+                                                               reinterpret_cast<std::intptr_t>(base + rva + 5));
+            std::memcpy(call + 1, &rel, sizeof(rel));
+            patch_bytes(base + rva, call, sizeof(call));
+        }
+    } else {
+        log::write("inventory cap: inven_wield is changed by another mod; it only knows the larger inventory's slot numbers");
     }
 
     // If CacheInventorySections already ran, refresh its cached section base offsets in place.

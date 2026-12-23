@@ -258,67 +258,10 @@ void release_cached_state_blocks() {
     release_cached_all_sb();
 }
 
-// Records only the ~50 D3D9 pipeline states that hud_d3d9.cpp modifies (shaders, vertex decl/FVF,
-// stream 0, stage 0 texture/samplers, stages 0-1 TSS, 22 render states, viewport, scissor rect)
-// so Capture()/Apply() avoids snapshotting and restoring all ~500 states in D3DSBT_ALL.
-IDirect3DStateBlock9* create_minimal_hud_sb(IDirect3DDevice9* d) {
-    if (FAILED(d->BeginStateBlock())) return nullptr;
-    d->SetVertexShader(nullptr);
-    d->SetPixelShader(nullptr);
-    d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-    d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-    d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-    d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-    d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-    d->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
-    d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-    d->SetRenderState(D3DRS_LIGHTING, FALSE);
-    d->SetRenderState(D3DRS_FOGENABLE, FALSE);
-    d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-    d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-    d->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
-    d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
-    d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
-    d->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
-    d->SetRenderState(D3DRS_SHADEMODE, D3DSHADE_GOURAUD);
-    d->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
-    d->SetRenderState(D3DRS_DEPTHBIAS, 0);
-    d->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, 0);
-    d->SetRenderState(D3DRS_WRAP0, 0);
-    d->SetRenderState(D3DRS_ANTIALIASEDLINEENABLE, FALSE);
-    d->SetTextureStageState(0, D3DTSS_RESULTARG, D3DTA_CURRENT);
-    d->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
-    d->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
-    d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
-    d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-    d->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-    d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
-    d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-    d->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-    d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
-    d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
-    d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-    d->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-    d->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
-    d->SetSamplerState(0, D3DSAMP_MIPMAPLODBIAS, 0);
-    d->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 0);
-    d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-    d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-    d->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-    d->SetVertexDeclaration(nullptr);
-    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
-    d->SetStreamSource(0, nullptr, 0, 0);
-    d->SetTexture(0, nullptr);
-    D3DVIEWPORT9 vp = {0, 0, 1, 1, 0.0f, 1.0f};
-    d->SetViewport(&vp);
-    RECT rc = {0, 0, 1, 1};
-    d->SetScissorRect(&rc);
-    IDirect3DStateBlock9* sb = nullptr;
-    if (FAILED(d->EndStateBlock(&sb))) return nullptr;
-    return sb;
-}
-
+// Both are whole D3DSBT_ALL blocks. Never BeginStateBlock (0.8 to 0.8.3 recorded a smaller block with it):
+// BeginStateBlock/EndStateBlock of Windows' d3d9 write the device's method table anew, which removes the
+// hooks other mods keep there for good (Weapon Wheel's Present, for example). A whole block costs about
+// 14 microseconds more per frame.
 // The vertex streams whose offset a reused state block would lose (see D3D9SavedState). Works on a
 // pure device too: GetStreamSource is not among the methods it refuses.
 struct StreamOffsets {
@@ -583,7 +526,11 @@ bool d3d9_save_hud_state(void* device, D3D9SavedState& out) {
     if (!cached_hud_sb_in_use && !cached_hud_sb_failed) {
         if (cached_hud_sb && cached_hud_sb_dev != d) release_cached_hud_sb();
         if (!cached_hud_sb) {
-            __try { cached_hud_sb = create_minimal_hud_sb(d); } __except (EXCEPTION_EXECUTE_HANDLER) { cached_hud_sb = nullptr; }
+            __try {
+                if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &cached_hud_sb))) cached_hud_sb = nullptr;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                cached_hud_sb = nullptr;
+            }
             if (cached_hud_sb) cached_hud_sb_dev = d;
             else cached_hud_sb_failed = true;
         }
@@ -594,8 +541,8 @@ bool d3d9_save_hud_state(void* device, D3D9SavedState& out) {
                 cached_hud_sb_in_use = true;
                 out.block = cached_hud_sb;
                 out.reused = true;
-                StreamOffsets streams; // the HUD pass only uses stream 0
-                __try { read_stream_offsets(d, streams, 1); } __except (EXCEPTION_EXECUTE_HANDLER) { std::memset(&streams, 0, sizeof(streams)); }
+                StreamOffsets streams;
+                __try { read_stream_offsets(d, streams, 16); } __except (EXCEPTION_EXECUTE_HANDLER) { std::memset(&streams, 0, sizeof(streams)); }
                 stream_offsets_out(streams, out);
                 return true;
             }

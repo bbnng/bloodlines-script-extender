@@ -1977,6 +1977,9 @@ static void test_inventory() {
             CHECK(placed == 224 && *std::max_element(count.begin(), count.end()) == 1);
         }
     }
+    CHECK(expanded_wield_slot(0) == 0 && expanded_wield_slot(31) == 31 && expanded_wield_slot(32) == 256 &&
+          expanded_wield_slot(37) == 261 && expanded_wield_slot(223) == 6 * 256 + 31);
+    CHECK(expanded_wield_slot(-1) == -1 && expanded_wield_slot(224) == 224 && expanded_wield_slot(256) == 256);
     SECTION("game entities and inventory");
     static FakeEntity player, sword, pack, npc;
     std::memset(fake_list, 0, sizeof(fake_list));
@@ -5137,6 +5140,14 @@ static void growing_device(void* user, int, void*) {
     ++s.calls;
     if (s.calls < 4) add_device_callback(9876, growing_device, user);
 }
+// Another mod's hook in the device's method table, as Weapon Wheel and other overlays put it there.
+typedef HRESULT(WINAPI* PresentFn)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+static PresentFn mod_present_original = nullptr;
+static int mod_present_calls = 0;
+static HRESULT WINAPI mod_present(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND w, const RGNDATA* r) {
+    ++mod_present_calls;
+    return mod_present_original(d, a, b, w, r);
+}
 // BLSE's reused state blocks on a real Direct3D 9 device (skipped without one): every vertex stream comes back
 // with its offset, which IDirect3DStateBlock9::Capture does not update, and a Reset works once BLSE let go.
 void test_d3d9_state_blocks() {
@@ -5174,7 +5185,17 @@ void test_d3d9_state_blocks() {
     box.id = "b";
     box.kind = HudKind::box;
     box.w = box.h = 0.5f;
+    void** const methods = *reinterpret_cast<void***>(d);
     for (int round = 0; round < 2; ++round) { // the second one after a Reset, with new blocks
+        // BeginStateBlock writes the method table anew: BLSE's first HUD frame removed other mods' hooks (0.8 to 0.8.3).
+        constexpr int kPresent = 17;
+        if (methods[kPresent] != reinterpret_cast<void*>(&mod_present)) {
+            mod_present_original = reinterpret_cast<PresentFn>(methods[kPresent]);
+            DWORD old = 0;
+            CHECK(VirtualProtect(methods + kPresent, sizeof(void*), PAGE_EXECUTE_READWRITE, &old));
+            methods[kPresent] = reinterpret_cast<void*>(&mod_present);
+        }
+        std::vector<void*> table_before(methods, methods + 119);
         for (const UINT offset : {48u, 0u, 96u, 16u}) {
             CHECK(SUCCEEDED(d->BeginScene()));
             d->SetStreamSource(0, game, offset, 24);
@@ -5198,6 +5219,10 @@ void test_d3d9_state_blocks() {
             CHECK(stream_is(0, offset, 24) && stream_is(1, offset + 32, 16));
             CHECK(SUCCEEDED(d->EndScene()));
         }
+        CHECK(std::equal(table_before.begin(), table_before.end(), methods));
+        mod_present_calls = 0;
+        d->Present(nullptr, nullptr, nullptr, nullptr);
+        CHECK(mod_present_calls == 1);
         simulate_device_release_for_tests();
         CHECK(d->Reset(&pp) == D3D_OK); // fails while BLSE still holds a state block or its vertex buffer
         simulate_device_restore_for_tests();

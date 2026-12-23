@@ -89,8 +89,7 @@ struct D3D9SavedState {
 bool d3d9_save_state(void* device, D3D9SavedState& saved);
 void d3d9_restore_state(void* device, D3D9SavedState& saved);
 // Lightweight save/restore for BLSE's own HUD pass, which never changes render targets or depth
-// stencil: a reused block of just the states hud_d3d9.cpp sets (create_minimal_hud_sb), without
-// per-frame SetRenderTarget flushes; a fresh D3DSBT_ALL block if that is unavailable.
+// stencil: a reused block without per-frame SetRenderTarget flushes; a fresh one if that is unavailable.
 bool d3d9_save_hud_state(void* device, D3D9SavedState& saved);
 void d3d9_restore_hud_state(void* device, D3D9SavedState& saved);
 void set_internal_device_release(void (*fn)());

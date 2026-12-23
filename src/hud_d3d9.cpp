@@ -845,7 +845,6 @@ void safe_release(IUnknown* p) {
 
 HudD3D9Pass* g_active_pass = nullptr;
 void* g_cached_device = nullptr;
-IDirect3DStateBlock9* g_hud_state_block = nullptr;
 IDirect3DVertexBuffer9* g_dyn_vb = nullptr;
 std::size_t g_dyn_vb_verts = 0;
 std::size_t g_dyn_vb_pos = 0;
@@ -1209,8 +1208,6 @@ void release_d3d9_textures() {
     g_cursor_tex.tex = nullptr;
     g_cursor_tex.tex_w = g_cursor_tex.tex_h = g_cursor_tex.w = g_cursor_tex.h = 0;
     g_cursor_tex.scale_key = 0;
-    safe_release(g_hud_state_block);
-    g_hud_state_block = nullptr;
     safe_release(g_dyn_vb);
     g_dyn_vb = nullptr;
     g_dyn_vb_verts = 0;
@@ -1351,7 +1348,7 @@ bool ensure_cursor_texture(IDirect3DDevice9* d, int screen_h) {
 // ================================================================ D3D9 state and the stream
 
 // Applies all static 2D HUD render/TSS/sampler states (starting in textured FVF mode so the first
-// atlas batch needs zero mode switches). Recorded once per device into g_hud_state_block.
+// atlas batch needs zero mode switches). Set directly, not recorded: see draw_callbacks.cpp (BeginStateBlock).
 void emit_hud_base_states(IDirect3DDevice9* d) {
     d->SetVertexShader(nullptr);
     d->SetPixelShader(nullptr);
@@ -1409,12 +1406,7 @@ void setup_common_state(IDirect3DDevice9* d, int screen_w, int screen_h) {
     }
     D3DVIEWPORT9 vp = {0, 0, vw, vh, 0.0f, 1.0f};
     d->SetViewport(&vp);
-    if (!g_hud_state_block && SUCCEEDED(d->BeginStateBlock())) {
-        emit_hud_base_states(d);
-        if (FAILED(d->EndStateBlock(&g_hud_state_block))) g_hud_state_block = nullptr;
-    }
-    if (g_hud_state_block) g_hud_state_block->Apply();
-    else emit_hud_base_states(d);
+    emit_hud_base_states(d);
 }
 
 void set_color_mode(IDirect3DDevice9* d, HudD3D9Pass& pass) {

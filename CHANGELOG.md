@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.4 (2026-12-23)
+
+- **Weapon Wheel, Phone, Cheat Menu and other mods that draw over the game** no longer stop working. Since 0.8, they disappeared for the rest of the session as soon as BLSE drew anything on screen for a mod, for example Gunplay's first hit marker or GiltUI's HUD.
+- **Weapon Wheel with GiltUI:** the wheel did not open and the game stuttered while it searched for the player's weapons. It did not recognize the game once the larger inventory was on. Mods that wield a weapon by the game's own slot numbers (`inven_wield`) now also get the right one there.
+
 ## 0.8.3 (2026-12-23)
 
 - **What a trait really costs, for character sheets:** plugins can ask for any Attribute, Ability or Discipline of the player: its value, its limits and the price of the next point (`player_trait`). The game itself answers, so changes made by other mods (Generation, for example) are included, and for `BloodPool` it tells how much blood the player can hold. See [player_trait](docs/plugins/world-and-data.md#player_trait).

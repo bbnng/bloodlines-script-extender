@@ -38,5 +38,8 @@ void inventory_save_end();
 // The game's own slots (0..223, -1 none left) for items in the slots of the larger inventory, given
 // in ascending order. Exposed for the tests.
 std::vector<int> game_inventory_layout(const std::vector<int>& expanded, bool player);
+// With the larger inventory: where the item is that other mods find at place `slot` of the character's own
+// array of 224 (sections of 32), which is the number they give `inven_wield`. Exposed for the tests.
+int expanded_wield_slot(int slot);
 }
 #endif
