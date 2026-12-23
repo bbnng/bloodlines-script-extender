@@ -501,6 +501,7 @@ Every field, grouped by subject, with the page where it is described in full. "S
 | [`time_scale`, `time_scale_current`](world-and-data.md#game-speed) | 0.7 | Slow motion and a near stop, shared by mods |
 | [`camera_override_ex`](world-and-data.md#camera_view-camera_override) | 0.7 | The camera hold, also in first person |
 | [`camera_shift`, `player_motion`](world-and-data.md#camera_shift-player_motion) | 0.8.1 | Moving the view a little (head bob, shake); how fast the player moves |
+| [`player_trait`](world-and-data.md#player_trait) | 0.8.3 | An Attribute, Ability or Discipline of the player: value, limits, price of the next point, as the game's character sheet has them |
 | [`hud_prepare_image`](interface.md#hud_sprite-hud_sprite_uv-hud_image_size-hud_prepare_image) | 0.8.1 | Getting a picture ready before it is shown |
 | [`hud_text_arc`](interface.md#hud_line-hud_polygon-hud_circle-hud_ring-hud_rotate-hud_font) | 0.8.1 | Text along a circle; `hud_rotate` also turns text |
 | [`hide_game_hud`, `game_hud_hidden`](interface.md#hide_game_hud-game_hud_hidden) | 0.7 | Hiding the game's HUD, shared by mods |

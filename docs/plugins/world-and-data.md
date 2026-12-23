@@ -1199,6 +1199,38 @@ host->camera_override(host->context, eye, down);   /* look straight down from ab
 /* later */ host->camera_override(host->context, NULL, NULL);
 ```
 
+### player_trait
+
+```c
+int player_trait(void *context, const char *trait, int rank, BLSE_PlayerTrait *out);   /* 0.8.3 */
+```
+
+One of the player's traits as the game's own character sheet works it out: how high it is, how high it can go and what the next point costs. When to use it: for your own character sheet or HUD. Never write prices, limits or the size of the blood pool into your plugin: other mods change them, in `stats.txt` or while the game runs, and your sheet would show the wrong numbers. This function asks the game each time, so those changes are in its answer.
+
+- `trait`: the trait's `InternalName` from `vdata/system/stats.txt` (upper or lower case does not matter): an Attribute such as `"Strength"` (`"BloodPool"`, `"Humanity"` and `"Masquerade"` are Attributes too), an Ability such as `"Brawl"`, or a Discipline such as `"Auspex"`.
+- `rank`: `cost` is the price of the step from this rank to the next one. `-1` means from the rank the player has now. Use higher ranks to show what several points would cost.
+- `out`: set `struct_size` to `sizeof(BLSE_PlayerTrait)` first.
+
+| Field | What it is |
+|---|---|
+| `kind` | 0 Attribute, 1 Ability, 2 Discipline |
+| `base` | The points the character has, without effects. A Discipline they do not have: -1 |
+| `value` | The same with effects, such as Blood Buff or heavy clothes |
+| `max` | The most it can be. For `"BloodPool"`: how much blood the player can hold |
+| `buy_max` | The highest rank experience can buy |
+| `cost` | The experience that step costs, or -1 if it cannot be bought |
+| `name` | The name on the game's own sheet, in the game's code page (not always UTF-8) |
+
+Returns 1, or 0 outside a level, for an unknown trait, or if it is not available. With Memory Expansion's process split it works in both processes: the window process has the limits and prices its character sheet offers, the world process has the true values. The game sends traits to the window as numbers from 0 to 15 only, so read `"BloodPool"` in the world process when a mod may allow more than 15.
+
+```c
+BLSE_PlayerTrait t = {sizeof(t)};
+if (BLSE_HOST_HAS(host, player_trait) && host->player_trait(host->context, "Brawl", -1, &t)) {
+    if (t.cost >= 0) printf("Brawl %d, the next point costs %d experience\n", t.base, t.cost);
+    else printf("Brawl %d, cannot be raised further\n", t.base);
+}
+```
+
 ### camera_shift, player_motion
 
 ```c

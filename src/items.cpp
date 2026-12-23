@@ -357,6 +357,8 @@ void set_client_item_tree(const void* t) {
 bool item_info(const char* classname, ItemInfo& out) {
     if (!tree || !classname || !*classname) return false;
     const unsigned char* r = find_record(tree, classname);
+    // The split's window has no world: what it knows, item_set changes included, is in client.dll's records.
+    if (!r && split_role() == split_screen) r = find_record(find_client_tree(), classname);
     if (!r) return false;
     char text[0x2000];
     copy_field(r, item_classname, 128, text, 128);

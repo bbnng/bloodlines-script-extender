@@ -116,15 +116,21 @@ bool loading_fading() {
 }
 // 0..255: how much of the overlay shows (255 = all; less while the loading screen fades out).
 int overlay_opacity = 255;
+DWORD reveal_since = 0, reveal_seen = 0; // when this fade was first and last seen; first 0: none
 int loading_reveal() {
-    if (!loading_panel || !loading_fading()) return 255;
+    if (!loading_panel || !loading_fading()) { reveal_since = 0; return 255; }
     __try {
         const auto* panel = static_cast<const unsigned char*>(*loading_panel);
-        if (!panel) return 255;
+        if (!panel) { reveal_since = 0; return 255; }
         int alpha = *reinterpret_cast<const volatile int*>(panel + 0x88);
         if (alpha < 0) alpha = 0;
         if (alpha > 255) alpha = 255;
-        return 255 - alpha;
+        if (alpha == 0) { reveal_since = 0; return 255; }
+        const DWORD now = GetTickCount();
+        // Asked for in every frame of a fade: after a gap it is the next level's.
+        if (!reveal_since || now - reveal_seen > 500) reveal_since = now ? now : 1;
+        reveal_seen = now;
+        return reveal_with_patience(255 - alpha, now - reveal_since);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 255;
     }
@@ -2153,6 +2159,8 @@ bool install_hud_overlay(unsigned long main_thread, const char** reason, void (*
     tick_fn = frame_tick;
     loading_checked = false; // client.dll may have been loaded again
     loading_shown = nullptr;
+    loading_panel = nullptr;
+    reveal_since = 0;
     HMODULE surface = GetModuleHandleW(L"vguimatsurface.dll");
     if (!surface) { if (reason) *reason = "vguimatsurface.dll is not loaded"; return false; }
     auto* base = reinterpret_cast<unsigned char*>(surface);

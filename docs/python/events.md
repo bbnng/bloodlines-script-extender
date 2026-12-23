@@ -36,7 +36,7 @@ How to read the entries: each gives the topic, when exactly it is sent, the payl
 | `blse.level_init` | `map + '\0' + old_map + '\0' + landmark + '\0' + loaded`; `loaded` is `'1'` when the level was restored from a save. A level transition (door, area exit) has `old_map` and `landmark` set and `loaded = '0'` |
 | `blse.level_shutdown` | `''`. Sent once per `level_init`, before the level's entities are destroyed |
 | `blse.level_change` | (b0.5.48) `map, landmark = data.split('\0')`: a level change was asked for (a door or exit, a taxi, a script; `landmark` may be `''`). It happens on a later frame, so this arrives before `level_shutdown`: a companion mod can decide who goes along (`block_companion_map`) |
-| `blse.game_frame` | `'1'` if the game simulated this frame, `'0'` if paused. Sent every server frame: keep the handler cheap |
+| `blse.game_frame` | `'1'` if the game simulated this frame, `'0'` if paused. Sent every server frame (usually none while a tutorial popup or the Esc menu pauses the game; `blse.ui_frame` still comes): keep the handler cheap |
 | `blse.game_loaded` | The map name. Sent once on the first server frame after a save game was loaded and restored |
 | `blse.before_save` | The map name. Sent right before the game writes a save: a save game, an autosave, or the current level's state at a level transition. Messages still queued for Python (entity outputs, damage, ...) are delivered first, then this one, immediately, so attributes set on `G` in any of them are in the save (b0.5.9) |
 | `blse.game_saved` | `name + '\0' + ok`: a save was written (`ok` `'1'`) or failed (`'0'`). `name` is the save's name as the game passed it: `'autosave'`, `'quick'`, `'Vampire-011.sav'` (b0.5.27) |

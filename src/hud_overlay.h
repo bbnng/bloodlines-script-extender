@@ -352,6 +352,13 @@ void set_hud_surface_for_tests(void* surface, unsigned long thread);
 // For blse_debug: textures bound to materials (with vgui/white) and fonts made so far.
 // Both are capped: 32 + 1 textures, 89 sized default fonts + 64 named fonts.
 void hud_resource_counts(std::size_t& textures, std::size_t& fonts);
+// How much of the overlay shows (0..255) while the loading screen fades out: as much as the game has uncovered.
+// The game fades by its own time, which a mod's menu can stop (time_scale): then the menu would stay all but
+// invisible, so after the second the fade takes, real time uncovers it.
+constexpr int reveal_with_patience(int uncovered, unsigned long waited_ms) {
+    const int by_time = waited_ms <= 1000 ? 0 : waited_ms >= 1300 ? 255 : static_cast<int>((waited_ms - 1000) * 255 / 300);
+    return uncovered > by_time ? uncovered : by_time;
+}
 // True once CLoadingDiscPanel has started its post-load fade-out (the 3D world is live underneath).
 bool is_loading_fading();
 

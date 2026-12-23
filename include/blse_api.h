@@ -1642,6 +1642,11 @@ typedef struct BLSE_HudLiveState {
     char pickup_class[64];        /* item classname ("item_w_thirtyeight", "item_a_hvy_leather", ...) */
     char pickup_name[96];         /* resolved printname / ammoprintname (UTF-8) */
     char use_key[16];             /* player's bound +use key label (e.g. "E") */
+    /* 0.8.3: the view, and the game's own crosshair */
+    int32_t third_person;         /* 1 while the game shows the player from outside (also with a camera mod) */
+    int32_t crosshair;            /* 1 while the game itself has a crosshair for the middle of the screen (hidden
+                                   * or not by hide_game_hud_parts). In third person it normally has none: it marks
+                                   * the target in the world instead. */
 } BLSE_HudLiveState;
 typedef int (BLSE_CALL *BLSE_HudLiveStateFn)(void *context, BLSE_HudLiveState *out);
 /* D3D9 Gaussian silhouette-outline aura for targeted interactable props (0.8).
@@ -1694,6 +1699,28 @@ typedef struct BLSE_WeaponAmmo {
     int32_t reserve;       /* rounds carried for it besides the clip, -1 if it uses no ammunition */
 } BLSE_WeaponAmmo;
 typedef int (BLSE_CALL *BLSE_WeaponAmmoFn)(void *context, const char *classname, BLSE_WeaponAmmo *out);
+/* One of the player's traits as the game's own character sheet works it out (0.8.3; for character sheets
+ * and HUDs): never write its limits, prices or maximums into your plugin, mods change them. The game's
+ * functions are asked each time, so changes in stats.txt, by a hook or for this one character all count.
+ * trait: the InternalName from vdata/system/stats.txt, any case: an Attribute ("Strength", also "BloodPool",
+ *   "Humanity", "Masquerade", "Experience"), an Ability ("Brawl") or a Discipline ("Auspex").
+ * rank: `cost` is the price of the step from this rank to the next; -1: from the rank the player has now.
+ * Set struct_size to sizeof(BLSE_PlayerTrait) first. Main thread, a running level. Returns 1, or 0 for an
+ * unknown trait or if it is not available (another game DLL; logged once).
+ * In the split both processes answer: the world's has the true values and maximums and the price that is
+ * paid; the window's has what its character sheet offers, but the game sends it traits as numbers from 0 to
+ * 15 only, so read "BloodPool" and its max in the world's process. */
+typedef struct BLSE_PlayerTrait {
+    uint32_t struct_size;
+    int32_t kind;          /* 0 Attribute, 1 Ability, 2 Discipline */
+    int32_t base;          /* the points the character has, without effects (a Discipline they lack: -1) */
+    int32_t value;         /* the same with effects (clothes, Blood Buff, ...) */
+    int32_t max;           /* the most it can be: for "BloodPool" the size of the blood pool */
+    int32_t buy_max;       /* the highest rank that can be bought with experience */
+    int32_t cost;          /* experience for that step, -1 if it cannot be bought (limit reached, not for sale) */
+    char name[64];         /* its name on the game's sheet, in the game's own code page */
+} BLSE_PlayerTrait;
+typedef int (BLSE_CALL *BLSE_PlayerTraitFn)(void *context, const char *trait, int rank, BLSE_PlayerTrait *out);
 /* Main menu and loading screen (0.8; for interface mods that restyle them).
  * menu_backdrop shows an image file (as for hud_sprite: "materials/mymod/menu.jpg"; PNG, JPG, ...) in
  * place of a screen's own picture: "game_menu" (the main menu and the Esc menu: the game's 3D menu scene
@@ -2203,6 +2230,8 @@ typedef struct BLSE_HostAPI {
     BLSE_PlayerMotionFn player_motion;
     /* --- 0.8.1: text along a circle --- */
     BLSE_HudTextArcFn hud_text_arc;
+    /* --- 0.8.3: the player's traits, their limits and prices --- */
+    BLSE_PlayerTraitFn player_trait;
 } BLSE_HostAPI;
 
 typedef int (BLSE_CALL *BLSE_PluginLoadFn)(const BLSE_HostAPI *host);
@@ -2266,7 +2295,9 @@ typedef struct BLSE_PluginInfo {
  * to Python at the next safe point (still before the change). In Python: map, landmark = data.split('\0') */
 #define BLSE_MSG_LEVEL_CHANGE "blse.level_change"
 /* Published after every server frame. Payload: 1 byte, '1' if the game simulated this frame
- * (not paused), else '0'. Subscribers run every frame: keep them cheap. */
+ * (not paused), else '0'. Subscribers run every frame: keep them cheap. While a tutorial popup or the Esc
+ * menu pauses the game there are no server frames, so it does not come: use BLSE_MSG_UI_FRAME for
+ * what has to be drawn then. */
 #define BLSE_MSG_GAME_FRAME "blse.game_frame"
 /* (0.8) Every frame the game paints its interface (main thread, just before draw callbacks and the
  * HUD overlay are drawn, so HUD elements changed here show in this frame): also at the main menu, in the

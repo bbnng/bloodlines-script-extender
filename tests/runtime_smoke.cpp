@@ -22,7 +22,7 @@ int wmain(int argc, wchar_t** argv) {
     char buf[8192] = {}; DWORD n = 0;
     ReadFile(f, buf, sizeof(buf) - 1, &n, nullptr);
     CloseHandle(f);
-    const char* expected[] = {"BLSE 0.8.2 starting", "build profile: unknown", "Python: vampire_python21.dll is not loaded",
+    const char* expected[] = {"BLSE 0.8.3 starting", "build profile: unknown", "Python: vampire_python21.dll is not loaded",
                               "0 plugin(s) loaded", "startup complete", "engine restart #1"};
     for (const char* e : expected) if (!std::strstr(buf, e)) { std::printf("runtime smoke: missing log line '%s'\n%s", e, buf); return 7; }
     std::puts("runtime smoke test passed");

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.3 (2026-12-23)
+
+- **What a trait really costs, for character sheets:** plugins can ask for any Attribute, Ability or Discipline of the player: its value, its limits and the price of the next point (`player_trait`). The game itself answers, so changes made by other mods (Generation, for example) are included, and for `BloodPool` it tells how much blood the player can hold. See [player_trait](docs/plugins/world-and-data.md#player_trait).
+- **The view and the game's crosshair:** `hud_live_state` also tells whether the player is seen in third person, with camera mods too, and whether the game itself has a crosshair for the middle of the screen.
+- **Menus opened right after a level loads:** a menu mod that pauses the game (GiltUI) also stopped the loading screen's fade-out, and the menu stayed almost invisible until it was closed. The HUD overlay no longer waits for that fade longer than it normally takes.
+- **Changed item prices in split mode:** `item_info` in the game window now sees prices, names and weights that a mod changed with `item_set`. It read them from the item's file before.
+
 ## 0.8.2 (2026-12-23)
 
 - **Main menu buttons that did nothing, with button sounds:** as soon as a mod gave the main menu's buttons sounds (`set_button_sound`) or listened to `blse.menu_hover`, `menu_press` on them did nothing and still returned 1. With GiltUI, every button of the main menu except Mod Configuration was dead then.

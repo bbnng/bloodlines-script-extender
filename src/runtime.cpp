@@ -78,6 +78,7 @@
 #include "subtitle_hud.h"
 #include "sign_hud.h"
 #include "barter_hud.h"
+#include "player_trait.h"
 #include "main_menu_press.h"
 #include "screen_backdrop.h"
 #include "screen_capture.h"
@@ -478,6 +479,7 @@ void attach_console(State& s, bool final) {
     init_dialog_hud(plugin_log);                       // 0.8: the game's dialogue box
     init_subtitle_hud(plugin_log);                     // 0.8: ambient NPC subtitles (CHudChatLine)
     init_sign_hud(plugin_log);                         // 0.8: tutorial popups (CSignUI) & quest InfoBar notices
+    init_player_trait(plugin_log);                    // 0.8.3: trait limits and prices as the character sheet has them
     init_barter_hud(plugin_log);                       // 0.8: shop barter state, actions & VBarterUI suppression
     init_terminal(plugin_log);                         // 0.8: in-game computer terminals
     init_main_menu_press(plugin_log);
@@ -841,6 +843,7 @@ void restart(State& s) {
     subtitle_hud_engine_restart();
     sign_hud_engine_restart();
     barter_hud_engine_restart();
+    player_trait_engine_restart();
     terminal_engine_restart();
     dialog_hud_engine_restart();
     weapon_select_engine_restart();

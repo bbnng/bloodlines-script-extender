@@ -75,6 +75,9 @@ constexpr std::uint32_t rva_get_max_ammo     = 0x079050; // CAmmoDef::MaxCarry(_
 constexpr std::uint32_t rva_get_player_ammo  = 0x097F80; // C_BasePlayer::GetAmmoCount(__thiscall, this=player)
 constexpr std::uint32_t rva_get_active_wpn   = 0x099BD0;
 constexpr std::uint32_t rva_feed_blood_cur   = 0x3EDE94;
+constexpr std::uint32_t rva_input            = 0x27BA58; // CInput*
+constexpr std::uint32_t rva_crosshair        = 0x3EEF38; // CTargeted: the crosshair picture, null for none
+constexpr int slot_is_third_person           = 29;
 constexpr std::uint32_t rva_ironsights_hook  = 0x063D79; // CTargeted::Paint jump installed by vtmb-ironsights.vtm
 constexpr std::uint32_t rva_te_groups_global = 0x5F8B98; // global CVTraitEffectGroup_t* vector (+4 count, +8 ptr)
 constexpr std::uint32_t rva_get_trait_name   = 0x160740; // const char* (__thiscall*)(CVTraitEffect_t*)
@@ -1330,7 +1333,7 @@ void read_pickup_target_raw(unsigned char* base, void* player, BLSE_HudLiveState
     }
 }
 
-bool read_hud_live_state_raw(HMODULE m, BLSE_HudLiveState& out, bool include_status_effects, bool include_active_discs, bool include_progress, bool include_pickup) {
+bool read_hud_live_state_raw(HMODULE m, BLSE_HudLiveState& out, bool include_status_effects, bool include_active_discs, bool include_progress, bool include_pickup, bool include_view) {
     auto* base = reinterpret_cast<unsigned char*>(m);
     __try {
         void* player = *reinterpret_cast<void**>(base + rva_local_player);
@@ -1476,6 +1479,14 @@ bool read_hud_live_state_raw(HMODULE m, BLSE_HudLiveState& out, bool include_sta
         if (include_pickup) {
             read_pickup_target_raw(base, player, out);
         }
+        if (include_view) {
+            // As the game's weapons ask before they set the crosshair (C_BaseCombatWeapon::DrawCrosshair
+            // 0x9B9E0): CInput::CAM_IsThirdPerson, slot 29. Camera mods answer it too.
+            void* input = *reinterpret_cast<void**>(base + rva_input);
+            typedef int(__fastcall* ThirdPersonFn)(void*, void*);
+            out.third_person = input && (*reinterpret_cast<ThirdPersonFn**>(input))[slot_is_third_person](input, nullptr) ? 1 : 0;
+            out.crosshair = *reinterpret_cast<void**>(base + rva_crosshair) ? 1 : 0;
+        }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -1576,6 +1587,7 @@ bool read_hud_live_state(BLSE_HudLiveState& out) {
     constexpr std::size_t kStatusEnd = offsetof(BLSE_HudLiveState, active_disc_count);
     constexpr std::size_t kDiscEnd = offsetof(BLSE_HudLiveState, progress_active);
     constexpr std::size_t kProgEnd = offsetof(BLSE_HudLiveState, use_hl_type);
+    constexpr std::size_t kPickupEnd = offsetof(BLSE_HudLiveState, third_person);
     const std::size_t sz = out.struct_size ? out.struct_size : sizeof(BLSE_HudLiveState);
     if (sz < kMinSize) return false;
     const std::size_t clear_sz = (std::min)(sz, sizeof(BLSE_HudLiveState));
@@ -1583,7 +1595,7 @@ bool read_hud_live_state(BLSE_HudLiveState& out) {
     out.struct_size = static_cast<std::uint32_t>(sz);
     HMODULE m = check_client();
     if (!m) return false;
-    return read_hud_live_state_raw(m, out, sz >= kStatusEnd, sz >= kDiscEnd, sz >= kProgEnd, sz >= sizeof(BLSE_HudLiveState));
+    return read_hud_live_state_raw(m, out, sz >= kStatusEnd, sz >= kDiscEnd, sz >= kProgEnd, sz >= kPickupEnd, sz >= sizeof(BLSE_HudLiveState));
 }
 
 } // namespace blse

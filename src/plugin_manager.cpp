@@ -52,6 +52,7 @@
 #include "inventory.h"
 #include "sign_hud.h"
 #include "barter_hud.h"
+#include "player_trait.h"
 #include "fx_screen.h"
 #include "screen_backdrop.h"
 #include "split_link.h"
@@ -935,7 +936,7 @@ LoadResult PluginManager::load(const std::wstring& path, DWORD* system_error) {
               transition_defer, transition_commit, game_hud_suppressed, chargen_can_accept, menu_input_flags,
               hud_cursor_image, player_name, sign_state, barter_state, barter_action, hud_live_state,
               fx_prop_highlight, menu_block_key, close_sign, set_inventory_cap, music_while_paused, weapon_ammo,
-              hud_prepare_image, camera_shift, player_motion, hud_text_arc};
+              hud_prepare_image, camera_shift, player_motion, hud_text_arc, player_trait};
     const BLSE_HostAPI* api = &s->api;
     int accepted = 0;
     bool ok = true;
@@ -3881,6 +3882,12 @@ int BLSE_CALL PluginManager::barter_action(void* ctx, int action, int entity_ind
     try { return run_barter_action(action, entity_index) ? 1 : 0; } catch (...) { return 0; }
 }
 
+int BLSE_CALL PluginManager::player_trait(void* ctx, const char* trait, int rank, BLSE_PlayerTrait* out) {
+    HostCallScope host_call_("player_trait");
+    auto* s = session(ctx);
+    if (!s || !out || !s->manager->on_thread()) return 0; // in the split both processes have an answer
+    try { return read_player_trait(trait, rank, *out) ? 1 : 0; } catch (...) { return 0; }
+}
 int BLSE_CALL PluginManager::hud_live_state(void* ctx, BLSE_HudLiveState* out) {
     HostCallScope host_call_("hud_live_state");
     auto* s = session(ctx);

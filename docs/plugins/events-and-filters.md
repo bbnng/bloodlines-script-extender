@@ -106,7 +106,7 @@ Topic `BLSE_MSG_LEVEL_CHANGE` (b0.5.48). A level change was asked for (a door or
 
 ### blse.game_frame
 
-Topic `BLSE_MSG_GAME_FRAME`. Published after every server frame while a level runs. Payload: one byte, `'1'` if the game simulated this frame, `'0'` if it is paused.
+Topic `BLSE_MSG_GAME_FRAME`. Published after every server frame while a level runs. Payload: one byte, `'1'` if the game simulated this frame, `'0'` if it is paused. While a tutorial popup or the Esc menu pauses the game, the server usually runs no frames and this event does not come at all: draw what has to change then at [`blse.ui_frame`](interface.md).
 
 Use it for work that has to happen continuously (update a HUD element, check a timer), or to act on something a handler inside game code noted. It runs many times a second: keep it cheap, and [unsubscribe](getting-started.md#unsubscribe) while you do not need it.
 

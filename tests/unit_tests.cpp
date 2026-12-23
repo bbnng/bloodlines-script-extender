@@ -1,5 +1,6 @@
 // BLSE unit tests: one executable, no game required. Fixture plugin DLLs are expected next to it.
 #include "build_profile.h"
+#include "player_trait.h"
 #include "fake_python.h"
 #include "log.h"
 #include "message_bus.h"
@@ -3339,7 +3340,8 @@ static void test_hud_ui_framework() {
               offsetof(BLSE_HostAPI, camera_shift) == offsetof(BLSE_HostAPI, hud_prepare_image) + sizeof(void*) &&
               offsetof(BLSE_HostAPI, player_motion) == offsetof(BLSE_HostAPI, camera_shift) + sizeof(void*) &&
               offsetof(BLSE_HostAPI, hud_text_arc) == offsetof(BLSE_HostAPI, player_motion) + sizeof(void*) &&
-          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, hud_text_arc) + sizeof(void*));
+              offsetof(BLSE_HostAPI, player_trait) == offsetof(BLSE_HostAPI, hud_text_arc) + sizeof(void*) && // 0.8.3
+          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, player_trait) + sizeof(void*));
     CHECK(BLSE_GRADIENT_NONE == static_cast<int>(HudGradient::none) && BLSE_GRADIENT_HORIZONTAL == static_cast<int>(HudGradient::horizontal) &&
           BLSE_GRADIENT_VERTICAL == static_cast<int>(HudGradient::vertical));
 }
@@ -9598,7 +9600,22 @@ static void test_073_ui_and_fx_helpers() {
           offsetof(BLSE_HudLiveState, active_disc_count) == 40 + BLSE_MAX_STATUS_EFFECTS * sizeof(BLSE_StatusEffect) &&
           offsetof(BLSE_HudLiveState, progress_active) == 40 + BLSE_MAX_STATUS_EFFECTS * sizeof(BLSE_StatusEffect) + 4 + BLSE_MAX_ACTIVE_DISCS * sizeof(BLSE_ActiveDiscipline) &&
           offsetof(BLSE_HudLiveState, use_hl_type) == offsetof(BLSE_HudLiveState, progress_active) + 20 + 64 &&
-          sizeof(BLSE_HudLiveState) == offsetof(BLSE_HudLiveState, use_hl_type) + 20 + 64 + 96 + 16);
+          offsetof(BLSE_HudLiveState, third_person) == offsetof(BLSE_HudLiveState, use_hl_type) + 20 + 64 + 96 + 16 &&
+          sizeof(BLSE_HudLiveState) == offsetof(BLSE_HudLiveState, third_person) + 8); // 0.8.3
+    CHECK(reveal_with_patience(0, 0) == 0 && reveal_with_patience(90, 900) == 90 && reveal_with_patience(20, 1000) == 20 &&
+          reveal_with_patience(20, 1150) == 127 && reveal_with_patience(20, 1300) == 255 && reveal_with_patience(255, 0) == 255);
+    CHECK(offsetof(BLSE_PlayerTrait, name) == 28 && sizeof(BLSE_PlayerTrait) == 92);
+    {   // what a step costs: the game's price, changed like the sheet's next one
+        CHECK(step_cost(6, 6, 6) == 6 && step_cost(8, 12, 6) == 16 && step_cost(5, 13, 10) == 7);
+        CHECK(step_cost(30000, 6, 6) == -1 && step_cost(10000, 10000, 10000) == -1 && step_cost(-1, 6, 6) == -1);
+        CHECK(step_cost(8, 30000, 30000) == 8 && step_cost(8, 0, 6) == 8);
+        const unsigned char call[] = {0xE8, 3, 0, 0, 0}, other[] = {0xE9, 3, 0, 0, 0};
+        CHECK(call_target(call) == call + 8 && !call_target(other) && !call_target(nullptr));
+        BLSE_PlayerTrait t{};
+        CHECK(!read_player_trait("Strength", -1, t)); // no struct_size
+        t.struct_size = sizeof(t);
+        CHECK(!read_player_trait("Strength", -1, t) && !read_player_trait("", -1, t) && !read_player_trait(nullptr, -1, t)); // no client.dll here
+    }
     CHECK(offsetof(BLSE_SubtitleState, struct_size) == 0 && offsetof(BLSE_SubtitleState, lines) == 12);
     CHECK(offsetof(BLSE_SignState, struct_size) == 0 && offsetof(BLSE_SignState, text) == 148);
     CHECK(offsetof(BLSE_BarterState, struct_size) == 0 && offsetof(BLSE_BarterState, merchant_items) == 184);
