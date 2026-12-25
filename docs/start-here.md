@@ -192,7 +192,7 @@ That's it: a complete mod with a changed item, a new item and a merchant selling
 ## Before you share your mod
 
 - **Zip it starting with `Bin`** (`Bin/loader/blse/mods/my_first_mod/...`), so players extract it into the game folder and are done. See [packing your mod](mod-structure.md#for-modders-packing-your-mod).
-- **Tell players to keep it installed** while they play a game they started with it. A save that holds an item your mod added **cannot be loaded without the mod**: the game crashes when it tries. Say this on your mod's page.
+- **Tell players to keep it installed** while they play a game they started with it. A save still loads without the mod, but the items your mod added are gone from it, also when the mod comes back later. Say this on your mod's page.
 - **Keep your class names** once you have released the mod: renaming an item, or changing its template in `items.txt`, breaks players' saves that hold it.
 - **Need another mod?** Name it in `mod.ini` (`requires = other_mod_folder`), and BLSE switches your mod off with a clear message if it is missing. See [mod.ini](python/mod-folders.md#modini).
 

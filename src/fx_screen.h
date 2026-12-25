@@ -49,12 +49,17 @@ struct ScreenOverlay {
     void* handle = nullptr;     // the IMaterial (game side)
     void* handle_module = nullptr; // the MaterialSystem.dll it came from
     bool pure_blur = false;     // VMT is a pure _rt_FullFrameFB $blur material (eligible for jitter-free D3D9 blur)
+    bool no_alpha = false;      // its shader draws at full strength whatever the alpha: BLSE blends it (0.8.5)
     bool from_link = false;     // 0.7.2: received from the world process over the split link
 };
 
 enum class OverlayResult { ok, invalid, full, unavailable, no_material, no_overlay };
 const char* describe(OverlayResult r);
 bool valid_overlay_material(const char* name); // 1-127 of [A-Za-z0-9_/.-], no "..", no drive or leading '/'
+// The shader ignores the opacity it is given (the game's RedVision, whose look has no strength).
+bool ignores_alpha_vmt_text(const std::string& vmt_text);
+// Whether the picture under a pure blur is held still: behind menus and in a near stop, never during play.
+bool blur_holds_still(bool screen_open, bool cursor_mode, float speed);
 // Pure VMT classifier for jitter-free D3D9 Kawase blur (ScreenFeedback + $blur + _rt_FullFrameFB,
 // without distortion/refract/tint/additive shader parameters). Exposed for offline tests.
 bool is_pure_blur_vmt_text(const std::string& vmt_text);

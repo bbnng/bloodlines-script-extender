@@ -6,6 +6,7 @@
 #include "split_bridge.h"
 #include "split_link.h"
 #include <windows.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -43,34 +44,40 @@ const char* dialog_reply_text(const char* shown, int& level) {
     return text;
 }
 
+std::string game_text_utf8(const std::string& text) {
+    if (std::all_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; })) return text;
+    const int len = static_cast<int>(text.size());
+    const int wide = MultiByteToWideChar(CP_ACP, 0, text.data(), len, nullptr, 0);
+    if (wide <= 0) return text;
+    std::wstring w(static_cast<std::size_t>(wide), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, text.data(), len, &w[0], wide);
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, w.data(), wide, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) return text;
+    std::string utf8(static_cast<std::size_t>(bytes), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), wide, &utf8[0], bytes, nullptr, nullptr);
+    return utf8;
+}
+
 void dialog_text_utf8(const char* in, char* out, std::size_t capacity) {
     if (!out || !capacity) return;
     out[0] = 0;
     if (!in || !*in) return;
-    bool ascii = true;
-    std::size_t len = 0;
-    for (; in[len]; ++len) if (static_cast<unsigned char>(in[len]) >= 0x80) ascii = false;
-    std::string utf8;
-    if (ascii) utf8.assign(in, len);
-    else {
-        const int wide = MultiByteToWideChar(CP_ACP, 0, in, static_cast<int>(len), nullptr, 0);
-        if (wide > 0) {
-            std::wstring w(static_cast<std::size_t>(wide), L'\0');
-            MultiByteToWideChar(CP_ACP, 0, in, static_cast<int>(len), &w[0], wide);
-            const int bytes = WideCharToMultiByte(CP_UTF8, 0, w.data(), wide, nullptr, 0, nullptr, nullptr);
-            if (bytes > 0) {
-                utf8.assign(static_cast<std::size_t>(bytes), '\0');
-                WideCharToMultiByte(CP_UTF8, 0, w.data(), wide, &utf8[0], bytes, nullptr, nullptr);
-            }
-        }
-        if (utf8.empty()) utf8.assign(in, len);
-    }
-    std::size_t n = utf8.size();
+    copy_utf8(game_text_utf8(in), out, capacity);
+}
+
+std::size_t utf8_fit(const std::string& text, std::size_t capacity) {
+    if (!capacity) return 0;
+    std::size_t n = text.size();
     if (n > capacity - 1) {
         n = capacity - 1;
-        while (n > 0 && (static_cast<unsigned char>(utf8[n]) & 0xC0) == 0x80) --n; // not inside a character
+        while (n > 0 && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80) --n;
     }
-    std::memcpy(out, utf8.data(), n);
+    return n;
+}
+void copy_utf8(const std::string& text, char* out, std::size_t capacity) {
+    if (!out || !capacity) return;
+    const std::size_t n = utf8_fit(text, capacity);
+    std::memcpy(out, text.data(), n);
     out[n] = 0;
 }
 
@@ -88,6 +95,11 @@ const unsigned char is_active_code[7] = {0x8A, 0x81, 0xB4, 0x01, 0x00, 0x00, 0xC
 constexpr int slot_paint = 98, slot_is_active = 116;
 
 constexpr std::size_t off_replies_shown = 0x1B1, off_history_shown = 0x1B2, off_picked_shown = 0x1B3, off_active = 0x1B4;
+// The history panel is on during every conversation (it draws the current line too); how many lines the
+// player scrolled back in it tells whether they read the history (ScrollUp 0x10054D80, ScrollDn 0x10054D10).
+// Its lines are pairs (kind, text) at +0x178, their number at +0x184; kind 0 is what is said now
+// (GetDisplayedLines 0x10055650 counts those, PaintHistory 0x10053770 ends that many lines before the end).
+constexpr std::size_t off_history_back = 0x18C, off_history_lines = 0x178, off_history_count = 0x184;
 constexpr std::size_t off_picked = 0x1BC, off_picked_text = 0x1C0, off_picked_flags = 0x9C0, off_picked_dep = 0x9C4;
 constexpr std::size_t off_font_base = 0x9CC, off_font_replies = 0x9D0;
 constexpr std::size_t off_npc_text = 0xA28, off_reply_count = 0x1228, off_reply_text = 0x122C, reply_stride = 0x800;
@@ -244,6 +256,17 @@ std::size_t field_len(const char* s) {
     return n;
 }
 
+// Called inside read_state's __try.
+bool history_scrolled(const unsigned char* self) {
+    const int back = *reinterpret_cast<const int*>(self + off_history_back);
+    const int lines = *reinterpret_cast<const int*>(self + off_history_count);
+    const int* line = *reinterpret_cast<const int* const*>(self + off_history_lines);
+    if (back <= 0 || lines <= 0 || lines > 100000 || !line) return false;
+    int shown = 0;
+    for (int i = 0; i < lines; ++i) if (line[2 * i] == 0) ++shown;
+    return dialog_history_scrolled(back, lines, shown);
+}
+
 bool read_state(const unsigned char* self, BLSE_DialogState& out) {
     __try {
         out.active = self[off_active] ? 1 : 0;
@@ -253,7 +276,7 @@ bool read_state(const unsigned char* self, BLSE_DialogState& out) {
             return true;
         }
         out.replies_shown = self[off_replies_shown] ? 1 : 0;
-        out.history_shown = self[off_history_shown] ? 1 : 0;
+        out.history_shown = self[off_history_shown] && history_scrolled(self) ? 1 : 0;
         out.picked_shown = self[off_picked_shown] ? 1 : 0;
         out.malkavian = *reinterpret_cast<const int*>(self + off_font_replies) != *reinterpret_cast<const int*>(self + off_font_base) ? 1 : 0;
         int count = *reinterpret_cast<const int*>(self + off_reply_count);
@@ -537,17 +560,27 @@ bool send_dialog_pick(int index) {
 }
 }
 
+// As the game decides it (CHudDialog::Pick 0x100549F0): it does not look at whether the replies are shown yet.
+bool dialog_reply_exists(int index, bool picked_shown, int reply_count) {
+    return index < 0 || picked_shown || index < reply_count;
+}
+bool dialog_history_scrolled(int back, int lines, int shown) { return back > 0 && lines > shown; }
+
 bool pick_dialog_reply(int index) {
     if (index != -2 && (index < 0 || index > 3)) return false;
     if (split_role() == split_world) {
         if (!world_level_running() || !has_mirrored_dialog || !mirrored_dialog.active) return false;
+        if (!dialog_reply_exists(index, mirrored_dialog.picked_shown != 0, mirrored_dialog.reply_count)) return false;
         return send_dialog_pick(index);
     }
     if (!level_running() || !find_client()) return false;
     unsigned char* self = instance();
     if (!self) return false;
     bool active = false;
-    __try { active = self[off_active] != 0; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    __try {
+        active = self[off_active] != 0 &&
+                 dialog_reply_exists(index, self[off_picked_shown] != 0, *reinterpret_cast<const int*>(self + off_reply_count));
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     return active && call_pick(self, index);
 }
 }

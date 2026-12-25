@@ -20,6 +20,10 @@ bool init_hud_text(HMODULE vampire_dll, const char* build_profile, unsigned long
 // Shows `text` (UTF-8, or the Windows code page). False if unavailable, called off the main thread,
 // or no level is running.
 bool show_text(TextKind kind, const char* text);
+void hud_text_tick();           // each world frame: text that waited for the loading screen to close
+void hud_text_level_shutdown(); // text still waiting belongs to the level that ended
+// Exposed for tests: whether text of this kind waits (the console shows it at any time).
+bool text_waits(TextKind kind, bool loading_screen);
 // Where Python and plugins send text (show_text in the game; tests use fakes).
 using TextSink = bool (*)(TextKind kind, const char* text);
 constexpr std::size_t max_text_bytes = 190;

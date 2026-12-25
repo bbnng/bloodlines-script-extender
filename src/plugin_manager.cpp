@@ -385,7 +385,7 @@ int BLSE_CALL PluginManager::unsubscribe(void* ctx, uint64_t token) {
 int BLSE_CALL PluginManager::publish(void* ctx, const char* topic, const void* payload, size_t size) {
     HostCallScope host_call_("publish");
     auto* s = session(ctx);
-    if (!s || reserved_topic(topic) || (size && !payload)) return 0;
+    if (!s || !topic || reserved_topic(topic) || (size && !payload)) return 0;
     try {
         const std::string copy(size ? static_cast<const char*>(payload) : "", size); // read here, inside the publisher's call
         if (std::strcmp(topic, "console_ui.overhaul") == 0) {
@@ -703,7 +703,7 @@ int BLSE_CALL PluginManager::block_key(void* ctx, const char* key, int blocked) 
     auto* s = session(ctx);
     if (!s || refuse_world_input()) return 0;
     const int k = key ? key_from_name(key) : -1;
-    if (k < 0 || !input_available()) return 0;
+    if (k < 0 || (!input_available() && !input_pending())) return 0;
     try { key_blocks().set(s->owner, k, blocked != 0); } catch (...) { return 0; }
     return 1;
 }
@@ -3064,8 +3064,9 @@ int BLSE_CALL PluginManager::clear_button_sounds(void* ctx) {
 }
 int BLSE_CALL PluginManager::play_ui_sound(void* ctx, const char* file, float volume, int pitch) {
     HostCallScope host_call_("play_ui_sound");
-    if (!session(ctx)) return 0;
-    return blse::play_ui_sound(file, volume, pitch) ? 1 : 0;
+    auto* s = session(ctx);
+    if (!s) return 0;
+    return blse::play_ui_sound(file, volume, pitch, s->owner) ? 1 : 0;
 }
 int PluginManager::run_clan_filter(void* user, int clan, const char* clan_name, int old_clan) {
     const auto* n = static_cast<const NativeClanFilter*>(user);
@@ -3777,7 +3778,7 @@ int BLSE_CALL PluginManager::terminal_block_key(void* ctx, const char* key, int 
     auto* s = session(ctx);
     if (!s || refuse_world_input()) return 0;
     const int k = key ? key_from_name(key) : -1;
-    if (k < 0 || !input_available()) return 0;
+    if (k < 0 || (!input_available() && !input_pending())) return 0;
     try { terminal_key_blocks().set(s->owner, k, blocked != 0); } catch (...) { return 0; }
     return 1;
 }
@@ -3850,13 +3851,14 @@ int BLSE_CALL PluginManager::player_name(void* ctx, char* buffer, size_t capacit
     auto* s = session(ctx);
     if (!s || !s->manager->on_thread()) return 0;
     try {
-        const std::string name = blse::player_character_name();
+        const std::string name = game_text_utf8(blse::player_character_name());
         if (name.empty()) {
             if (size) *size = 0;
             if (buffer && capacity) buffer[0] = '\0';
             return 0;
         }
-        copy_out(name, buffer, capacity, size);
+        if (size) *size = name.size();
+        copy_utf8(name, buffer, capacity);
         return 1;
     } catch (...) { return 0; }
 }
@@ -3917,7 +3919,7 @@ int BLSE_CALL PluginManager::menu_block_key(void* ctx, const char* key, int bloc
     auto* s = session(ctx);
     if (!s || refuse_world_input()) return 0;
     const int k = key ? key_from_name(key) : -1;
-    if (k < 0 || !input_available()) return 0;
+    if (k < 0 || (!input_available() && !input_pending())) return 0;
     try { menu_key_blocks().set(s->owner, k, blocked != 0); } catch (...) { return 0; }
     return 1;
 }

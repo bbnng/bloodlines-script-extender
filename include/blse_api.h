@@ -1457,7 +1457,8 @@ typedef int (BLSE_CALL *BLSE_PlayerStealthFn)(void *context, int *level, int *me
  * dialog_pick picks reply `index` (0-3: the number on screen minus 1), as keys 1-4 do; while picked_shown
  * it skips the NPC's line instead. Like the keys, a pick within half a second of the last does nothing.
  * Both: main thread, a running level, the game window's process (not the world's in the split).
- * 1, or 0 if unavailable (another client.dll; logged once) or, for dialog_pick, no conversation runs. */
+ * 1, or 0 if unavailable (another client.dll; logged once) or, for dialog_pick, no conversation runs or
+ * there is no such reply on the screen. */
 enum {
     BLSE_DIALOG_REPLY_NORMAL = 0,
     BLSE_DIALOG_REPLY_PERSUASION = 1,
@@ -1511,7 +1512,8 @@ typedef int (BLSE_CALL *BLSE_MenuSetAlignmentFn)(void *context, const char *scre
 /* CStudiomodelPanel horizontal camera centering (0.8): projects the 3D model to normalized screen X (0..1). */
 typedef int (BLSE_CALL *BLSE_MenuSetModelCenterXFn)(void *context, const char *screen, const char *path, float center_x_norm);
 /* Screen transition deferral (0.8): enables/disables deferring Load Game and ChangeLevel so a
- * plugin can play a fade-in before committing the transition with transition_commit. */
+ * plugin can play a fade-in before committing the transition with transition_commit. It goes ahead by
+ * itself 2.5 seconds after the request. */
 typedef int (BLSE_CALL *BLSE_TransitionDeferFn)(void *context, int enabled);
 typedef int (BLSE_CALL *BLSE_TransitionCommitFn)(void *context);
 /* Cutscene / game HUD suppression query (0.8): non-zero bitmask while the game itself suppresses
@@ -2550,7 +2552,7 @@ typedef struct BLSE_PluginInfo {
  * chargen_points: a point spent or taken back. Payload: "buy" or "sell", the stat, the count.
  * chargen_autolevel: the questionnaire spent the points by a template. Payload: its arguments.
  * chargen_finished: Accept; the game starts (the level change to sp_theatre follows). Payload:
- *   clan number, clan name, gender, the character's name, history, how it was made
+ *   clan number, clan name, gender, the character's name (UTF-8), history, how it was made
  *   ("questionnaire", "manual" or "hunter"), "1". Experience is set to 0 just before: give any now.
  * chargen_cancelled: Payload: "cancel" (back to the main menu), or "level_shutdown" (the level
  *   ended otherwise). Choices made on the sheet are already the player's (the game applies each at

@@ -40,7 +40,7 @@ A mod comes as a folder (for example `my_mod` with `models`, `sound`, `vdata`, `
 - **Order**: `Bin/loader/blse/mods/loadorder.txt` lists the mod folders. Mods are combined where they can be; where two change the same thing (a file, a line of dialogue, a value), the one further down wins. BLSE adds new folders to the end; move a line to change the order, or put `-` in front of a name to switch that mod off. Mods that build on other mods go below them. `blse.log` lists the order and every conflict.
 - **A mod is off**: a mod can name what it needs (a BLSE version, other mods). If something is missing, BLSE switches that mod off and says why: type `blse` in the console, or see `blse.log`. A mod that is off runs none of its scripts and loads none of its plugins.
 - **Two plugins with the same file name**: if two mods ship a `.dll` with the same name, only the one from the mod further down is loaded; the log names the other as not loaded.
-- **Removing**: delete the mod's folder (its settings file goes with it). Keep the mod while you play a game you started with it: a save can contain items, quests or characters from it, and a save holding a new item from a removed mod makes the game crash when it loads.
+- **Removing**: delete the mod's folder (its settings file goes with it). Keep the mod while you play a game you started with it: a save can contain items, quests or characters from it, and the new items of a removed mod are gone from it.
 
 ## Settings
 
@@ -52,7 +52,7 @@ Mods keep their own settings in their folder: `mods/<mod>/<mod>.ini`, beside `mo
 
 ## Uninstalling
 
-Delete `Bin/loader/blse.vtm` and the `Bin/loader/blse` folder. Keep a backup of your saves first: a save made with mods that store data may behave differently without them, and a save holding new items that mods added cannot be loaded without BLSE.
+Delete `Bin/loader/blse.vtm` and the `Bin/loader/blse` folder. Keep a backup of your saves first: a save made with mods that store data may behave differently without them, and new items that mods added are gone from it.
 
 ## If something goes wrong
 

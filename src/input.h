@@ -77,6 +77,10 @@ struct InputResult { bool installed; const char* reason; };
 // Call at every engine start once client.dll is loaded (a no-op while installed).
 InputResult install_input(const char* build_profile, MessageBus& bus, DWORD main_thread, void (*log)(const char*));
 bool input_available();
+// True until install_input ran: plugins and scripts load before the game's client (again after an engine
+// restart that loaded engine.dll again). Key blocks are taken then and apply once input works;
+// blse.is_key_down is 0 then, as documented, and what needs the engine raises.
+bool input_pending();
 bool cursor_available();
 // 1 if the key is held (as the game saw it, including keys BLSE blocked), 0 if not, -1 if unavailable.
 int key_state(int key);

@@ -120,7 +120,7 @@ py::Object* m_terminal_block_key(py::Object*, py::Object* args) {
     const char* name = nullptr;
     int blocked = 1;
     if (!api->ArgParseTuple(args, "s|i:terminal_block_key", &name, &blocked)) return nullptr;
-    if (split_role() != split_world && !input_available()) return error(api->ExcRuntimeError, "input hooks are not available on this build");
+    if (split_role() != split_world && !input_available() && !input_pending()) return error(api->ExcRuntimeError, "input hooks are not available on this build");
     const int key = key_from_name(name);
     if (key < 0) return error(api->ExcValueError, "unknown key name");
     try { terminal_key_blocks().set(python_owner, key, blocked != 0); }

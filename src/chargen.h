@@ -75,6 +75,13 @@ struct ChargenSession {
     std::string clan_name, gender, name, history;
 };
 std::string chargen_finished_payload(const ChargenSession& s);
+// Exposed for tests: a questionnaire screen's name as the events give it (lower case: the game keeps
+// the case that any file used first), and the way of creation it means.
+std::string chargen_popup_name(std::string name);
+void chargen_note_popup(ChargenSession& s, const std::string& popup);
+// Exposed for tests: the fields still empty at the finish (the player kept the default, for which the
+// game sends no command). clan_number -1 and male -1: not known.
+void chargen_fill_kept(ChargenSession& s, const std::string& clan, int clan_number, int male);
 
 // 0.7.2: split bridge codec and test helpers.
 enum ChargenLinkOp : std::uint8_t {

@@ -52,6 +52,8 @@ void outfits_level_changed(); // at level_init: the slot is read from the save a
 void outfits_before_save();
 void outfits_after_save();
 bool outfits_available();
+// The player's clan (its table name, e.g. "Player_Tremere") and gender now; false if not known.
+bool player_clan_and_gender(std::string& clan, bool& male);
 // Reads <mod>/blse/outfits.txt of every enabled mod folder, in load order (once).
 void outfits_read_mod_files(void (*log)(const char*));
 

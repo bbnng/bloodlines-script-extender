@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.8.5 (2026-12-25)
+
+This version fixes functions that did not work as documented, in one process and in split mode:
+
+- **Scripts that print a lot** (or a script error that repeats) froze the game for good. What scripts print now also shows on the console at once.
+- **Characters and props a map does not know:** `spawn_entity` with a model the map had not loaded made an invisible character or crashed the game.
+- **Mod windows during play** (`window_create`) did not get the mouse: buttons, lists, sliders and text fields could not be used, and clicks fired the weapon. A window opened a second time takes clicks too (its X, check boxes, lists and text fields were dead). Check boxes and sliders work beside VTMB Dialogue Mouse too.
+- **Text and sounds from `blse.level_init` and `blse.after_load`** were lost behind the loading screen. They now wait until it closes, in split mode too.
+- **Keys blocked at the start** (`block_key` at the top of a script or while a plugin loads) work.
+- **3D scenes:** `scene_animate` and `scene_sequences` use the animations' names, as documented, instead of their actions. In split mode, a scene made by a plugin can take the light around the player or a character.
+- **Screen effects:** `effects/redvision` follows its strength and can be faded; a plain blur no longer freezes the picture during play.
+- **Character creation:** `blse.chargen_finished` tells a character made with the questionnaire apart, and always names gender, clan and history.
+- **Mod folders:** a `mod.ini` or `loadorder.txt` saved as "Unicode" (UTF-16) is read instead of ignored.
+- **Split mode:** sounds and camera changes that a script makes from a key, menu or HUD event or from `blse.level_init` work; they did nothing, unless the mod ran in both processes. `play_ui_sound` from the world process is heard.
+- **Camera:** `clear_camera_view` from a script no longer ends the camera of a plugin. The camera functions also work with CaineCam installed.
+- **Character names with accents or other alphabets** ("Léon"): `player_name` and `blse.chargen_finished` give them in UTF-8, as documented. GiltUI showed a broken letter ([#1](https://github.com/bbnng/bloodlines-script-extender/issues/1)).
+- **`set_camera_mode` from `blse.level_init`** switches the view once the loading screen has closed. It did nothing before.
+- **Impossible angles:** `spawn_entity` and `teleport_entity` refuse them. A plugin that passed a number it had never set could freeze the game for good.
+- **Docs:** a save that holds a mod's items loads without the mod; only the items are gone. The docs are corrected.
+- Smaller ones: `hud_cursor_image` returns 0 for a missing file and keeps the pointer in use; `publish` without a topic no longer crashes the game; `screen_size` and `hud_measure_text` answer before anything was drawn; `loading_progress` is 0 during play; `add_dialog_reply` accepts row 0; `dialog_pick` returns 0 for a reply that is not there; `history_shown` is right; two examples in the docs did not work.
+
 ## 0.8.4 (2026-12-23)
 
 - **Weapon Wheel, Phone, Cheat Menu and other mods that draw over the game** no longer stop working. Since 0.8, they disappeared for the rest of the session as soon as BLSE drew anything on screen for a mod, for example Gunplay's first hit marker or GiltUI's HUD.

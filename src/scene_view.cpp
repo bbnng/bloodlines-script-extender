@@ -1392,19 +1392,23 @@ int sequence_limit(const void* header) {
     }
     return limit > 4096 ? 4096 : limit;
 }
-bool seq_name(const unsigned char* desc, std::string& out) {
+// A sequence's texts: its name (+0) and its activity's name (+4), both offsets from the sequence.
+bool seq_text(const unsigned char* desc, int field, std::string& out) {
     std::int32_t at = 0;
     char name[64] = {};
-    if (!desc || !read_bytes(desc + 4, &at, 4) || at <= 0 || at > 0x1000000 || !read_bytes(desc + at, name, sizeof(name) - 1)) return false;
+    if (!desc || !read_bytes(desc + field, &at, 4) || at <= 0 || at > 0x1000000 || !read_bytes(desc + at, name, sizeof(name) - 1)) return false;
     out.assign(name, strnlen(name, sizeof(name) - 1));
     return true;
 }
+bool seq_name(const unsigned char* desc, std::string& out) { return seq_text(desc, 0, out); }
+// By name; else the first with that activity.
 int find_sequence(const void* header, const std::string& name) {
     const int limit = sequence_limit(header);
-    for (int i = 0; i < limit; ++i) {
-        std::string s;
-        if (seq_name(seqdesc(header, i), s) && !_stricmp(s.c_str(), name.c_str())) return i;
-    }
+    for (int field : {0, 4})
+        for (int i = 0; i < limit; ++i) {
+            std::string s;
+            if (seq_text(seqdesc(header, i), field, s) && !_stricmp(s.c_str(), name.c_str())) return i;
+        }
     return -1;
 }
 // Resolves a sequence asked for by name; false if the model has none (the object keeps sequence 0).
@@ -1596,6 +1600,7 @@ void take_world_sample(SceneWorldLight& w) {
     if (w.source == SceneWorldSource::point) {
         std::memcpy(where, w.point, sizeof(where));
     } else if (split_role() == split_screen && split_linked()) {
+        if (!w.remote_pos_known) return world_light_lost(w, "waiting for the world's process");
         if (!w.remote_pos_valid)
             return world_light_lost(w, w.source == SceneWorldSource::player ? "the player is not in the level" : "the entity does not exist");
         std::memcpy(where, w.remote_pos, sizeof(where));
@@ -1639,6 +1644,35 @@ void take_world_sample(SceneWorldLight& w) {
     if (camera_view(view, angles)) w.view_yaw = angles[1];
     w.active = true;
     w.status.clear();
+}
+
+// Messages between the two processes (split mode) about scenes.
+enum : std::uint8_t {
+    scene_op_upsert = 1,
+    scene_op_remove = 2,
+    scene_op_clear = 3,
+    scene_op_status = 4,
+    scene_op_world_pos = 5,
+    scene_op_ask_pos = 6,    // window -> world: where is the player / the entity (a scene made in the window)
+    scene_op_answer_pos = 7, // world -> window
+};
+
+// Split mode, a scene made here in the window's process (a plugin, a script of a split-aware mod):
+// the player and the entities live in the other process, so it is asked before every sample. The
+// answer comes a frame or two later and is used by the next sample. Scenes of scripts in the world
+// get theirs sent (scenes_world_tick).
+void ask_world_position(const Scene& s, long long now) {
+    const SceneWorldLight& w = s.world;
+    if (s.owner == remote_python_owner || split_role() != split_screen || !split_linked()) return;
+    if (w.source != SceneWorldSource::player && w.source != SceneWorldSource::entity) return;
+    if (w.sampled && tick_seconds(now - w.sampled) < 1.0 / w.rate) return;
+    LinkWriter out;
+    out.u8(scene_op_ask_pos);
+    out.u32(static_cast<std::uint32_t>(s.owner));
+    out.str(s.id);
+    out.u8(static_cast<std::uint8_t>(w.source));
+    out.u32(w.entity);
+    split_bridge_send("scene", out);
 }
 
 // Samples at most w.rate times a second; the cube drawn follows the samples.
@@ -2075,6 +2109,7 @@ void draw_scene(void* surface, Owner owner, const char* id, int x0, int y0, int 
     // Light from the world (a sample in use): the scene's own lights, automatic light and ambient
     // get 1 - mix, the world's mix * scale. Without one, `own` is 1 and nothing below changes.
     SceneWorldLight& world = s->world;
+    ask_world_position(*s, now);
     update_world_light(world, now, seconds);
     const bool from_world = world.source != SceneWorldSource::off && world.active;
     const float own = from_world ? 1.0f - world.mix : 1.0f;
@@ -2125,13 +2160,6 @@ void draw_scene(void* surface, Owner owner, const char* id, int x0, int y0, int 
 
 // ======================================================================== 0.8: split-link 3D scenes bridge
 namespace {
-enum : std::uint8_t {
-    scene_op_upsert = 1,
-    scene_op_remove = 2,
-    scene_op_clear = 3,
-    scene_op_status = 4,
-    scene_op_world_pos = 5,
-};
 
 void send_scene_world_pos(Scene& s, bool force) {
     if (split_role() != split_world || s.owner != python_owner || !split_linked()) return;
@@ -2341,6 +2369,25 @@ void on_scene_link_msg(LinkReader& r) {
             if (!r.at_end() || id.empty()) return;
             Scene* s = scene_store().find(remote_python_owner, id.c_str());
             if (!s) return;
+            s->world.remote_pos_known = true;
+            s->world.remote_pos_valid = valid;
+            std::memcpy(s->world.remote_pos, pos, sizeof(pos));
+            break;
+        }
+        case scene_op_answer_pos: {
+            const Owner owner = static_cast<Owner>(r.u32());
+            const std::string id = r.str();
+            const std::uint8_t source = r.u8();
+            const std::uint32_t entity = r.u32();
+            const bool valid = r.u8() != 0;
+            float pos[3] = {0, 0, 0};
+            r.vec3(pos);
+            if (!r.at_end() || id.empty()) return;
+            Scene* s = scene_store().find(owner, id.c_str());
+            // The scene may follow something else by now: then the answer is not for it.
+            if (!s || static_cast<std::uint8_t>(s->world.source) != source || s->world.entity != entity) return;
+            if (!s->world.remote_pos_known) s->world.sampled = 0; // the first answer: shown at the next frame
+            s->world.remote_pos_known = true;
             s->world.remote_pos_valid = valid;
             std::memcpy(s->world.remote_pos, pos, sizeof(pos));
             break;
@@ -2355,6 +2402,23 @@ void on_scene_link_msg(LinkReader& r) {
             remote_scenes_status_known = true;
             remote_scenes_ok = ok;
             remote_scenes_reason = why;
+        } else if (op == scene_op_ask_pos) {
+            const std::uint32_t owner = r.u32();
+            const std::string id = r.str();
+            const std::uint8_t source = r.u8();
+            const std::uint32_t entity = r.u32();
+            if (!r.at_end() || id.empty()) return;
+            float pos[3] = {0, 0, 0};
+            const bool ok = entity_position(source == static_cast<std::uint8_t>(SceneWorldSource::player) ? 1u : entity, pos);
+            LinkWriter w;
+            w.u8(scene_op_answer_pos);
+            w.u32(owner);
+            w.str(id);
+            w.u8(source);
+            w.u32(entity);
+            w.u8(ok ? 1u : 0u);
+            w.vec3(pos);
+            split_bridge_send("scene", w);
         }
     }
 }
@@ -2384,7 +2448,9 @@ void on_scene_link_down() {
 void on_scene_snapshot() { send_scene_snapshot_impl(false); }
 
 void on_scene_drop() {
-    if (split_role() == split_screen) scene_store().remove_owner(remote_python_owner);
+    if (split_role() != split_screen) return;
+    scene_store().remove_owner(remote_python_owner);
+    for (auto& s : scene_store().scenes()) s.world.remote_pos_known = s.world.remote_pos_valid = false; // asked again
 }
 }
 

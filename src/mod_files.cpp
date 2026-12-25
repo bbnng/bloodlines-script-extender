@@ -848,6 +848,7 @@ void start(State& s, const std::wstring& root) {
         std::string text, error;
         if (!read_disk(mods_dir + L"\\" + wide(name) + L"\\mod.ini", text, 1u << 16)) continue;
         ModManifest m;
+        text = text_file_utf8(text);
         if (parse_mod_manifest(text, m, error)) manifests[lower(name)] = m;
         else bad_manifest[lower(name)] = "mod.ini: " + error;
     }
@@ -855,6 +856,7 @@ void start(State& s, const std::wstring& root) {
     // the old file only when it could not be moved
     const bool have_new = GetFileAttributesW(order_file.c_str()) != INVALID_FILE_ATTRIBUTES;
     const bool had_file = read_disk(have_new ? order_file : old_order_file, order_text, 1u << 20);
+    order_text = text_file_utf8(order_text);
     ModOrder order = resolve_mod_order(present, order_text);
     // New folders go to the end of the order (they win over the ones the player placed), the
     // folders they need first.
@@ -957,7 +959,7 @@ void mod_files_trace(const char* text, void (*print)(const char*)) {
     else std::snprintf(line, sizeof(line), "file_trace: logging every file the game looks up whose path contains \"%s\" (blse.log, up to %ld lines)",
                        low, trace_limit);
     note("files: %s", line);
-    if (print) print(line);
+    if (print) { print(line); print("\n"); }
 }
 
 void mod_files_report(void (*logfn)(const char*)) {

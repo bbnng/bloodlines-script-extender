@@ -71,6 +71,7 @@ bool load(HMODULE dll, Api& a, const char** missing) {
     // A trace-refs (debug) interpreter has a different object header; refuse it.
     if (ok && GetProcAddress(dll, "_Py_RefTotal")) { if (missing) *missing = "(debug Python build is unsupported)"; ok = false; }
     t.ThreadStateCurrent = reinterpret_cast<void**>(GetProcAddress(dll, "_PyThreadState_Current")); // optional
+    t.FlushConsoleOutput = reinterpret_cast<void (__cdecl*)()>(GetProcAddress(dll, "Py_FlushConsoleOutput")); // optional
     t.DictGetItem = reinterpret_cast<Object* (__cdecl*)(Object*, Object*)>(GetProcAddress(dll, "PyDict_GetItem")); // optional
     if (ok) a = t;
     return ok;

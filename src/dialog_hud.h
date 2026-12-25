@@ -29,6 +29,7 @@
 // the "dialog" screen stays open for menu events, and the keys keep working.
 #include "blse_api.h"
 #include <cstddef>
+#include <string>
 namespace blse {
 
 // Pure, for tests: the reply's kind (BLSE_DIALOG_REPLY_*) from its flags and dependency, as the game
@@ -40,6 +41,11 @@ const char* dialog_reply_text(const char* shown, int& level);
 // Pure, for tests: copies the game's 8-bit text (the system code page) into `out` as UTF-8, cut at a
 // character boundary to fit `capacity` (NUL-terminated).
 void dialog_text_utf8(const char* in, char* out, std::size_t capacity);
+// The same without a limit.
+std::string game_text_utf8(const std::string& text);
+// How many bytes of a UTF-8 text fit into `capacity` with its NUL, without cutting a character.
+std::size_t utf8_fit(const std::string& text, std::size_t capacity);
+void copy_utf8(const std::string& text, char* out, std::size_t capacity);
 
 void init_dialog_hud(void (*log)(const char*));
 // 0.8: process-split dialogue box bridge (mirrored state + pick forward).
@@ -54,5 +60,11 @@ bool dialog_box_hidden();
 bool read_dialog_state(BLSE_DialogState& out);
 // Picks reply `index` (0-3) as keys 1-4 do, or -2 to skip the NPC's current line (as Space does). False if unavailable or no conversation runs.
 bool pick_dialog_reply(int index);
+// Exposed for tests: false for a reply number past the replies on screen (the game ignores it). While the
+// picked reply is shown any number skips the NPC's line.
+bool dialog_reply_exists(int index, bool picked_shown, int reply_count);
+// Exposed for tests: the history panel shows older lines. `back`: lines scrolled back; the game keeps that
+// number for the next conversation, where nothing is above the lines shown (`shown` of `lines`) at first.
+bool dialog_history_scrolled(int back, int lines, int shown);
 }
 #endif

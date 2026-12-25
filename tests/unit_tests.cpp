@@ -2176,7 +2176,8 @@ static void test_hud_text() {
     CHECK(to_game_text("\xE2\x82\xAC \xC4\x83 \xEF\xBC\x85", 1252) == "\x80 ? ?"); // euro; missing: '?', never a look-alike
     TextKind kind;
     CHECK(text_kind_from_name("center", kind) && kind == TextKind::center && text_kind_from_name("TOP", kind) && kind == TextKind::top);
-    CHECK(text_kind_from_name("console", kind) && kind == TextKind::console && !text_kind_from_name("chat", kind) && !text_kind_from_name(nullptr, kind));    CHECK(!show_text(TextKind::center, "x"));                            // not initialized: nothing sent
+    CHECK(text_kind_from_name("console", kind) && kind == TextKind::console && !text_kind_from_name("chat", kind) && !text_kind_from_name(nullptr, kind));    CHECK(text_waits(TextKind::center, true) && text_waits(TextKind::top, true) && !text_waits(TextKind::console, true) && !text_waits(TextKind::top, false));
+    CHECK(!show_text(TextKind::center, "x"));                            // not initialized: nothing sent
     // blse.show_text()
     fake::reset();
     py::Api api = fake::api();
@@ -4379,7 +4380,28 @@ static void test_b0547() {
     ChargenSession cs;
     cs.clan = 3; cs.clan_name = "Malkavian"; cs.gender = "female"; cs.name = "Lily"; cs.history = "2"; cs.path = "questionnaire"; cs.mode = 1;
     CHECK(chargen_finished_payload(cs) == std::string("3\0Malkavian\0female\0Lily\0" "2\0questionnaire\0" "1", 41));
+    if (GetACP() == 1252) { // the game holds names in the system's code page, plugins and scripts get UTF-8
+        CHECK(game_text_utf8("L\xe9on") == "L\xc3\xa9on" && game_text_utf8("Leon") == "Leon" && game_text_utf8("").empty());
+        CHECK(utf8_fit("L\xc3\xa9on", 3) == 1 && utf8_fit("L\xc3\xa9on", 4) == 3 && utf8_fit("Leon", 10) == 4 && utf8_fit("Leon", 0) == 0);
+        ChargenSession accents;
+        accents.name = "L\xe9on";
+        CHECK(chargen_finished_payload(accents) == std::string("-1\0\0\0L\xc3\xa9on\0\0manual\0" "0", 20));
+    }
     CHECK(chargen_finished_payload(ChargenSession()) == std::string("-1\0\0\0\0\0manual\0" "0", 15));
+    {   // The questionnaire is known by its screen in any case, and kept defaults are filled in.
+        ChargenSession q;
+        CHECK(chargen_popup_name("Trait_Male_vs_Female") == "trait_male_vs_female");
+        chargen_note_popup(q, "help_popup0"); CHECK(q.path == "manual");
+        chargen_note_popup(q, "trait_male_vs_female"); CHECK(q.path == "questionnaire");
+        chargen_note_popup(q, "Hunter_Selection"); CHECK(q.path == "hunter");
+        chargen_fill_kept(q, "Player_Toreador", 6, 1);
+        CHECK(q.gender == "male" && q.clan == 6 && q.clan_name == "Player_Toreador" && q.history == "-1");
+        q.gender = "female"; q.clan = 2; q.clan_name = "Player_Brujah"; q.history = "10";
+        chargen_fill_kept(q, "Player_Toreador", 6, 1);
+        CHECK(q.gender == "female" && q.clan == 2 && q.clan_name == "Player_Brujah" && q.history == "10");
+        ChargenSession u; chargen_fill_kept(u, "", -1, -1);
+        CHECK(u.gender.empty() && u.clan == -1 && u.history == "-1");
+    }
     CHECK(std::string(BLSE_MSG_CHARGEN_FINISHED) == "blse.chargen_finished" && std::string(BLSE_MSG_CHARGEN_STEP) == "blse.chargen_step");
     // The plugin table: the appearance block follows hud_in_menus.
     CHECK(offsetof(BLSE_HostAPI, bone_transform) == offsetof(BLSE_HostAPI, hud_in_menus) + sizeof(void*) &&
@@ -5777,6 +5799,11 @@ static void test_input() {
             CHECK(!read_dialog_state(*ds) && ds->struct_size == sizeof(BLSE_DialogState) && ds->active == 0 && ds->picked == -1 &&
                   ds->reply_count == 0 && ds->npc_text[0] == 0); // no level
             CHECK(!pick_dialog_reply(0) && !pick_dialog_reply(-1) && !pick_dialog_reply(4));
+            CHECK(dialog_reply_exists(2, false, 3) && !dialog_reply_exists(3, false, 3) && !dialog_reply_exists(0, false, 0) &&
+                  dialog_reply_exists(3, true, 3) && dialog_reply_exists(-2, false, 0));
+            // Scrolled back, and then the next conversation, which starts with only the lines said now.
+            CHECK(dialog_history_scrolled(2, 9, 2) && !dialog_history_scrolled(0, 9, 2) && !dialog_history_scrolled(2, 2, 2) &&
+                  dialog_history_scrolled(2, 4, 2));
         }
         // 0.8: main menu / loading screen backdrops (cover-fit), loading progress without the engine.
         {
@@ -5859,7 +5886,7 @@ static void test_input() {
     CHECK(!input_available() && !cursor_available() && key_state('a') == -1 && !key_binding('a', binding) && !press_key('a', 2));
     CHECK(keys_bound_to("+jump").empty() && !set_cursor_mode(1, true) && !cursor_mode());
     MessageBus bus;
-    CHECK(!install_input(nullptr, bus, GetCurrentThreadId(), capture).installed);
+    CHECK(!install_input(nullptr, bus, GetCurrentThreadId(), capture).installed); CHECK(!input_pending() && !input_available());
     CHECK(!install_input("other-build", bus, GetCurrentThreadId(), capture).installed);
     // an engine restart that loaded engine.dll again drops every pointer
     // into the old copy before scripts run; one that kept it (Steam) changes nothing.
@@ -5885,7 +5912,9 @@ static void test_input() {
         CHECK(press_key('a', 2) && press_key('b', 1) && input_test_pending() == 2 && test_key_events == 2);
         input_engine_restart(false);
         CHECK(input_available() && input_test_pending() == 2 && key_state('w') == 1 && !cursor_mode());
+        CHECK(!input_pending());
         input_engine_restart(true);
+        CHECK(input_pending()); // scripts that run again may block keys
         CHECK(!input_available() && key_state('w') == -1 && !key_binding(' ', binding) && !press_key('a', 2));
         CHECK(input_test_pending() == 0 && !game_ui_active() && !cursor_mode() && keys_bound_to("+jump").empty() && first_key_bound_to("+jump") == -1);
         input_tick(true);
@@ -6215,6 +6244,8 @@ static void test_dialog_content() {
     CHECK(!parse_dlg_rows("{ 1 }{ a }{ a }{ # }{ }", rows, error));               // 5 columns
     CHECK(!parse_dlg_rows("{ x }{ a }{ a }{ # }{ }{ }", rows, error));            // bad number
     CHECK(!parse_dlg_rows("{ 1 }{ a }{ a }{ # }{ }{ }\n{ 1 }{ b }{ b }{ # }{ }{ }", rows, error)); // twice
+    // A reply's own number does not count; two rows are seen as two (add_reply then says "exactly one row").
+    CHECK(parse_dlg_rows("{ 0 }{ a }{ a }{ 5 }{ }{ }\n{ 0 }{ b }{ b }{ 5 }{ }{ }", rows, error, true) && rows.size() == 2);
     CHECK(!parse_dlg_rows("{ 1 }{ a }{ a }{ # }{ }{ " + std::string(300, 'x') + " }", rows, error)); // the game cuts actions at 255
     CHECK(!parse_dlg_rows("{ 1 }{ a {b} }{ a }{ # }{ }{ }", rows, error) && !parse_dlg_rows("{ 1 }{ a ", rows, error));
     CHECK(normalized_dialog_name(" DLG\\Mods\\Guard.DLG ") == "dlg/mods/guard.dlg");
@@ -6235,6 +6266,7 @@ static void test_dialog_content() {
     CHECK(c.extend(b, "main characters/jack.dlg", "{ 10002 }{ Clash }{ Clash }{ 21 }{ }{ }\n{ 20000 }{ Other }{ Other }{ # }{ }{ }", error));
     CHECK(!c.add_reply(a, "jack.dlg", 21, "{ 1 }{ a }{ a }{ # }{ }{ }", false, error)); // a reply leads to a line
     CHECK(!c.add_reply(a, "jack.dlg", 0, "{ 1 }{ a }{ a }{ 5 }{ }{ }", false, error));
+    CHECK(c.add_reply(a, "jack.dlg", 21, "{ 0 }{ Tell me more. }{ Tell me more. }{ 10001 }{ }{ }", false, error)); // its number is ignored
     CHECK(c.add_reply(a, "jack.dlg", 21, "{ 1 }{ Tell me more. }{ Tell me more. }{ 10001 }{ }{ }", false, error));
     CHECK(c.add_reply(b, "JACK.DLG", 21, "{ 1 }{ First! }{ First! }{ 10001 }{ }{ }", true, error));
     const std::vector<int> jack = {11, 12, 21, 22, 26, 1968};
@@ -6713,7 +6745,7 @@ static void test_menu_sounds() {
     CHECK(button_sounds().empty());
 
     // Without the game: no sound, no swaps.
-    CHECK(!play_ui_sound("interface/mm_click_on.wav", 1.0f, 100) && !ui_sound_uses_ambient());
+    CHECK(!play_ui_sound("interface/mm_click_on.wav", 1.0f, 100, 0) && !ui_sound_uses_ambient());
 
     // the Python functions (argument forms, the list, None removes, gone at an engine restart).
     fake::reset();
@@ -8438,9 +8470,10 @@ static void test_split_camera_sound_speed_hud() {
         CHECK(out.op == camera_op_view && out.owner == "mod.cam" && out.has_origin && out.has_angles && out.keep_mode);
         CHECK(out.origin[0] == 10.0f && out.origin[1] == -20.5f && out.angles[1] == 180.0f);
 
-        CameraLinkMessage cl; cl.op = camera_op_clear;
+        CHECK(!out.mirrored);
+        CameraLinkMessage cl; cl.op = camera_op_clear; cl.mirrored = true;
         const std::string cl_b = encode_camera_link(cl);
-        CHECK(decode_camera_link(cl_b.data(), cl_b.size(), out) && out.op == camera_op_clear);
+        CHECK(decode_camera_link(cl_b.data(), cl_b.size(), out) && out.op == camera_op_clear && out.mirrored);
 
         CameraLinkMessage og; og.op = camera_op_owner_gone; og.owner = "python";
         const std::string og_b = encode_camera_link(og);
@@ -8451,6 +8484,60 @@ static void test_split_camera_sound_speed_hud() {
         CHECK(decode_camera_link(md_b.data(), md_b.size(), out) && out.op == camera_op_mode && out.third);
     }
 
+    { // Sounds that wait for the loading screen.
+        const auto sound = [](std::uint8_t op, const char* file, int entity, const char* owner) {
+            SoundLinkMessage m;
+            m.op = op;
+            m.file = file;
+            m.entity_index = static_cast<std::uint16_t>(entity);
+            m.owner = owner;
+            return m;
+        };
+        WaitingSounds w;
+        CHECK(w.empty());
+        // A plugin in both processes asks twice: heard once. The same side asking twice means twice.
+        w.add(sound(sound_op_play, "a.wav", 0, "mymod"), true);
+        w.add(sound(sound_op_play, "a.wav", 0, "mymod"), false);
+        CHECK(w.take().size() == 1 && w.empty());
+        w.add(sound(sound_op_play, "a.wav", 0, "mymod"), true); // other mods' and other entities' sounds are their own
+        w.add(sound(sound_op_play, "a.wav", 0, "other"), false);
+        w.add(sound(sound_op_on, "a.wav", 5, "mymod"), true);
+        w.add(sound(sound_op_on, "a.wav", 6, "mymod"), false);
+        CHECK(w.take().size() == 4);
+        w.add(sound(sound_op_play, "a.wav", 0, "mymod"), true);
+        w.add(sound(sound_op_play, "a.wav", 0, "mymod"), false);
+        w.end_level(true); // the link breaks: the window's own request stays
+        CHECK(w.take().size() == 1);
+        w.add(sound(sound_op_play, "a.wav", 0, ""), false);
+        w.add(sound(sound_op_play, "a.wav", 0, ""), false);
+        w.add(sound(sound_op_play, "a.wav", 0, ""), true);
+        w.add(sound(sound_op_play, "a.wav", 0, ""), true);
+        CHECK(w.take().size() == 2);
+        // The window's level ends: what the world asked for its next level stays, and the other way round.
+        w.add(sound(sound_op_play, "old.wav", 0, ""), false);
+        w.add(sound(sound_op_on, "new.wav", 7, ""), true);
+        w.end_level(false);
+        auto left = w.take();
+        CHECK(left.size() == 1 && left[0].file == "new.wav" && left[0].entity_index == 7);
+        w.add(sound(sound_op_on, "new.wav", 7, ""), true);
+        w.end_level(true);
+        CHECK(w.empty());
+        // stop_sound: on that entity, or without one the sounds that have none.
+        w.add(sound(sound_op_on, "x.wav", 7, ""), true);
+        w.add(sound(sound_op_play, "x.wav", 0, ""), true);
+        w.stop("X.WAV", 0);
+        left = w.take();
+        CHECK(left.size() == 1 && left[0].op == sound_op_on);
+        for (int i = 0; i < 40; ++i) w.add(sound(sound_op_on, "y.wav", i + 1, ""), true);
+        CHECK(w.take().size() == WaitingSounds::capacity);
+        SoundLinkMessage end, back;
+        end.op = sound_op_level_end;
+        const std::string bytes = encode_sound_link(end);
+        CHECK(decode_sound_link(bytes.data(), bytes.size(), back) && back.op == sound_op_level_end);
+        end.op = 6;
+        const std::string unknown = encode_sound_link(end);
+        CHECK(!decode_sound_link(unknown.data(), unknown.size(), back));
+    }
     // SoundLinkMessage codec and dedupe (window own call + world copy within 1 s -> once; 2 s apart -> twice).
     {
         SoundLinkMessage in;
@@ -8462,11 +8549,53 @@ static void test_split_camera_sound_speed_hud() {
         in.attenuation = 0.75f;
         in.origin[0] = 1.0f; in.origin[1] = 2.0f; in.origin[2] = 3.0f;
         in.entity_index = 0;
+        in.mirrored = true;
         const std::string bytes = encode_sound_link(in);
+        {
+            SoundLinkMessage twin = in; // the other copy: another pitch, a step further
+            twin.pitch = in.pitch + 3;
+            twin.origin[0] += 5.0f;
+            SoundLinkMessage other = in;
+            other.file = "player/other.wav";
+            CHECK(sound_twin_key(twin) == sound_twin_key(in) && sound_dedupe_key(twin) != sound_dedupe_key(in) &&
+                  sound_twin_key(other) != sound_twin_key(in));
+            // One call by both copies, in either order: heard once. The next call is heard, whatever its event.
+            SoundLinkMessage plain = in;
+            plain.mirrored = false;
+            SharedSoundCalls calls;
+            CHECK(!calls.window_call(in, 10.0) && calls.world_call(twin, 10.01));
+            CHECK(!calls.world_call(plain, 10.2));                                      // the matched entry is used up
+            CHECK(calls.window_call(plain, 10.3) && !calls.window_call(plain, 10.4));
+            calls.clear();
+            CHECK(!calls.world_call(in, 20.0) && calls.window_call(twin, 20.1));       // the world first
+            CHECK(!calls.world_call(plain, 20.2));
+            calls.clear();
+            CHECK(!calls.window_call(twin, 30.0) && !calls.world_call(plain, 30.1));   // not mirrored: all values count
+            calls.clear();
+            CHECK(!calls.window_call(in, 40.0) && !calls.world_call(in, 41.5));        // too late: another call
+            calls.clear();
+            CHECK(!calls.world_call(other, 50.0) && !calls.world_call(in, 60.0));      // a level that takes long to load
+            calls.renew_world_calls(55.0, 75.0);
+            CHECK(calls.window_call(in, 75.1) && !calls.window_call(other, 75.2));
+        }
+        {
+            WindowCameraCalls calls;
+            calls.note(1, 10.0);
+            CHECK(!calls.take(2, 10.1) && calls.take(1, 10.1) && !calls.take(1, 10.2)); // another mod's is not touched
+            for (int i = 0; i < 200; ++i) calls.note(3, 20.0 + i * 0.01);               // every frame
+            calls.note(1, 21.9);
+            CHECK(calls.take(1, 22.0) && calls.take(3, 22.0) && !calls.take(3, 22.0));
+            calls.note(1, 30.0);
+            CHECK(!calls.take(1, 31.5));
+        }
         SoundLinkMessage out;
         CHECK(decode_sound_link(bytes.data(), bytes.size(), out));
-        CHECK(out.op == sound_op_at && out.owner == "python" && out.file == "player/pl_wade2.wav");
+        CHECK(out.op == sound_op_at && out.owner == "python" && out.file == "player/pl_wade2.wav" && out.mirrored);
         CHECK(out.volume == 0.8f && out.pitch == 105 && out.attenuation == 0.75f && out.origin[2] == 3.0f);
+        in.op = sound_op_ui;
+        const std::string ui = encode_sound_link(in);
+        SoundLinkMessage u;
+        CHECK(decode_sound_link(ui.data(), ui.size(), u) && u.op == sound_op_ui);
 
         OneShotDedupe dedupe;
         const std::uint64_t k = sound_dedupe_key(out);
@@ -8503,6 +8632,50 @@ static void test_split_camera_sound_speed_hud() {
         CHECK(!camera_thread_allows_fov(split_screen, 0, 100, 100));
     }
 
+    // The window, before it has the world's new level: the world's sounds wait, also while the window starts to
+    // show the level (the world's snapshot), and go with the world's level or the link.
+    {
+        init_sound(nullptr);
+        set_level_state_for_tests(false, false);
+        split_set_role_for_tests(split_screen, true);
+        const auto from_world = [](std::uint8_t op) {
+            SoundLinkMessage m;
+            m.op = op;
+            m.owner = "python";
+            m.file = op == sound_op_level_end ? "" : "a.wav";
+            m.mirrored = true;
+            split_bridge_dispatch("blse.link.sound", encode_sound_link(m));
+        };
+        from_world(sound_op_play);
+        from_world(sound_op_play);
+        CHECK(waiting_sounds_for_tests() == 2);
+        split_bridge_run_drop_for_tests();
+        waiting_sounds_tick();
+        sound_level_shutdown(); // the window's old level
+        CHECK(waiting_sounds_for_tests() == 2);
+        from_world(sound_op_stop);
+        CHECK(waiting_sounds_for_tests() == 0);
+        from_world(sound_op_play);
+        from_world(sound_op_level_end);
+        CHECK(waiting_sounds_for_tests() == 0);
+        // The window still shows the level the world has left: its next level's sounds wait, until the window's starts.
+        set_level_state_for_tests(true, false);
+        from_world(sound_op_play);
+        waiting_sounds_tick();
+        CHECK(waiting_sounds_for_tests() == 1);
+        sound_level_started();
+        waiting_sounds_tick();
+        CHECK(waiting_sounds_for_tests() == 0);
+        from_world(sound_op_play); // in the level: not kept
+        CHECK(waiting_sounds_for_tests() == 0);
+        set_level_state_for_tests(false, false);
+        from_world(sound_op_play);
+        CHECK(waiting_sounds_for_tests() == 1);
+        split_bridge_link_changed(false);
+        CHECK(waiting_sounds_for_tests() == 0);
+        split_set_role_for_tests(split_none, false);
+    }
+
     // HudHides effective state with remote flag, and the window level-end clears remote_hidden.
     {
         HudHides h;
@@ -8528,7 +8701,7 @@ static void test_split_camera_sound_speed_hud() {
         split_set_role_for_tests(split_none, false);
     }
 
-    // Role 0 sends nothing; role 1 sends camera, sound (except mirrored), and hudhide.
+    // Role 0 sends nothing; role 1 sends camera, sound and hudhide.
     {
         static std::vector<std::pair<std::string, std::string>> sent;
         sent.clear();
@@ -8550,7 +8723,7 @@ static void test_split_camera_sound_speed_hud() {
         CHECK(set_game_hud_hidden(python_owner, false));
         CHECK(sent.empty());
 
-        // Role 1 linked: camera view/clear, sound (non-mirrored vs mirrored), hudhide.
+        // Role 1 linked: camera view/clear, sound, hudhide.
         split_set_role_for_tests(split_world, true);
         CHECK(set_camera_view(python_owner, pos, nullptr, true));
         CHECK(sent.size() == 1 && sent[0].first == "camera");
@@ -8561,10 +8734,29 @@ static void test_split_camera_sound_speed_hud() {
         CHECK(play_sound("player/pl_wade2.wav", 1.0f, 100, python_owner));
         CHECK(sent.size() == 3 && sent[2].first == "sound");
         {
+            // From an event both processes have (a level start, a key): sent and marked, as a script that runs
+            // only in the world has no copy in the window that makes the call.
             MirroredScope mirrored;
-            CHECK(play_sound("player/pl_wade2.wav", 1.0f, 100, python_owner));
-            CHECK(sent.size() == 3); // mirrored: returns 1, sends nothing
+            const auto marked_sound = [&] {
+                SoundLinkMessage m;
+                const std::string& b = sent.back().second;
+                return sent.back().first == "sound" && decode_sound_link(b.data(), b.size(), m) && m.mirrored;
+            };
+            const auto marked_camera = [&] {
+                CameraLinkMessage m;
+                const std::string& b = sent.back().second;
+                return sent.back().first == "camera" && decode_camera_link(b.data(), b.size(), m) && m.mirrored;
+            };
+            CHECK(play_sound("player/pl_wade2.wav", 1.0f, 100, python_owner) && sent.size() == 4 && marked_sound());
+            CHECK(play_ui_sound("player/pl_wade2.wav", 1.0f, 100, python_owner) && sent.size() == 5 && marked_sound());
+            CHECK(set_camera_view(python_owner, pos, nullptr, true) && sent.size() == 6 && marked_camera());
+            clear_camera_view();
+            CHECK(sent.size() == 7 && marked_camera());
+            sent.resize(3);
         }
+        set_level_state_for_tests(false, false);
+        CHECK(!play_sound("player/pl_wade2.wav", 1.0f, 100, python_owner) && sent.size() == 3); // no level: not heard, 0
+        set_level_state_for_tests(true, false);
         CHECK(set_game_hud_hidden(python_owner, true));
         CHECK(sent.size() == 4 && sent[3].first == "hudhide");
         CHECK(set_game_hud_hidden(python_owner, false));
@@ -9577,6 +9769,12 @@ static void test_console_ui() {
 static void test_073_ui_and_fx_helpers() {
     SECTION("0.8 prop highlight, pure-blur VMT filter, menu_block_key, transition_defer & struct ABIs");
     // Pure blur VMT classifier: accepts ScreenFeedback + $blur + _rt_FullFrameFB, rejects distortion/tint shaders.
+    CHECK(ignores_alpha_vmt_text("\"RedVision\"\n{\n}\n"));
+    CHECK(ignores_alpha_vmt_text("// red\n\n RedVision_dx8\n{\n}\n"));
+    CHECK(!ignores_alpha_vmt_text("\"ScreenFeedback\"\n{\n\t\"$x\" \"RedVision\"\n}"));
+    CHECK(!ignores_alpha_vmt_text(""));
+    CHECK(blur_holds_still(true, false, 1.0f) && blur_holds_still(false, true, 1.0f) && blur_holds_still(false, false, 0.001f));
+    CHECK(!blur_holds_still(false, false, 1.0f) && !blur_holds_still(false, false, 0.25f));
     CHECK(is_pure_blur_vmt_text("\"ScreenFeedback\"\n{\n\t\"$basetexture\" \"_rt_FullFrameFB\"\n\t\"$blur\" \"1\"\n\t\"$translucent\" \"1\"\n}"));
     CHECK(!is_pure_blur_vmt_text("\"Refract\"\n{\n\t\"$normalmap\" \"effects/bump\"\n\t\"$blur\" \"1\"\n\t\"$basetexture\" \"_rt_FullFrameFB\"\n}"));
     CHECK(!is_pure_blur_vmt_text("\"ScreenFeedback\"\n{\n\t\"$basetexture\" \"_rt_FullFrameFB\"\n\t\"$blur\" \"1\"\n\t\"$normalmap\" \"x\"\n}"));

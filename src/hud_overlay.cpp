@@ -848,8 +848,21 @@ void draw_elements(void* surface) {
     end_active_d3d9_pass();
 }
 
+// Known from the first painted frame on, also while no mod shows anything: mods ask for the screen size and
+// measure texts before they make their first element.
+void note_screen_size(void* surface) {
+    __try {
+        int wide = 0, tall = 0;
+        reinterpret_cast<void (__fastcall*)(void*, void*, int&, int&)>(vtable_of(surface)[slot_screen_size])(surface, nullptr, wide, tall);
+        if (wide <= 0 || tall <= 0) return;
+        hud_overlay().set_screen_size(wide, tall);
+        hud_bridge_sync_screen_size(wide, tall);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 bool draw_guarded(void* surface) {
     if (GetCurrentThreadId() != draw_thread) return true;
+    note_screen_size(surface);
     auto& elements = hud_overlay().elements_for_drawing();
     const bool cursor = cursor_mode();
     if (elements.empty() && !cursor) {

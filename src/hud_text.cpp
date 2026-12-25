@@ -1,6 +1,7 @@
 #include "hud_text.h"
 #include "translations.h"
 #include "game_events.h"
+#include "menus.h"
 #include "module_check.h"
 #include "split_link.h"
 #include <cstring>
@@ -141,10 +142,34 @@ std::string to_game_text(const std::string& text, unsigned code_page) {
     return out;
 }
 
+namespace {
+// Text shown while the loading screen is up (blse.level_init, blse.after_load): the game drops it, as
+// the player is not in the level yet. It waits here and is sent when the loading screen closes.
+struct Waiting { TextKind kind; std::string message; };
+std::vector<Waiting> waiting;
+constexpr std::size_t max_waiting_texts = 32;
+bool loading_screen_up() { return screen_open([](const char* name) { return std::strcmp(name, "loading") == 0; }); }
+}
+
 bool show_text(TextKind kind, const char* text) {
     if (split_refuse_world_feature("on-screen text", "this is the game window's process of the split; the world process shows the text (its copy of the script makes the same call)")) return false;
     if (!client_print_all || !text || GetCurrentThreadId() != thread || !world_level_running()) return false;
     const std::string message = escape_text((kind == TextKind::console ? ui_text(text) : to_game_text(ui_text(text))).c_str(), kind); // "$KEY" translated (b0.5.43)
+    if (text_waits(kind, loading_screen_up())) {
+        try { if (waiting.size() < max_waiting_texts) waiting.push_back({kind, message}); } catch (...) { return false; }
+        return true;
+    }
     return call_print(static_cast<int>(kind), message.c_str());
 }
+
+bool text_waits(TextKind kind, bool loading_screen) { return loading_screen && kind != TextKind::console; }
+
+void hud_text_tick() {
+    if (waiting.empty() || GetCurrentThreadId() != thread || !world_level_running() || loading_screen_up()) return;
+    std::vector<Waiting> now;
+    now.swap(waiting);
+    for (const auto& w : now) call_print(static_cast<int>(w.kind), w.message.c_str());
+}
+
+void hud_text_level_shutdown() { waiting.clear(); }
 }

@@ -86,6 +86,9 @@ struct Api {
     Object* None;             // &_Py_NoneStruct
     // Optional (b0.5.37): &_PyThreadState_Current. Python 2.1 PyThreadState: +8 frame, +0xc recursion_depth.
     void** ThreadStateCurrent;
+    // Optional: Troika's own. Python's stdout and stderr go into a pipe of 4 KB inside the process;
+    // this prints what is in it to the game console and empties it.
+    void (__cdecl* FlushConsoleOutput)();
     // Optional: PyDict_GetItem (borrowed, zero-allocation lookup with pre-hashed key objects).
     Object* (__cdecl* DictGetItem)(Object*, Object*);
 };

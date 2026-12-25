@@ -106,7 +106,7 @@ When to use it: a giant boss, a tiny ghoul, a Discipline that makes the player g
 
 Returns `1` if set, `0` if not (no model, no level, or a part not available on this game version).
 
-`model_scale` returns the scale: `1.0` normal; `0.0` if it was never set (drawn as 1); `None` without a model. `model_scale_parts` returns the parts as words, e.g. `'view collision'` or `'view hitboxes collision keep'`; `''` for the picture only; `None` without a model.
+`model_scale` returns the scale: `1.0` normal; `0.0` if it was never set (drawn as 1); `None` without a model. To make a character a little bigger than it is now, write `(blse.model_scale(npc) or 1.0) * 1.2`: after loading a save, characters nobody scaled answer `0.0`. `model_scale_parts` returns the parts as words, e.g. `'view collision'` or `'view hitboxes collision keep'`; `''` for the picture only; `None` without a model.
 
 By default only the picture changes: the game's eye height, collision box and hit boxes stay as they were. `parts` adds them, as options, in any combination (`'view hitboxes'`, or `'all'`):
 

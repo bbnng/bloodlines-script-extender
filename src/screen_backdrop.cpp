@@ -577,7 +577,8 @@ int world_loading_progress() {
 
 int loading_progress() {
     if (split_role() == split_world) return world_loading_progress();
-    if (is_loading_fading()) return -1;
+    // The game's flag is off while its loading screen fades out and also when nothing loads at all.
+    if (is_loading_fading()) return screen_open([](const char* n) { return std::strcmp(n, "loading") == 0; }) ? -1 : 0;
     // Cached per engine start (screen_backdrop_engine_restart / init_screen_backdrop clear progress_checked).
     if (!progress_checked) {
         HMODULE engine = GetModuleHandleW(L"engine.dll");

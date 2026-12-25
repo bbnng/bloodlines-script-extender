@@ -226,6 +226,13 @@ bool code_is(const void* code, const unsigned char* expected, std::size_t size) 
     __try { return code && std::memcmp(code, expected, size) == 0; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+// The same, or another mod's hook at its start: a 5-byte jump, then the expected code again. Only for
+// functions that are called (the mod wants to see the call) and whose first 5 bytes are whole instructions.
+bool code_or_hooked(const void* code, const unsigned char* expected, std::size_t size) {
+    static const unsigned char jump = 0xE9;
+    if (code_is(code, expected, size)) return true;
+    return size > 5 && code_is(code, &jump, 1) && code_is(static_cast<const unsigned char*>(code) + 5, expected + 5, size - 5);
+}
 void* slot_of(const void* object, int slot) {
     __try { return (*static_cast<void* const* const*>(object))[slot]; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
@@ -2119,6 +2126,21 @@ bool show_panel(unsigned vpanel, bool visible) {
     void* fn = slot_of(vgui_panels(), slot_set_visible);
     return fn && call_set_visible(fn, vgui_panels(), vpanel, visible);
 }
+// Shows or hides a mod's window. One that was hidden comes back behind the game's own full-screen panel, which
+// then gets the mouse instead of the X, check boxes, lists and text fields.
+// So it is brought to the front, as when it was made. IPanel slot 19 MoveToFront(vpanel) (vgui2.dll 0x14c40:
+// mov ecx,[esp+4]; mov eax,[ecx]; call [eax+68h]; ret 4). One that is shown already keeps its place.
+bool show_window(Window& w, bool visible) {
+    static const unsigned char code_to_front[12] = {0x8B, 0x4C, 0x24, 0x04, 0x8B, 0x01, 0xFF, 0x50, 0x68, 0xC2, 0x04, 0x00};
+    const unsigned vpanel = window_vpanel(w);
+    Raw r = {};
+    const bool was = read_vpanel(vpanel, r) && r.visible;
+    if (!show_panel(vpanel, visible)) return false;
+    w.shown = visible;
+    void* fn = visible && !was ? slot_of(vgui_panels(), 19) : nullptr;
+    if (fn && code_is(fn, code_to_front, sizeof(code_to_front))) call_pointer(fn, vgui_panels(), reinterpret_cast<void*>(static_cast<std::uintptr_t>(vpanel)));
+    return true;
+}
 // Forgets the panels added inside a window (they go with it) and the window.
 void forget_window(const std::string& name) {
     auto& v = added();
@@ -2149,7 +2171,7 @@ MenuResult window_create(Owner owner, const char* name, const char* title_given,
         const MenuResult t = set_title(existing->object, title);
         const MenuResult m = move(vgui_panels(), window_vpanel(*existing), x, y, w, h);
         // Shown again if the player closed it (b0.5.37).
-        if (show_panel(window_vpanel(*existing), true)) existing->shown = true;
+        show_window(*existing, true);
         return t != MenuResult::ok ? t : m;
     }
     try { forget_window(name); } catch (...) {} // a window of that name that is gone
@@ -2192,9 +2214,7 @@ MenuResult window_show(Owner owner, const char* name, bool visible) {
     Window* w = window_named(name);
     if (!w) return MenuResult::not_open;
     if (w->owner != owner) return MenuResult::wrong_kind;
-    if (!show_panel(window_vpanel(*w), visible)) return MenuResult::failed;
-    w->shown = visible;
-    return MenuResult::ok;
+    return show_window(*w, visible) ? MenuResult::ok : MenuResult::failed;
 }
 
 MenuResult window_remove(Owner owner, const char* name) {
@@ -2222,6 +2242,11 @@ MenuResult window_remove(Owner owner, const char* name) {
     const bool ok = destroy(w->object); // its children (the panels added in it) go with it
     try { forget_window(gone); } catch (...) {}
     return ok ? MenuResult::ok : MenuResult::failed;
+}
+
+bool mod_window_shown() {
+    for (const auto& w : windows()) if (w.shown) return true; // kept up to date by menu_tick
+    return false;
 }
 
 std::vector<std::string> window_names() {
@@ -2851,6 +2876,55 @@ bool chargen_can_accept() {
     return read_chargen_pools_zero(stats_obj);
 }
 
+bool mod_window_typing() { return mod_window_shown() && (menu_input_flags() & BLSE_MENU_INPUT_TEXT_FOCUS) != 0; }
+
+// vgui2 gives the mouse to the panel under it only while the surface's pointer is not "none", and during play
+// it is none: the game sets the arrow for its own screens only (client.dll's client mode, a fixed list of
+// them), so no click reached a mod's window over play. The same here for mods' windows.
+// vguimatsurface.dll ("VGUI_Surface015"): slot 52 SetCursor(cursor), slot 55 IsCursorVisible().
+using SurfaceSetCursor = void(__thiscall*)(void*, int);
+using SurfaceCursorVisible = bool(__thiscall*)(void*);
+// Other mods hook these two; a fault in one of them must not end the game.
+bool surface_set_cursor(void* set, void* surface, int cursor) {
+    __try { reinterpret_cast<SurfaceSetCursor>(set)(surface, cursor); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool surface_cursor_visible(void* visible, void* surface) {
+    __try { return reinterpret_cast<SurfaceCursorVisible>(visible)(surface); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return true; }
+}
+
+void mod_window_pointer(bool wanted) {
+    static bool ours = false;
+    if (!wanted && !ours) return;
+    if (!on_menu_thread()) return;
+    // The game's own screens with a pointer are open over the closed window: it stays theirs, and is taken
+    // away once they are closed. (Conversations have none; VTMB Dialogue Mouse sees to its own.)
+    if (!wanted && screen_open([](const char* n) {
+            for (const char* s : {"inventory", "character", "journal", "map", "hotkeys", "character_creation", "console", "help", "confirm", "notice"})
+                if (!std::strcmp(n, s)) return true;
+            return false;
+        })) return;
+    HMODULE module = GetModuleHandleW(L"vguimatsurface.dll");
+    auto create = module ? reinterpret_cast<CreateInterfaceFn>(GetProcAddress(module, "CreateInterface")) : nullptr;
+    int code = 0;
+    void* surface = create ? create("VGUI_Surface015", &code) : nullptr;
+    if (!surface) return;
+    static const unsigned char code_set[12] = {0x8B, 0x44, 0x24, 0x04, 0x50, 0x89, 0x81, 0x5C, 0x01, 0x00, 0x00, 0xE8};
+    static const unsigned char code_visible[15] = {0x8B, 0x91, 0x5C, 0x01, 0x00, 0x00, 0x33, 0xC0, 0x83, 0xFA, 0x01, 0x0F, 0x95, 0xC0, 0xC3};
+    void* set = slot_of(surface, 52); // VTMB Dialogue Mouse hooks it, for conversations
+    void* visible = slot_of(surface, 55);
+    if (!code_or_hooked(set, code_set, sizeof(code_set)) || !code_is(visible, code_visible, sizeof(code_visible))) return;
+    constexpr int none = 1, arrow = 2;
+    if (wanted) {
+        if (surface_cursor_visible(visible, surface)) return;
+        ours = surface_set_cursor(set, surface, arrow);
+    } else {
+        ours = false;
+        if (!game_ui_active()) surface_set_cursor(set, surface, none);
+    }
+}
+
 int menu_input_flags() {
     if (!on_menu_thread()) return 0;
     HMODULE vgui = GetModuleHandleW(L"vgui2.dll");
@@ -3022,7 +3096,7 @@ void button_event(void* self, ButtonEvent e) {
         std::string file;
         float volume = 1.0f;
         int pitch = 100;
-        if (button_sound_for(places, e, file, volume, pitch)) play_ui_sound(file.c_str(), volume, pitch);
+        if (button_sound_for(places, e, file, volume, pitch)) play_ui_sound_here(file.c_str(), volume, pitch);
         if (listened && pending_hovers.size() < static_cast<std::size_t>(max_pending_hovers)) {
             std::string payload = places[0].first;
             payload.push_back('\0');

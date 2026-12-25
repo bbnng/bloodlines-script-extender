@@ -519,11 +519,11 @@ OverlayResult ScreenOverlayList::set(const ScreenOverlay& o, bool* material_chan
         if (material_changed) *material_changed = changed;
         void* handle = e->handle;
         void* module = e->handle_module;
-        const bool pure_blur = e->pure_blur;
+        const bool pure_blur = e->pure_blur, no_alpha = e->no_alpha;
         const std::uint64_t made = e->made;
         *e = o;
         e->made = made;
-        if (!changed) { e->handle = handle; e->handle_module = module; e->pure_blur = pure_blur; }
+        if (!changed) { e->handle = handle; e->handle_module = module; e->pure_blur = pure_blur; e->no_alpha = no_alpha; }
         return OverlayResult::ok;
     }
     if (list_.size() >= static_cast<std::size_t>(max_screen_overlays)) return OverlayResult::full;

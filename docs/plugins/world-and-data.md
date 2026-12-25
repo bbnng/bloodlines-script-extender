@@ -19,6 +19,18 @@ A minimal example: a plugin that counts the player's kills and keeps the count i
 static const BLSE_HostAPI *host;
 static int kills;
 
+/* Copies one of a message's text fields (0 is the first); see getting-started.md#payloads. */
+static int payload_field(const void *payload, size_t size, int index, char *out, size_t capacity) {
+    const char *p = (const char *)payload, *end = p + size;
+    size_t n = 0;
+    if (capacity == 0) return 0;
+    while (index > 0 && p < end) { if (*p++ == '\0') --index; }
+    if (index > 0) return 0;
+    while (p < end && *p && n + 1 < capacity) out[n++] = *p++;
+    out[n] = '\0';
+    return 1;
+}
+
 /* A save was loaded: read our value back (0 if this save has none). */
 static void BLSE_CALL on_loaded(const char *topic, const void *payload, size_t size, void *user) {
     size_t n = 0;
@@ -30,8 +42,7 @@ static void BLSE_CALL on_loaded(const char *topic, const void *payload, size_t s
 static void BLSE_CALL on_new_game(const char *topic, const void *payload, size_t size, void *user) { kills = 0; }
 
 /* Someone died: if the player killed them, count it and store the new count at once.
-   Field 3 of blse.entity_killed is the attacker's classname; payload_field is the
-   helper from getting-started.md#payloads. */
+   Field 3 of blse.entity_killed is the attacker's classname. */
 static void BLSE_CALL on_killed(const char *topic, const void *payload, size_t size, void *user) {
     char killer[64];
     if (!payload_field(payload, size, 3, killer, sizeof killer) || strcmp(killer, "player")) return;
@@ -1284,7 +1295,7 @@ Sounds the player hears without a position (b0.5.30; `play_ui_sound` b0.5.49).
 - `file`: a path below `sound/` (`"player/pl_wade2.wav"`).
 - `volume`: 0 to 1. `pitch`: 100 normal (higher is faster and higher).
 - `play_ui_sound` plays an interface sound the way the game's main menu plays its own: also on the main menu with no level loaded and over the paused Esc menu. Sounds for buttons: [Interface](interface.md#menus-and-screens).
-- Return 1 if the engine took the request.
+- Return 1 if the engine took the request. A sound started while a level still loads waits and starts when the loading screen closes.
 
 ### play_sound_at, play_sound_on, stop_sound_on, sound_length
 

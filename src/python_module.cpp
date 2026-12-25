@@ -237,6 +237,7 @@ py::MethodDef methods[] = {
     {"npc_senses", nullptr, py::meth_varargs, "npc_senses(npc) -> {'sight', 'fov', 'vision', 'hearing', 'vision_set', 'hearing_set', 'inspection'}, or None."},
     {"set_npc_sense", nullptr, py::meth_varargs, "set_npc_sense(npc, sense, value) -> 1 or 0. sense: 'sight' (units), 'fov' (degrees 1-360), 'vision' or 'hearing' (stealth multipliers 0-100; -1 gives the game's own back)."},
     // Mods' conversations (python_content.cpp; add_dialog, extend_dialog and add_dialog_reply are Python wrappers of the _ forms).
+    {"_flush_output", nullptr, py::meth_varargs, "_flush_output() -> None. BLSE's own: shows what Python printed on the game console (see capture_error_output)."},
     {"_add_dialog", nullptr, py::meth_varargs, "_add_dialog(name, dlg_text) -> 1. A conversation under a virtual dialogue name (see blse.add_dialog)."},
     {"_extend_dialog", nullptr, py::meth_varargs, "_extend_dialog(file, dlg_text) -> 1. Rows (numbers from 10000 on) added to a conversation."},
     {"_add_dialog_reply", nullptr, py::meth_varargs, "_add_dialog_reply(file, npc_line, dlg_row[, first]) -> 1. A reply offered under an NPC line of a conversation."},
@@ -512,6 +513,7 @@ PythonModule::PythonModule(const py::Api& api, MessageBus& bus, HostInfo info, v
     bind("clear_entity_materials", m_clear_entity_materials);
     bind("model_materials", m_model_materials);
     bind("entity_materials", m_entity_materials);
+    bind("_flush_output", m_flush_output);
     bind("_add_dialog", m_add_dialog);
     bind("_extend_dialog", m_extend_dialog);
     bind("_add_dialog_reply", m_add_dialog_reply);
@@ -840,11 +842,18 @@ py::Object* PythonModule::m_using_object(py::Object*, py::Object* args) { auto* 
 py::Object* PythonModule::m_discipline_target(py::Object*, py::Object* args) { auto* self = enter(); return self ? self->target_result(args, 2, ":discipline_target") : nullptr; }
 py::Object* PythonModule::m_picker_target(py::Object*, py::Object* args) { auto* self = enter(); return self ? self->target_result(args, 3, ":picker_target") : nullptr; }
 
+namespace {
+const char* no_input_reason() {
+    return input_pending() ? "input is not ready while the game starts: call this from an event, such as blse.level_init"
+                           : "input is not available for this game build";
+}
+}
+
 py::Object* PythonModule::m_is_control_down(py::Object*, py::Object* args) {
     auto* self = enter();
     const char* command = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "s:is_control_down", &command)) return nullptr;
-    if (split_role() != split_world && !input_available()) return self->fail(self->api_.ExcRuntimeError, "input is not available for this game build");
+    if (split_role() != split_world && !input_available()) return self->fail(self->api_.ExcRuntimeError, no_input_reason());
     return self->integer(control_active(command) ? 1 : 0);
 }
 
@@ -978,7 +987,7 @@ py::Object* PythonModule::m_play_ui_sound(py::Object*, py::Object* args) {
     float volume = 1.0f;
     int pitch = 100;
     if (!self || !self->api_.ArgParseTuple(args, "s|fi:play_ui_sound", &file, &volume, &pitch)) return nullptr;
-    return self->integer(play_ui_sound(file, volume, pitch) ? 1 : 0);
+    return self->integer(play_ui_sound(file, volume, pitch, python_owner) ? 1 : 0);
 }
 
 py::Object* PythonModule::m_screen_size(py::Object*, py::Object* args) {
@@ -1072,15 +1081,15 @@ py::Object* PythonModule::m_hud_cursor(py::Object*, py::Object* args) {
         set_cursor_pointer(python_owner, on == 0 || pointer != 0);
         return self->integer(1);
     }
-    if (!cursor_available()) return self->fail(self->api_.ExcRuntimeError, "cursor mode is not available for this game build");
+    if (!cursor_available()) return self->fail(self->api_.ExcRuntimeError, "cursor mode is not available (while the game starts, or on this game build)");
     if (!set_cursor_mode(python_owner, on != 0)) return self->fail(self->api_.ExcRuntimeError, "no level is running");
     set_cursor_pointer(python_owner, on == 0 || pointer != 0); // 0.7: pointer 0 hides BLSE's pointer
     return self->integer(1);
 }
 
 // The key number for a Python key name, or -1 with ValueError / RuntimeError set.
-int PythonModule::key_argument(const char* name) {
-    if (split_role() != split_world && !input_available()) { fail(api_.ExcRuntimeError, "input is not available for this game build"); return -1; }
+int PythonModule::key_argument(const char* name, bool while_starting) {
+    if (split_role() != split_world && !input_available() && !(while_starting && input_pending())) { fail(api_.ExcRuntimeError, no_input_reason()); return -1; }
     const int key = key_from_name(name);
     if (key < 0) fail(api_.ExcValueError, "unknown key name (use the names of the bind command: 'a', '5', 'F5', 'SPACE', 'MOUSE1', ...)");
     return key;
@@ -1090,7 +1099,7 @@ py::Object* PythonModule::m_is_key_down(py::Object*, py::Object* args) {
     auto* self = enter();
     const char* name = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "s:is_key_down", &name)) return nullptr;
-    const int key = self->key_argument(name);
+    const int key = self->key_argument(name, true);
     if (key < 0) return nullptr;
     return self->integer(key_state(key) == 1 ? 1 : 0);
 }
@@ -1110,7 +1119,7 @@ py::Object* PythonModule::m_keys_for(py::Object*, py::Object* args) {
     auto* self = enter();
     const char* command = nullptr;
     if (!self || !self->api_.ArgParseTuple(args, "s:keys_for", &command)) return nullptr;
-    if (split_role() != split_world && !input_available()) return self->fail(self->api_.ExcRuntimeError, "input is not available for this game build");
+    if (split_role() != split_world && !input_available()) return self->fail(self->api_.ExcRuntimeError, no_input_reason());
     std::vector<int> keys;
     try { keys = keys_bound_to(command); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
     py::Object* list = self->api_.ListNew(0);
@@ -1131,7 +1140,7 @@ py::Object* PythonModule::m_block_key(py::Object*, py::Object* args) {
     const char* name = nullptr;
     int blocked = 1;
     if (!self || !self->api_.ArgParseTuple(args, "s|i:block_key", &name, &blocked)) return nullptr;
-    const int key = self->key_argument(name);
+    const int key = self->key_argument(name, true);
     if (key < 0) return nullptr;
     try { key_blocks().set(python_owner, key, blocked != 0); } catch (...) { return self->fail(self->api_.ExcRuntimeError, "out of memory"); }
     input_bridge_block_key(0, key, blocked != 0);
@@ -1224,7 +1233,7 @@ py::Object* PythonModule::m_show_text(py::Object*, py::Object* args) {
     if (!self || !self->api_.ArgParseTuple(args, "s|s:show_text", &text, &kind_name)) return nullptr;
     TextKind kind;
     if (!text_kind_from_name(kind_name, kind)) return self->fail(self->api_.ExcValueError, "kind must be 'center', 'top' or 'console'");
-    if (!self->text_) return self->fail(self->api_.ExcRuntimeError, "on-screen text is not available for this game build");
+    if (!self->text_) return self->fail(self->api_.ExcRuntimeError, "on-screen text is not available (while the game starts, or on this game build): call it from an event, such as blse.level_init");
     if (split_role() == split_screen && split_linked()) { self->text_(kind, text); return self->integer(0); } // 0.7.2: refused (logged once), not raised: the world copy shows it
     if (!self->text_(kind, text)) return self->fail(self->api_.ExcRuntimeError, "no level is running");
     return self->integer(1);
@@ -1322,20 +1331,54 @@ void PythonModule::report(const char* what) {
     api_.ErrClear();
 }
 
+void PythonModule::flush_output() {
+    static bool busy = false; // what it prints can reach a mod's console handler, which may print too
+    if (busy || !api_.FlushConsoleOutput || GetCurrentThreadId() != thread_ || !api_.IsInitialized()) return;
+    struct Busy { Busy() { busy = true; } ~Busy() { busy = false; } } guard;
+    api_.FlushConsoleOutput();
+}
+
+py::Object* PythonModule::m_flush_output(py::Object*, py::Object*) {
+    PythonModule* self = active_;
+    if (!self) return nullptr;
+    self->flush_output();
+    return self->none();
+}
+
 void PythonModule::capture_error_output() {
+    // Text goes to the pipe in pieces and the pipe is emptied before it can fill up. Never more than
+    // 900 characters at once: the game's own code prints garbage after a full kilobyte.
     static const char code[] =
         "import sys\n"
-        "class _BlseErrorOutput:\n"
-        "    def __init__(self, old):\n"
+        "class _BlseOutput:\n"
+        "    waiting = [0]\n"
+        "    def __init__(self, old, log):\n"
         "        self.old = old\n"
+        "        self.log = log\n"
         "        self.line = ''\n"
         "        self._blse_wrapped = 1\n"
+        "    def __getattr__(self, name):\n"
+        "        if name == 'old': raise AttributeError, name\n"
+        "        return getattr(self.old, name)\n"
+        "    def writelines(self, lines):\n"
+        "        for text in lines: self.write(text)\n"
         "    def write(self, text):\n"
+        "        text = str(text)\n"
         "        try:\n"
-        "            self.old.write(text)\n"
+        "            import blse\n"
+        "            at = 0\n"
+        "            while at < len(text):\n"
+        "                part = text[at:at + 400]\n"
+        "                at = at + 400\n"
+        "                if self.waiting[0] + len(part) > 900:\n"
+        "                    self.waiting[0] = 0\n"
+        "                    blse._flush_output()\n"
+        "                self.old.write(part)\n"
+        "                self.waiting[0] = self.waiting[0] + len(part)\n"
         "        except:\n"
         "            pass\n"
-        "        self.line = self.line + str(text)\n"
+        "        if not self.log: return\n"
+        "        self.line = self.line + text\n"
         "        while '\\n' in self.line:\n"
         "            i = self.line.index('\\n')\n"
         "            first = self.line[:i]\n"
@@ -1347,7 +1390,9 @@ void PythonModule::capture_error_output() {
         "                except:\n"
         "                    pass\n"
         "if not hasattr(sys.stderr, '_blse_wrapped'):\n"
-        "    sys.stderr = _BlseErrorOutput(sys.stderr)\n";
+        "    sys.stderr = _BlseOutput(sys.stderr, 1)\n"
+        "if not hasattr(sys.stdout, '_blse_wrapped'):\n"
+        "    sys.stdout = _BlseOutput(sys.stdout, 0)\n";
     if (!run_exec(code)) log_("Python: error output is not copied to blse.log");
 }
 
@@ -1958,7 +2003,7 @@ py::Object* PythonModule::m_set_camera_angles(py::Object*, py::Object* args) {
 py::Object* PythonModule::m_clear_camera_view(py::Object*, py::Object* args) {
     auto* self = enter();
     if (!self || !self->api_.ArgParseTuple(args, ":clear_camera_view")) return nullptr;
-    clear_camera_view();
+    clear_camera_view_of(python_owner); // a plugin's camera stays
     return self->none();
 }
 

@@ -10,6 +10,10 @@
 #include "game_events.h"
 #include "game_files.h"
 #include "hud_d3d9.h"
+#include "input.h"
+#include "console_ui.h"
+#include "menus.h"
+#include "time_scale.h"
 #include "log.h"
 #include "module_check.h"
 #include "patch_registry.h"
@@ -247,19 +251,21 @@ void release(ScreenOverlay& o) {
     o.handle = nullptr;
     o.handle_module = nullptr;
 }
-bool is_pure_blur_vmt(const std::string& material) {
+std::string vmt_text_of(const std::string& material) {
     std::string data;
-    if (!read_game_file(("materials/" + material + ".vmt").c_str(), data, 8192)) return false;
-    return is_pure_blur_vmt_text(data);
+    if (!read_game_file(("materials/" + material + ".vmt").c_str(), data, 8192)) data.clear();
+    return data;
 }
 bool acquire(ScreenOverlay& o) {
     o.handle = nullptr;
-    o.pure_blur = false;
+    o.pure_blur = o.no_alpha = false;
     void* m = find_material(o.material.c_str());
     if (!m || !material_ref(m, true)) return false;
     o.handle = m;
     o.handle_module = checked_materials;
-    o.pure_blur = is_pure_blur_vmt(o.material);
+    const std::string vmt = vmt_text_of(o.material);
+    o.pure_blur = is_pure_blur_vmt_text(vmt);
+    o.no_alpha = ignores_alpha_vmt_text(vmt);
     return true;
 }
 
@@ -531,10 +537,87 @@ bool try_draw_d3d9_blur(const ScreenOverlay& o) {
     if (d3d9_device_lost()) return false;
     auto* dev = static_cast<IDirect3DDevice9*>(d3d9_device());
     if (!dev) return false;
+    // During play the picture moves: blur each frame anew.
+    if (!blur_holds_still(screen_open() || console_ui_is_open(), cursor_mode(), time_scale_current())) g_blur.invalidate_frozen();
     __try {
         return draw_d3d9_blur_raw(dev, o.alpha, o.blur, o.rgb);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_blur.release();
+        return false;
+    }
+}
+
+// ---- opacity for overlays whose shader has none: the picture from before the overlay is laid over it again
+struct FadeCopy {
+    IDirect3DDevice9* device = nullptr;
+    IDirect3DTexture9* texture = nullptr;
+    UINT w = 0, h = 0;
+    D3DFORMAT fmt = D3DFMT_UNKNOWN;
+    void release() {
+        safe_release(texture);
+        texture = nullptr;
+        device = nullptr;
+        w = h = 0;
+    }
+};
+FadeCopy g_fade;
+void flush_all_drawing() {
+    void** vt = *static_cast<void***>(material_system);
+    reinterpret_cast<void (__fastcall*)(void*, void*, int)>(vt[slot_flush])(material_system, nullptr, 0);
+    flush_game_drawing();
+}
+// keep: copies the frame as it is now. Else draws that copy over the frame with `strength`.
+bool fade_step(IDirect3DDevice9* dev, bool keep, float strength) {
+    IDirect3DSurface9* rt0 = nullptr;
+    IDirect3DSurface9* copy = nullptr;
+    D3D9SavedState saved = {};
+    bool state_saved = false, ok = false;
+    __try {
+        flush_all_drawing();
+        D3DSURFACE_DESC desc = {};
+        if (FAILED(dev->GetRenderTarget(0, &rt0)) || !rt0 || FAILED(rt0->GetDesc(&desc))) __leave;
+        if (keep) {
+            if (!g_fade.texture || g_fade.device != dev || g_fade.w != desc.Width || g_fade.h != desc.Height || g_fade.fmt != desc.Format) {
+                g_fade.release();
+                set_internal_device_release(hud_d3d9_release_resources);
+                if (FAILED(dev->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, desc.Format, D3DPOOL_DEFAULT, &g_fade.texture, nullptr)) ||
+                    !g_fade.texture) { g_fade.texture = nullptr; __leave; }
+                g_fade.device = dev;
+                g_fade.w = desc.Width;
+                g_fade.h = desc.Height;
+                g_fade.fmt = desc.Format;
+            }
+            if (FAILED(g_fade.texture->GetSurfaceLevel(0, &copy)) || !copy) __leave;
+            ok = SUCCEEDED(dev->StretchRect(rt0, nullptr, copy, nullptr, D3DTEXF_NONE));
+            __leave;
+        }
+        if (!g_fade.texture || g_fade.device != dev || g_fade.w != desc.Width || g_fade.h != desc.Height) __leave;
+        if (!d3d9_save_state(dev, saved)) __leave;
+        state_saved = true;
+        setup_blur_quad_state(dev, desc.Width, desc.Height);
+        dev->SetTexture(0, g_fade.texture);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        const int a = std::max(0, std::min(255, static_cast<int>(strength * 255.0f + 0.5f)));
+        draw_blur_quad(dev, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0.0f, 0.0f, D3DCOLOR_ARGB(a, 255, 255, 255));
+        dev->SetTexture(0, nullptr);
+        ok = true;
+    } __finally {
+        safe_release(copy);
+        safe_release(rt0);
+        if (state_saved) d3d9_restore_state(dev, saved);
+    }
+    return ok;
+}
+bool fade_frame(const ScreenOverlay& o, bool keep) {
+    if (!o.no_alpha || !(o.alpha > 0.0f) || o.alpha >= 1.0f || d3d9_device_lost()) return false;
+    auto* dev = static_cast<IDirect3DDevice9*>(d3d9_device());
+    if (!dev) return false;
+    __try {
+        return fade_step(dev, keep, 1.0f - o.alpha);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_fade.release();
         return false;
     }
 }
@@ -1183,8 +1266,10 @@ void __fastcall hook_red_vision(void* self, void* edx, void* view) {
                 continue;
             }
             rebound = rebound || o->frame != frame_none;
+            const bool fades = fade_frame(*o, true);
             if ((!prepare_frame(*o, f) || !draw_one(self, view, *o)) && ++draw_faults == 8)
                 log::write("fx: screen overlays stopped: drawing them faulted 8 times");
+            if (fades) fade_frame(*o, false);
         }
         if (rebound) set_copy_texture(game_copy);
     }
@@ -1545,6 +1630,19 @@ void screen_overlays_engine_restart(Owner python) {
     overlays.remove_owner(python);
 }
 
+bool blur_holds_still(bool screen_open, bool cursor_mode, float speed) { return screen_open || cursor_mode || speed < 0.05f; }
+
+bool ignores_alpha_vmt_text(const std::string& vmt_text) {
+    // The shader is the file's first word (after comments): "RedVision" or RedVision_dx8 and the like.
+    std::size_t i = 0;
+    for (;;) {
+        while (i < vmt_text.size() && (static_cast<unsigned char>(vmt_text[i]) <= ' ' || vmt_text[i] == '"')) ++i;
+        if (vmt_text.compare(i, 2, "//") != 0) break;
+        while (i < vmt_text.size() && vmt_text[i] != '\n') ++i;
+    }
+    return _strnicmp(vmt_text.c_str() + (i < vmt_text.size() ? i : vmt_text.size()), "redvision", 9) == 0;
+}
+
 bool is_pure_blur_vmt_text(const std::string& vmt_text) {
     std::string data = vmt_text;
     for (char& c : data) {
@@ -1597,6 +1695,7 @@ void PropHighlightStack::clear(Owner owner) {
 
 void fx_screen_d3d9_release() {
     g_blur.release();
+    g_fade.release();
     g_glow.release();
 }
 

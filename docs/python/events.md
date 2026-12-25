@@ -217,6 +217,10 @@ On recognized game builds:
 | `blse.skill_attempt` | (0.7) The player started lockpicking a lock your mod took with `take_skill_attempts`: `entity, classname, name, model, skill, difficulty, who = data.split('\0')`. See [Lockpicking and other skill attempts](world.md#lockpicking-and-other-skill-attempts) |
 | `blse.skill_attempt_end` | (0.7) That attempt ended: `entity, reason = data.split('\0')`, reason `'success'`, `'fail'`, `'botch'`, `'cancel'`, `'use'` (the player pressed Use again) or `'game'` (the game ended it: damage, a cutscene, a level change, the lockpicks taken away) |
 | `blse.entity_input` | `input, cls, name, value, act_cls, act_name, caller_cls, caller_name, blocked = data.split('\0')` (`blocked` since b0.5.29: `'1'` if a rule or filter stopped it): an entity received an input: from the map (a door's `Use`, a relay's `Trigger`, `OpenWindow` on a sign) or from a game script (`pc.AwardExperience("Tutor01")` is the input `AwardExperience` sent to the player with the value `'Tutor01'`; activator and caller are then empty). Many per second in busy places: filter by input name early |
+| `blse.humanity_event` | (0.8) `'loss'` or `'gain'`: the game tells the player that they lost or gained Humanity |
+| `blse.lockpick_event` | (0.8) `what, value = data.split('\0')`: the game's notices about locks: `what` is `'need_lockpick'` (the player has no lockpick), `'skill_low'` (the skill is too low for this lock) or `'succeeded'`; `value` is the number that goes with the notice |
+| `blse.need_lockpick` | (0.8) `'1'`: the player tried a lock without a lockpick (the same moment as `'need_lockpick'` above) |
+| `blse.infobar_event` | (0.8) `index, value = data.split('\0')`: any short notice of the game's own HUD ("Quest Log Updated", "Need Blood", "Inventory Full"...). `index` is its number in `Infobar_Strings` in `vdata/system/strings.txt` |
 
 Delivered at the end of the frame. Experience, Masquerade and Humanity changes are stat changes: `blse.stat_change` with the names `experience`, `masquerade` (it counts violations: it rises with each one) and `humanity`.
 
@@ -372,7 +376,7 @@ blse.subscribe('blse.chargen_finished', on_finished)
 
 The questionnaire's screens, questions and answers come from `vdata/system/charcreatewizard.txt`: a mod that ships a changed copy changes them without code.
 
-The fields of `blse.chargen_finished`, in order: the clan's number, its name (`'Player_Tremere'`), `'male'` or `'female'`, the character's name, the history's number (`'-1'` none), how the character was made (`'questionnaire'`, `'manual'` or `'hunter'`), and `'1'`. Recognized builds only.
+The fields of `blse.chargen_finished`, in order: the clan's number, its name (`'Player_Tremere'`), `'male'` or `'female'`, the character's name (UTF-8), the history's number (`'-1'` none), how the character was made (`'questionnaire'`, `'manual'` or `'hunter'`), and `'1'`. Recognized builds only.
 
 ### blse.set_chargen_clan_rule
 

@@ -1,5 +1,6 @@
 #include "mod_paths.h"
 #include "ini_files.h"
+#include <windows.h>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -239,6 +240,21 @@ bool merge_dlg_lines(std::string& base, const std::string& merge, std::vector<in
     base.swap(out);
     if (numbers) { numbers->clear(); for (const auto& r : rows) numbers->push_back(r.first); }
     return true;
+}
+
+std::string text_file_utf8(const std::string& bytes) {
+    const auto at = [&](std::size_t i) { return static_cast<unsigned char>(bytes[i]); };
+    if (bytes.size() >= 3 && at(0) == 0xEF && at(1) == 0xBB && at(2) == 0xBF) return bytes.substr(3);
+    const bool big_endian = bytes.size() >= 2 && at(0) == 0xFE && at(1) == 0xFF;
+    if (!big_endian && (bytes.size() < 2 || at(0) != 0xFF || at(1) != 0xFE)) return bytes;
+    std::wstring w((bytes.size() - 2) / 2, L'\0');
+    if (w.empty()) return std::string();
+    std::memcpy(&w[0], bytes.data() + 2, w.size() * 2);
+    if (big_endian) for (wchar_t& c : w) c = static_cast<wchar_t>(((c & 0xFF) << 8) | ((c >> 8) & 0xFF));
+    const int size = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<std::size_t>(size > 0 ? size : 0), '\0');
+    if (size > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), &out[0], size, nullptr, nullptr);
+    return out;
 }
 
 bool parse_mod_manifest(const std::string& text, ModManifest& out, std::string& error) {

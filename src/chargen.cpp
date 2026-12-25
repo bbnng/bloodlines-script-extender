@@ -1,4 +1,6 @@
 #include "chargen.h"
+#include "outfits.h"
+#include "dialog_hud.h"
 #include "blse_api.h"
 #include "console.h"
 #include "game_entities.h"
@@ -140,10 +142,9 @@ typedef void(__fastcall* ShowPopupFn)(void*, void*, void*);
 void __fastcall hook_show_popup(void* wizard, void* edx, void* popup) {
     if (on_main() && popup) {
         try {
-            last_popup = read_name(static_cast<const char*>(read_pointer(popup, popup_name)));
+            last_popup = chargen_popup_name(read_name(static_cast<const char*>(read_pointer(popup, popup_name))));
             if (session.active) {
-                if (last_popup == "Trait_Male_vs_Female") session.path = "questionnaire";
-                else if (last_popup == "Hunter_Selection") session.path = "hunter";
+                chargen_note_popup(session, last_popup);
                 publish(BLSE_MSG_CHARGEN_STEP, last_popup);
                 if (split_role() == split_screen) send_chargen(chargen_op_step, last_popup);
             }
@@ -434,8 +435,7 @@ void on_chargen_msg(LinkReader& r) {
         case chargen_op_step:
             if (!session.active) return;
             last_popup = m.a;
-            if (last_popup == "Trait_Male_vs_Female") session.path = "questionnaire";
-            else if (last_popup == "Hunter_Selection") session.path = "hunter";
+            chargen_note_popup(session, last_popup);
             publish_mirrored(BLSE_MSG_CHARGEN_STEP, m.a);
             break;
         case chargen_op_answer:
@@ -581,8 +581,22 @@ std::size_t chargen_rule_count() { return clan_rules.size(); }
 std::size_t chargen_filter_count() { return clan_filters.size(); }
 std::size_t chargen_clan_entries() { return clan_rules.size() + clan_filters.size(); }
 
+std::string chargen_popup_name(std::string name) {
+    for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return name;
+}
+void chargen_note_popup(ChargenSession& s, const std::string& popup) {
+    if (_stricmp(popup.c_str(), "trait_male_vs_female") == 0) s.path = "questionnaire";
+    else if (_stricmp(popup.c_str(), "hunter_selection") == 0) s.path = "hunter";
+}
+void chargen_fill_kept(ChargenSession& s, const std::string& clan, int clan_number, int male) {
+    if (s.gender.empty() && male >= 0) s.gender = male ? "male" : "female";
+    if (s.clan < 0 && clan_number >= 0) { s.clan = clan_number; s.clan_name = clan; }
+    if (s.history.empty()) s.history = "-1";
+}
+
 std::string chargen_finished_payload(const ChargenSession& s) {
-    return join({std::to_string(s.clan), s.clan_name, s.gender, s.name, s.history, s.path, std::to_string(s.mode)});
+    return join({std::to_string(s.clan), s.clan_name, s.gender, game_text_utf8(s.name), s.history, s.path, std::to_string(s.mode)});
 }
 
 ChargenResult install_chargen_server(HMODULE vampire, const char* profile, MessageBus& b, DWORD thread) {
@@ -646,12 +660,23 @@ void set_chargen_console(ConsoleEngine* engine) { console = engine; }
 
 bool chargen_active() { return session.active; }
 
+namespace {
+// What the player kept as it was: the game sends no command for it, so it is read from the character.
+void fill_kept() {
+    std::string clan;
+    bool male = false;
+    const bool known = player_clan_and_gender(clan, male);
+    chargen_fill_kept(session, clan, known ? clan_index(clan, clan) : -1, known ? male : -1);
+}
+}
+
 void chargen_tick() {
     if (finish_frames < 0 || !on_main()) return;
     if (finish_frames > 0) { --finish_frames; return; }
     finish_frames = -1;
     if (!session.active) return;
     session.active = false;
+    fill_kept();
     const std::string payload = chargen_finished_payload(session);
     publish(BLSE_MSG_CHARGEN_FINISHED, payload);
     if (split_role() == split_world) send_chargen(chargen_op_finished, payload);
@@ -662,6 +687,7 @@ void chargen_level_shutdown() {
     session.active = false;
     if (finish_frames >= 0) { // Accept came: the level change to the game's start
         finish_frames = -1;
+        fill_kept();
         const std::string payload = chargen_finished_payload(session);
         publish(BLSE_MSG_CHARGEN_FINISHED, payload);
         if (split_role() == split_world) send_chargen(chargen_op_finished, payload);

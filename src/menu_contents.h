@@ -73,6 +73,12 @@ MenuResult menu_add_text_entry(Owner owner, const char* screen, const char* pare
 MenuResult window_create(Owner owner, const char* name, const char* title, int x, int y, int w, int h);
 MenuResult window_show(Owner owner, const char* name, bool visible);
 MenuResult window_remove(Owner owner, const char* name);
+// True while a mod's window is on screen (cursor mode is on meanwhile, see input_tick).
+bool mod_window_shown();
+// ... and the keyboard is in one of its text fields.
+bool mod_window_typing();
+// While `wanted` (a mod's window over play): the game's interface treats the pointer as visible, so windows get clicks.
+void mod_window_pointer(bool wanted);
 std::vector<std::string> window_names();
 // b0.5.37: restyling. Colors as 0xRRGGBBAA (null: unchanged) of any game panel or mod's panel: the
 // text color (labels, buttons, text fields) and the background (alpha 0: none). Kept while the panel

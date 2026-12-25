@@ -668,7 +668,13 @@ static void test_merge_details() {
     CHECK(write_file(root + L"mods\\A\\blse\\merge\\vdata\\system\\list.txt", "List { \"b\" \"2\" }"));
     CHECK(write_file(root + L"mods\\B\\mod.ini", "[mod]\r\nname = Bee Mod\r\nversion = 2.1\r\n"));
     CHECK(write_file(root + L"mods\\B\\vdata\\items\\b.txt", "b"));
-    CHECK(write_file(root + L"mods\\loadorder.txt", "A\r\n-B\r\n"));
+    // Notepad's "Unicode" (UTF-16 LE): read as any other, so its requirements count.
+    const wchar_t unicode_ini[] = L"\xFEFF[mod]\r\nname = Se\u00e4\r\nrequires = nosuch\r\n";
+    CHECK(write_file(root + L"mods\\C\\mod.ini", std::string(reinterpret_cast<const char*>(unicode_ini), sizeof(unicode_ini) - 2)));
+    CHECK(text_file_utf8("\xEF\xBB\xBFx") == "x" && text_file_utf8("\xFF\xFE").empty() && text_file_utf8("ab") == "ab" && text_file_utf8("").empty());
+    CHECK(text_file_utf8(std::string("\xFE\xFF\0A\0\xE4", 6)) == "A\xC3\xA4" && text_file_utf8("\xFE\xFF").empty()); // big endian
+    const wchar_t unicode_order[] = L"\xFEFF" L"A\r\n-B\r\n";
+    CHECK(write_file(root + L"mods\\loadorder.txt", std::string(reinterpret_cast<const char*>(unicode_order), sizeof(unicode_order) - 2)));
     mod_files_test_start(root, &fakefs::functions);
     // Merges never reach the player's settings or saves (as full files).
     CHECK(mod_file_owner("cfg/config.cfg").empty() && mod_file_owner("save/quick.sav").empty());
@@ -688,6 +694,9 @@ static void test_merge_details() {
     CHECK(mod_info("b", info));
     std::map<std::string, std::string> fields(info.begin(), info.end());
     CHECK(fields["name"] == "Bee Mod" && fields["version"] == "2.1" && fields["loaded"] == "0" && fields["folder"] == "B");
+    CHECK(mod_info("c", info));
+    fields = std::map<std::string, std::string>(info.begin(), info.end());
+    CHECK(fields["name"] == "Se\xC3\xA4" && fields["loaded"] == "0" && fields["reason"].find("nosuch") != std::string::npos);
     mod_files_test_reset();
     remove_tree(root.substr(0, root.size() - 1));
 }

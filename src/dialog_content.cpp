@@ -34,7 +34,7 @@ bool parse_int(const std::string& s, int& out) {
 }
 
 // One row from the `{ }` fields of a text line. 0: no row on this line, 1: a row, -1: error.
-int parse_row(const std::string& line, DialogRow& row, std::string& error) {
+int parse_row(const std::string& line, DialogRow& row, std::string& error, bool any_number) {
     std::vector<std::string> fields;
     std::size_t at = 0;
     for (;;) {
@@ -49,7 +49,8 @@ int parse_row(const std::string& line, DialogRow& row, std::string& error) {
     }
     if (fields.empty()) return 0;
     if (fields.size() < 6) { error = "a row needs at least 6 columns (number, male, female, next, condition, action)"; return -1; }
-    if (!parse_int(fields[0], row.line) || row.line <= 0 || row.line > max_dialog_line) { error = "bad line number '" + fields[0] + "'"; return -1; }
+    if (any_number) row.line = 1;
+    else if (!parse_int(fields[0], row.line) || row.line <= 0 || row.line > max_dialog_line) { error = "bad line number '" + fields[0] + "'"; return -1; }
     if (fields[3] == "#") row.next = -1;
     else if (fields[3].empty()) row.next = 0;
     else if (!parse_int(fields[3], row.next) || row.next > max_dialog_line) { error = "bad next line '" + fields[3] + "' on line " + fields[0]; return -1; }
@@ -77,7 +78,7 @@ bool same_rows(const std::vector<DialogRow>& a, const std::vector<DialogRow>& b)
 }
 }
 
-bool parse_dlg_rows(const std::string& text, std::vector<DialogRow>& out, std::string& error) {
+bool parse_dlg_rows(const std::string& text, std::vector<DialogRow>& out, std::string& error, bool any_number) {
     out.clear();
     std::size_t at = 0;
     int line_no = 0;
@@ -88,10 +89,10 @@ bool parse_dlg_rows(const std::string& text, std::vector<DialogRow>& out, std::s
         ++line_no;
         DialogRow row;
         std::string why;
-        const int r = parse_row(text.substr(at, end - at), row, why);
+        const int r = parse_row(text.substr(at, end - at), row, why, any_number);
         if (r < 0) { error = "text line " + std::to_string(line_no) + ": " + why; return false; }
         if (r > 0 && !row.text[1].empty()) { // the game skips rows without text
-            if (std::find(seen.begin(), seen.end(), row.line) != seen.end()) { error = "line " + std::to_string(row.line) + " is given twice"; return false; }
+            if (!any_number && std::find(seen.begin(), seen.end(), row.line) != seen.end()) { error = "line " + std::to_string(row.line) + " is given twice"; return false; }
             seen.push_back(row.line);
             out.push_back(std::move(row));
             if (out.size() > max_dialog_rows) { error = "too many rows"; return false; }
@@ -159,7 +160,7 @@ bool DialogContent::add_reply(Owner owner, const char* file, int npc_line, const
     if (key.empty() || key.size() > 259 || key == "*") { error = "bad dialogue file"; return false; }
     if (npc_line <= 0 || npc_line > max_dialog_line) { error = "bad NPC line"; return false; }
     std::vector<DialogRow> parsed;
-    if (!parse_dlg_rows(row ? row : "", parsed, error)) return false;
+    if (!parse_dlg_rows(row ? row : "", parsed, error, true)) return false; // BLSE numbers it
     if (parsed.size() != 1) { error = "a reply is exactly one row"; return false; }
     if (parsed[0].next < 0) { error = "a reply leads to a line ('#' is for NPC lines)"; return false; }
     // The same reply again from the same mod: offered once, not twice.

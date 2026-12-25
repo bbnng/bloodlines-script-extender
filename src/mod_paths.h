@@ -98,6 +98,8 @@ struct ModManifest {
     std::string split_aware_text; // "", "world", or "both"
 };
 // False with `error` for a malformed version or requires line (the mod is then switched off).
+// A text file's bytes as UTF-8 without a BOM (Notepad's "Unicode" / "UTF-16 LE" is converted).
+std::string text_file_utf8(const std::string& bytes);
 bool parse_mod_manifest(const std::string& text, ModManifest& out, std::string& error);
 // Which enabled mods (`order`, lowest priority first, `manifests` the same length) must be switched
 // off: refused[i] is the reason or "". A mod is off when BLSE is too old, or a required folder is

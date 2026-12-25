@@ -186,5 +186,5 @@ my_mod_1.0.zip
 
 - Name every file and folder of yours after your mod (`my_mod`, `my_mod.ini`, `item_w_my_mod_sword`), so it never meets another mod's.
 - Write in your mod's description: "Extract into the game folder (the folder with Vampire.exe)". Also name what it needs (BLSE's version, other mods), and put the same in `mod.ini` so BLSE can check it.
-- If your mod adds items, warn players: a save that holds them cannot be loaded without the mod.
+- If your mod adds items, tell players: without the mod a save still loads, but these items are gone from it.
 - Leave your settings `.ini` out of the zip: it would replace the player's own when they update your mod. Let your script or plugin write missing settings with their defaults instead; the file then appears in your mod folder as `mods/my_mod/my_mod.ini` (see [Settings](python/data.md#settings-files)). Deleting the mod folder deletes its settings too.

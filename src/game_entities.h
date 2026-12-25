@@ -24,7 +24,7 @@ const void* find_entity_by_name(const char* name, bool characters_only = false);
 std::string entity_classname(const void* entity); // +0x11c
 std::string entity_name(const void* entity);      // +0x26c
 // 0.8: the player's chosen character name (CPlayerState::netname at +0x2078), or "".
-std::string player_character_name();
+std::string player_character_name(); // in the game's code page (the system's), not UTF-8
 
 // An entity's own handle (IHandleEntity::GetRefEHandle, vtable slot 1), or -1.
 std::uint32_t entity_handle(const void* entity);

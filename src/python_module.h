@@ -62,7 +62,12 @@ public:
     // released: they belong to the discarded interpreter state.
     // b0.5.40: Python's error output (tracebacks the game prints to its console) is also written to
     // blse.log, a line at a time ("[python] python error output: ..."). Once per Python start.
+    // Also keeps Python's output pipe from filling up: see flush_output.
     void capture_error_output();
+    // Shows what Python printed on the game console and empties the pipe it is in. The game does that
+    // only after it ran Python itself; with 4 KB waiting, the next print would never return (the game
+    // froze: a script that prints much, or an error that repeats). Main thread, any time.
+    void flush_output();
     bool reinstall_after_restart();
     std::size_t python_subscriptions() const { return subs_.size(); }
     // Delivers queued messages (see deferred_for_python). Call only at safe points on the main thread.
@@ -238,6 +243,7 @@ private:
     static py::Object* m_translate_text(py::Object*, py::Object*);
     // Mods' conversations (python_content.cpp).
     void install_content_helper();
+    static py::Object* m_flush_output(py::Object*, py::Object*);
     static py::Object* m_add_dialog(py::Object*, py::Object*);
     static py::Object* m_extend_dialog(py::Object*, py::Object*);
     static py::Object* m_add_dialog_reply(py::Object*, py::Object*);
@@ -343,7 +349,7 @@ private:
     static py::Object* m_hud_align(py::Object*, py::Object*);
     static py::Object* m_hud_size(py::Object*, py::Object*);
     py::Object* hud_result(HudSet r);
-    int key_argument(const char* name);
+    int key_argument(const char* name, bool while_starting = false);
     static void run_command(void* user, const CommandArgs& args);
     static void deliver(const char* topic, const void* payload, std::size_t size, void* user);
     static PythonModule* enter(); // returns the instance, or sets a Python exception

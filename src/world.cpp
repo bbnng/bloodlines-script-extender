@@ -3,6 +3,7 @@
 #include "game_events.h"
 #include "menus.h"
 #include "models.h"
+#include "patch_registry.h"
 #include "log.h"
 #include <windows.h>
 #include <cmath>
@@ -243,7 +244,48 @@ const char* init_world(void* vampire, const char* profile, unsigned long thread)
     return nullptr;
 }
 
+// ---------------------------------------------------------------- names added between the engine's updates
+// The server's string tables hold the names of the loaded models, sounds and particles; an entity is sent
+// with its model's number. A client gets the names whose tick is after the last update it confirmed. Mods
+// run after the update of the running tick went out: a name added there had the tick of an update that was
+// already sent, never reached the client, and an entity with a model the map had not loaded was drawn
+// invisible or crashed the game (0.8.5). So a name added while the level runs gets the next tick.
+// engine.dll: CNetworkStringTableServer (vtable 0x201750BC) slot 8 DataChanged(index, item): the item's
+// tick (+8) = the host's tick (0x200C4A00, set by 0x200C4930).
+namespace {
+typedef void(__fastcall* NameChangedFn)(void*, void*, int, void*);
+NameChangedFn original_name_changed = nullptr;
+constexpr std::uint32_t rva_name_table = 0x1750bc, rva_name_changed = 0xc4a00, rva_name_set_tick = 0xc4930;
+constexpr int slot_name_changed = 8;
+void __fastcall hook_name_changed(void* self, void* edx, int index, void* item) {
+    original_name_changed(self, edx, index, item);
+    if (item && world_level_running()) ++*reinterpret_cast<int*>(static_cast<unsigned char*>(item) + 8);
+}
+}
+
+const char* install_late_names(void* engine) {
+    if (!engine) return "engine.dll is not loaded";
+    auto* b = static_cast<unsigned char*>(engine);
+    void** slot = reinterpret_cast<void**>(b + rva_name_table) + slot_name_changed;
+    // mov ecx,[esp+8]; test ecx,ecx; je; mov eax,[tick] ... / mov eax,[esp+4]; mov [ecx+8],eax; ret 4
+    static const unsigned char changed[9] = {0x8B, 0x4C, 0x24, 0x08, 0x85, 0xC9, 0x74, 0x0B, 0xA1};
+    static const unsigned char set_tick[10] = {0x8B, 0x44, 0x24, 0x04, 0x89, 0x41, 0x08, 0xC2, 0x04, 0x00};
+    void* now = nullptr;
+    __try { now = *slot; } __except (EXCEPTION_EXECUTE_HANDLER) { return "engine.dll differs from the analyzed build"; }
+    if (now == reinterpret_cast<void*>(&hook_name_changed)) return nullptr;
+    if (now != b + rva_name_changed || !code_is(now, changed, sizeof(changed)) || !code_is(b + rva_name_set_tick, set_tick, sizeof(set_tick)))
+        return "engine.dll differs from the analyzed build";
+    original_name_changed = reinterpret_cast<NameChangedFn>(now);
+    void* replacement = reinterpret_cast<void*>(&hook_name_changed);
+    if (!write_protected(slot, &replacement, sizeof(replacement))) return "engine.dll's table could not be made writable";
+    claim_internal_patch(slot, sizeof(void*), PatchKind::pointer, "names of models loaded during play", &now);
+    return nullptr;
+}
+
 bool world_available() { return available; }
+
+// The game brings angles into +-180 by adding 360 again and again (vampire.dll 0x13d650): a huge one never gets there and the game hangs.
+static bool angle_ok(float a) { return std::isfinite(a) && std::fabs(a) <= 1000000.0f; }
 
 std::uint32_t spawn_entity(const char* cls, const float (&origin)[3], float yaw, const KeyValuePairs& keyvalues, std::string& error) {
     if (!ready()) { error = "not now (no level, not the main thread, or not available for this build)"; return no_entity; }
@@ -251,7 +293,7 @@ std::uint32_t spawn_entity(const char* cls, const float (&origin)[3], float yaw,
     if (!_stricmp(cls, "player") || !_stricmp(cls, "worldspawn")) { error = "that class cannot be spawned"; return no_entity; }
     for (float f : origin)
         if (!std::isfinite(f) || std::fabs(f) > 65536.0f) { error = "position out of the world"; return no_entity; }
-    if (!std::isfinite(yaw)) { error = "bad angle"; return no_entity; }
+    if (!angle_ok(yaw)) { error = "bad angle"; return no_entity; }
     for (const auto& kv : keyvalues) {
         if (!word_ok(kv.first.c_str(), 63) || kv.second.size() > 255) { error = "keyvalues: keys 1-63 of A-Z a-z 0-9 _, values up to 255 characters"; return no_entity; }
         if (!_stricmp(kv.first.c_str(), "classname") || !_stricmp(kv.first.c_str(), "origin")) { error = "classname and origin are given separately"; return no_entity; }
@@ -270,7 +312,7 @@ bool teleport_entity(std::uint32_t ref, const float* origin, const float* angles
     if (!ready() || (!origin && !angles)) return false;
     for (int i = 0; i < 3; ++i) {
         if (origin && (!std::isfinite(origin[i]) || std::fabs(origin[i]) > 65536.0f)) return false;
-        if (angles && !std::isfinite(angles[i])) return false;
+        if (angles && !angle_ok(angles[i])) return false;
     }
     void* e = const_cast<void*>(entity_from_ref(ref));
     return e && e != entity_by_index(0) && call_teleport(e, origin, angles); // not the world itself

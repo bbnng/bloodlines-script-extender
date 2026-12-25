@@ -513,7 +513,7 @@ Read or switch between first person (looking through the character's eyes) and t
 
 `camera_mode` returns `'first'` or `'third'`, or `None` if it cannot be read yet.
 
-`set_camera_mode` switches through the game's own camera toggle (what the `togglecamera` command does), so the game's rules apply: some weapons (sniper rifles) and holstering affect it. It returns `1` if the view is now in that mode (also if it already was), `0` if not (no level, or the game refused). A mode you set yourself is not switched back by BLSE later.
+`set_camera_mode` switches through the game's own camera toggle (what the `togglecamera` command does), so the game's rules apply: some weapons (sniper rifles) and holstering affect it. While a level loads (`blse.level_init`) it returns `1` and switches once the loading screen has closed. Otherwise it returns `1` if the view is now in that mode (also if it already was), `0` if not (no level, or the game refused). With a weapon the game shows in first person only (which ones depends on the install; often fists, knives and clubs), the first call to `'third'` makes the game put the weapon away and returns `0`; call it again about a second later. A mode you set yourself is not switched back by BLSE later.
 
 ```python
 if blse.camera_mode() == 'first':
@@ -606,7 +606,7 @@ Returns `1`, or `0` if it could not be set. Walking while the picture is turned 
 blse.clear_camera_view()   # -> None
 ```
 
-(b0.5.32) Ends `set_camera_view` or `set_camera_angles`: the game's own view again. If BLSE switched to third person for the placed camera, it switches back to first person. Calling it when nothing is set does nothing.
+(b0.5.32) Ends `set_camera_view` or `set_camera_angles`: the game's own view again. If BLSE switched to third person for the placed camera, it switches back to first person. A camera placed by a plugin (`.dll`) stays. Calling it when nothing is set does nothing.
 
 ## Sounds
 
@@ -627,7 +627,8 @@ Common to all sound functions:
 - `volume`: 0 (silent) to 1 (full, the default). Values outside are clamped (brought to the nearest allowed value).
 - `pitch`: speed and tone, `100` is normal (the default); `50` is half speed and lower, `200` double speed and higher. Clamped to 1..255.
 - `attenuation` (sounds in the world): how fast the sound fades with distance. `0.8` is normal (the default), larger fades faster, `0` is heard everywhere at full volume. Clamped to 0..4.
-- They return `1` when the sound was handed to the game's sound system, `0` if sounds are unavailable or an argument is invalid. A file that does not exist still returns `1` and plays nothing.
+- They return `1` when the sound was handed to the game's sound system, `0` if sounds are unavailable or an argument is invalid. All but `play_ui_sound` are for play: use that one in the main menu. A file that does not exist still returns `1` and plays nothing.
+- A sound started while a level still loads (from `blse.level_init` or `blse.after_load`) waits and starts when the loading screen closes.
 
 ### `blse.play_sound`
 

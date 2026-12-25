@@ -359,11 +359,11 @@ void builtin_item_classes(void*, const CommandArgs&) {
 // Built-in console command `blse_screenshot [name]` (0.8): the next finished frame as a PNG.
 void builtin_screenshot(void*, const CommandArgs& a) {
     if (split_refuse_window_feature("blse_screenshot", "this is the world process of the split; the window lives in the game window's process")) {
-        if (state && state->console) state->console->print("screenshot: unavailable in the world process");
+        if (state && state->console) state->console->print("screenshot: unavailable in the world process\n");
         return;
     }
     const bool ok = request_screenshot(a.argc > 1 ? a.argv[1] : nullptr);
-    if (state && state->console) state->console->print(ok ? "screenshot: the next frame is saved in blse\\screenshots" : "screenshot: unavailable");
+    if (state && state->console) state->console->print(ok ? "screenshot: the next frame is saved in blse\\screenshots\n" : "screenshot: unavailable\n");
 }
 
 // Built-in console command `outfits`: registered player outfits and the worn one.
@@ -383,6 +383,7 @@ void frame_work() {
     animation_tick(); // b0.5.49: animation events' hooks on first use, 'still' plays
     companions_tick(); // companions: arrivals and their data, before kept looks are applied again
     camera_tick();
+    hud_text_tick();   // text shown while the level loaded
     fx_tick();         // particle effects: lives, made again at level starts; screen overlays
     models_tick();
     appearance_tick(); // b0.5.47: held flex values, kept looks
@@ -420,6 +421,7 @@ void paint_tick() {
     scenes_tick(); // removed scenes' engine objects are freed on this (the main) thread
     game_hud_tick(); // parts that switch themselves on are hidden again while a mod hides the HUD
     menu_tick();
+    waiting_sounds_tick(); // sounds asked for while the level loaded
     music_tick(); // 0.8: music that goes on over the paused game
     terminal_tick();
     console_ui_tick();
@@ -435,11 +437,15 @@ void paint_tick() {
         const char flag = level_running() ? '1' : '0';
         try { state->bus.publish(BLSE_MSG_UI_FRAME, &flag, 1); } catch (...) {}
     }
+    if (state && state->module && state->module_installed) state->module->flush_output(); // what scripts printed
 }
 
 // Safe point (end of server frame, before level events): deliver queued Python messages.
 void flush_python() {
-    if (state && state->module && state->module_installed) state->module->flush_deferred();
+    if (state && state->module && state->module_installed) {
+        state->module->flush_deferred();
+        state->module->flush_output(); // what scripts printed (the split's world process paints nothing)
+    }
 }
 
 // Python scripts from <root>\scripts (the old loose folder, still read but not created; new mods
@@ -555,6 +561,8 @@ void hook_game_events(State& s, bool final) {
         }
         log::write(init_entity_actions(GetModuleHandleW(L"vampire.dll"), s.info.build_profile) ? "entities: velocity and pushes available"
                                                                                              : "entities: velocity and pushes unavailable for this build");
+        if (const char* why = install_late_names(GetModuleHandleW(L"engine.dll")))
+            log::writef("world: an entity with a model the map has not loaded may stay invisible: %s", why);
         if (const char* why = init_world(GetModuleHandleW(L"vampire.dll"), s.info.build_profile, s.main_thread))
             log::writef("world: spawning, teleporting and inventories unavailable: %s", why);
         else log::write("world: spawning, teleporting and inventories available");
@@ -599,6 +607,8 @@ void hook_game_events(State& s, bool final) {
 // b0.5.47: a character creation still open when the level ends is cancelled (or finished after Accept).
 void on_level_shutdown(const char*, const void*, std::size_t, void*) {
     chargen_level_shutdown();
+    hud_text_level_shutdown();
+    sound_level_shutdown();
     inventory_level_shutdown();
     item_classes_level_shutdown(); // 0.7.2: drop window's remote item class map
     terminal_level_shutdown();
@@ -627,6 +637,7 @@ void on_entity_removed(const char*, const void* payload, std::size_t size, void*
 void on_level_init(const char*, const void* payload, std::size_t size, void* user) {
     State& s = *static_cast<State*>(user);
     camera_level_changed(); // a camera a mod placed in the last level does not carry over
+    sound_level_started();
     if (split_role() == split_screen) input_bridge_sync_bindings(); // 0.8: refresh mirrored bindings after Options changes
     models_level_changed(); // scaled eye heights, boxes and hit boxes end with the level
     appearance_level_changed(); // bone modifiers and flex holds end with the level (kept ones come back)
@@ -762,6 +773,7 @@ void first_start(State& s) {
         s.plugins->set_discipline_filters(&s.discipline_filters);
         s.plugins->set_dialog_control(&s.dialog_control);
     }
+    if (s.module_installed) s.module->capture_error_output(); // a plugin may run Python that prints while it loads
     // The old loose plugins folder (still read, not created) and every loaded mod's blse\plugins.
     std::vector<PluginManager::PluginFolder> plugin_folders = {{s.root + L"plugins", std::string()}};
     for (const auto& d : mod_plugin_dirs()) plugin_folders.push_back({d.first, d.second});

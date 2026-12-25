@@ -23,6 +23,8 @@
 namespace blse {
 // Null if available, else why not.
 const char* init_world(void* vampire_dll, const char* build_profile, unsigned long main_thread);
+// Models, sounds and particles a mod loads during play reach the game's drawing side. nullptr, or why not.
+const char* install_late_names(void* engine_dll);
 bool world_available();
 using KeyValuePairs = std::vector<std::pair<std::string, std::string>>;
 // classname: 1-63 of [A-Za-z0-9_]; keys likewise; values up to 255 characters. Not "player" or

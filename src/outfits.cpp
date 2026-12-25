@@ -842,6 +842,14 @@ bool init_outfits(HMODULE vampire_dll, const char* profile, DWORD thread, void (
 void set_outfits_bus(MessageBus* b) { bus = b; }
 void set_outfits_store(SaveStore* s) { store = s; }
 bool outfits_available() { return available; }
+bool player_clan_and_gender(std::string& clan, bool& male) {
+    if (!available || !on_main()) return false;
+    void* p = player();
+    if (!p) return false;
+    clan = clan_of(p);
+    male = is_male(p);
+    return true;
+}
 
 void outfits_tick() {
     if (!available || !on_main() || !world_level_running()) return;

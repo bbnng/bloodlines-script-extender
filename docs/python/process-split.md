@@ -92,7 +92,7 @@ Things to keep in mind for split-mode mods (0.8):
   copy (`if blse.split_role() != 2:`).
 - **Console variables (`set_cvar`, `get_cvar`)** are per process: each engine has its own copy.
 - **Camera queries (`camera_view`, `camera_mode`) and `blse.mouse_move`** stay window-only; in the world
-  process `camera_view` returns `None` and `camera_mode` returns `-1`. `hud_cursor_pos()` works in both
+  process both return `None`. `hud_cursor_pos()` works in both
   processes while linked.
 - **Bridged async caveats:** in the world process, `menu_set_*`, `menu_move`, `menu_press`, and
   `menu_command` are sent asynchronously and return `1` while linked without waiting for VGUI round-trips;

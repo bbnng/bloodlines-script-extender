@@ -26,7 +26,7 @@ blse.add_command('drink', drink, 'drink: use a blood pack')
 **Read this first**
 
 - **Two different tools.** `show_text` hands a message to the game, which shows it for a few seconds. The **HUD overlay** (`hud_*`) is BLSE's own layer of text, boxes, images and shapes that stay on screen until you remove them.
-- **`show_text` and `hud_cursor` need a running level** (else `RuntimeError`). HUD elements can be set at any time; they are drawn while a level is shown (and, with `hud_in_menus`, also over menus, see [Screens and windows](screens.md)).
+- **`show_text` and `hud_cursor` need a running level** (else `RuntimeError`). A text shown while a level still loads (from `blse.level_init` or `blse.after_load`) waits and appears when the loading screen closes. HUD elements can be set at any time; they are drawn while a level is shown (and, with `hud_in_menus`, also over menus, see [Screens and windows](screens.md)).
 - **HUD elements are not saved** and stay across loads and level changes until removed. Python's elements are removed when Python starts again with the engine: set them again when your script runs.
 - **Positions and sizes are fractions of the screen**, from 0 to 1: `(0, 0)` is the top left corner, `(1, 1)` the bottom right, `0.5` the middle. Font sizes are in pixels.
 - **Use ids of your own** (`'mymod_packs'`): all Python scripts share the same ids, and at most 1024 elements exist at once (every mod and plugin together; 64 before 0.8).
@@ -56,8 +56,12 @@ blse.add_command('drink', drink, 'drink: use a blood pack')
 
 ```python
 import blse
-blse.show_text('Your sire would be proud.')
-blse.show_text('Blood: 100% restored', 'top')
+
+def on_level(topic, data):
+    blse.show_text('Your sire would be proud.')
+    blse.show_text('Blood: 100% restored', 'top')
+
+blse.subscribe('blse.level_init', on_level)   # text needs a running level, not the top of a script
 ```
 
 Any characters are safe, `%` included, and `50% done` or `100%!` look exactly as written. On screen (`center`, `top`) the game runs the shown text through its text formatting once more, so a literal `%s` or `%n` (also `% s`, `%5s`, `%*5s`, and a `%` that ends another one, as in `%5%`) gets a separator after the `%`, which the game's font shows as a dot (`%.s`). The game shows text in the Windows code page: UTF-8 text (what most editors save) is converted to it, and a character the code page does not have is shown as `?`; text longer than about 190 bytes is cut. Text that starts with `#` is replaced by the game's message of that name (`#NAME` looks up `NAME` in the game's message table, `scripts/titles.txt`), if there is one; only the first character counts, and the game's message is shown as the game wrote it. Raises `RuntimeError` if no level is running.
@@ -198,7 +202,7 @@ blse.subscribe('blse.game_frame', on_frame)
 
 The texts are UTF-8.
 
-**`blse.dialog_pick(index)`** picks a reply, as keys 1 to 4 do: `0` is the first reply. While the picked reply is shown, it skips the rest of the NPC's line instead. Like the keys, a pick within half a second of the last one does nothing. It returns `1`, or `0` when no conversation is running.
+**`blse.dialog_pick(index)`** picks a reply, as keys 1 to 4 do: `0` is the first reply. While the picked reply is shown, it skips the rest of the NPC's line instead. Like the keys, a pick within half a second of the last one does nothing. It returns `1`, or `0` when no conversation is running or there is no reply with that number.
 
 ```python
 import blse
@@ -829,6 +833,6 @@ blse.subscribe('blse.hud_text_submit', on_submit)
 ## Split mode (0.8)
 
 - **HUD overlay, menus, windows and 3D scenes** work as in single player: your script runs in the world process, and BLSE shows what it makes in the game window (0.8). [Two game processes](process-split.md) lists the functions and the few differences.
-- **Camera overrides, sounds and hiding the game's HUD** work from the world process: `set_camera_view`, `clear_camera_view`, `set_camera_mode`, `play_sound`, `play_sound_at`, `play_sound_on`, `stop_sound` and `hide_game_hud` are bridged to the game window automatically (matching sounds played by both copies within 1 second play once). Only for scripts that run in both processes: inside an event that runs in both copies for the same trigger (a key press, HUD click, menu event or typed command), camera calls from the world copy do not override the window copy; if a camera move depends on world data (such as an entity's position), send it to the window copy with `blse.split_send` or apply it from a world-only event such as `blse.game_frame`.
+- **Camera overrides, sounds and hiding the game's HUD** work from the world process: `set_camera_view`, `clear_camera_view`, `set_camera_mode`, `play_sound`, `play_sound_at`, `play_sound_on`, `play_ui_sound`, `stop_sound` and `hide_game_hud` are bridged to the game window automatically (matching sounds played by both copies within 1 second play once). Only for scripts that run in both processes: inside an event that runs in both copies for the same trigger (a key press, HUD click, menu event or typed command), camera calls from the world copy do not override the window copy; if a camera move depends on world data (such as an entity's position), send it to the window copy with `blse.split_send` or apply it from a world-only event such as `blse.game_frame`.
 - **`show_text`** is world-only: in the game window's process it returns `0` (the world copy of the script shows the text).
-- **Camera queries (`camera_view`, `camera_mode`)** stay window-only: in the world process `camera_view` returns `None` and `camera_mode` returns `-1`. See [Two game processes](process-split.md).
+- **Camera queries (`camera_view`, `camera_mode`)** stay window-only: in the world process both return `None`. See [Two game processes](process-split.md).

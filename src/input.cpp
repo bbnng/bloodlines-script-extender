@@ -5,6 +5,7 @@
 #include "game_files.h"
 #include "hud_overlay.h"
 #include "inline_hook.h"
+#include "menu_contents.h"
 #include "menus.h"
 #include "barter_hud.h"
 #include "console_ui.h"
@@ -159,6 +160,7 @@ bool level_hooked = false;
 // The loading screen does not count: it is still listed while it fades out over the game, and
 // cursor mode ends with the level anyway.
 bool is_loading(const char* screen) { return std::strcmp(screen, "loading") == 0; }
+bool input_tried = false; // install_input ran for the engine.dll that is loaded
 bool is_console(const char* screen) { return std::strcmp(screen, "console") == 0; }
 bool not_loading(const char* screen) { return std::strcmp(screen, "loading") != 0; }
 bool screen_blocks_play(const char* screen) {
@@ -579,6 +581,14 @@ void __cdecl hook_key_event(int key, int down) {
         }
     }
     if (typing) context = "text";
+    // The same for a text field in a mod's window: the letters go into the field and do not move the player.
+    // Esc and the console key still reach the game.
+    bool window_typing = false;
+    if (!typing && std::strcmp(context, "game") == 0 && key != 27 && mod_window_typing()) {
+        std::string binding;
+        window_typing = !(key_binding(key, binding) && !_stricmp(binding.c_str(), "toggleconsole"));
+        if (window_typing) context = "text";
+    }
     // b0.5.46: a key that opens a screen a mod blocks does nothing (blse.menu_blocked instead).
     bool screen_blocked = false;
     if (!typing && std::strcmp(context, "game") == 0) {
@@ -601,7 +611,7 @@ void __cdecl hook_key_event(int key, int down) {
     // menu_block_key() blocks in menu context without altering gameplay block_key() semantics.
     const bool menu_swallowed = !typing && std::strcmp(context, "menu") == 0 &&
                                 (key == 0 || (!screen_open(is_console) && menu_key_blocks().blocked(key)));
-    consumed[key] = typing || screen_blocked || terminal_blocked || menu_swallowed || std::strcmp(context, "cursor") == 0 || (in_play(context) && key_blocks().blocked(key));
+    consumed[key] = typing || window_typing || screen_blocked || terminal_blocked || menu_swallowed || std::strcmp(context, "cursor") == 0 || (in_play(context) && key_blocks().blocked(key));
     terminal_blocked_char[key] = terminal_blocked;
     if (!consumed[key]) original(key, down);
     publish(BLSE_MSG_KEY_DOWN, key_payload(key, context));
@@ -715,6 +725,15 @@ bool route_cursor_button(UINT message, WPARAM wparam) {
     bool down = false;
     if (!mouse_button_message(message, wparam, button, down)) return false;
     const int key = key_mouse1 + button;
+    // A mod's window over play: the game's interface has to see the click (checkboxes, sliders, text fields),
+    // unless it hits one of the mods' HUD elements, which are drawn over windows.
+    if (down && mod_window_shown()) {
+        float x = 0, y = 0;
+        std::string id;
+        Owner owner = 0;
+        if (cursor_position(x, y)) hud_overlay().hit_test(x, y, id, owner);
+        if (id.empty()) return false;
+    }
     if (down ? !(cursor_on && std::strcmp(input_context(key), "cursor") == 0) : !routed_button[button]) return false;
     if (down && held[key]) hook_key_event(key, 0); // its last release was not reported: this is a new press
     routed_button[button] = down;
@@ -1425,6 +1444,7 @@ std::string click_payload(const char* id, int button, float x, float y, const ch
 
 InputResult install_input(const char* profile, MessageBus& message_bus, DWORD thread, void (*log)(const char*)) {
     log_fn = log;
+    input_tried = true;
     if (!profile || std::strcmp(profile, supported_profile)) return {false, "not available for this game build (needs a recognized build profile)"};
     const auto engine = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"engine.dll"));
     if (!engine) return {false, "engine.dll is not loaded"};
@@ -1514,6 +1534,7 @@ InputResult install_input(const char* profile, MessageBus& message_bus, DWORD th
     return {true, "key events, key state, bindings, blocking and simulated presses; cursor mode is checked once the client is ready"};
 }
 
+bool input_pending() { return !input_tried; }
 bool input_available() { return key_hook != nullptr && keydown != nullptr; }
 bool cursor_available() { return client_object != nullptr && original_deactivate != nullptr; }
 
@@ -1735,7 +1756,12 @@ void input_tick(bool game_frame) {
     }
     // Mouse capture changes only at game frames and on request, not while the surface paints.
     if (game_frame) {
+        // A mod's window over play takes the mouse. The game frees it only for its own screens: the view
+        // would turn behind the window and a click on its button would fire the weapon.
+        const bool window = level_running() && mod_window_shown();
+        cursor_requests.set(internal_owner, window);
         apply_cursor();
+        mod_window_pointer(window);
         apply_pointer();
         try { update_hover(); } catch (...) {}
     } else if (hud_overlay().menus_only() || (!hover_id.empty() && !cursor_on)) {
@@ -1966,6 +1992,23 @@ bool set_cursor_image(Owner owner, const char* path) {
         }
         return true;
     }
+    unsigned char first[4];
+    unsigned total = 0;
+    if (main_thread != 0 && read_game_file_start("scripts/titles.txt", first, sizeof(first), total) > 0) { // the game's files can be read by now
+        std::string bytes;
+        HCURSOR probe = nullptr;
+        const bool found = read_game_file(path, bytes, 512 * 1024) && !bytes.empty();
+        if (found) probe = create_cursor_from_cur_bytes(bytes.data(), bytes.size(), desired_cursor_px());
+        if (!probe) { // the pointer in use (another mod's too) stays
+            if (log_fn) {
+                char line[400];
+                sprintf_s(line, "hud_cursor_image: %.260s %s", path, found ? "is not a Windows cursor (.cur)" : "not found");
+                log_fn(line);
+            }
+            return false;
+        }
+        DestroyCursor(probe);
+    }
     custom_cursor_owner = owner;
     custom_cursor_path = path;
     destroy_custom_cursor();
@@ -2095,6 +2138,7 @@ void input_engine_restart(bool engine_reloaded) {
     // engine.dll loaded again: its old copy is gone (or another DLL is at its address). Nothing is
     // written; install_input hooks the new copy (key_hook null makes it install again).
     key_hook = nullptr; // never freed, like every hook
+    input_tried = false; // scripts run again before install_input: their key blocks are taken as at the first start
     dispatch_hook = nullptr;
     keydown = nullptr;
     keybindings = nullptr;

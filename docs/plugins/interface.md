@@ -851,7 +851,7 @@ For a HUD that draws its own dialogue box (hide the game's with `BLSE_HUD_PART_D
 
 `dialog_pick` picks reply `index` (0 is the first), as keys 1 to 4 do. While the picked reply is shown, it skips the rest of the NPC's line instead. Like the keys, a pick within half a second of the last one does nothing.
 
-Both need the main thread and a running level, and work in the game window's process only (not the world process of the split). They return 1, or 0 when the information is not available (also with an unknown client.dll, which is logged once) or, for `dialog_pick`, when no conversation runs. Check `BLSE_HOST_HAS(host, dialog_state)` first.
+Both need the main thread and a running level, and work in the game window's process only (not the world process of the split). They return 1, or 0 when the information is not available (also with an unknown client.dll, which is logged once) or, for `dialog_pick`, when no conversation runs or no reply has that number. Check `BLSE_HOST_HAS(host, dialog_state)` first.
 
 ```c
 BLSE_DialogState* ds = calloc(1, sizeof(*ds));   /* about 7 KB: keep it off small stacks */
@@ -992,7 +992,7 @@ int hud_live_state(void *context, BLSE_HudLiveState *out);
 - `menu_block_key`: blocks `key` only in `"menu"` context (`BLSE_MSG_KEY_DOWN`/`UP` still fire with context `"menu"`); does not affect gameplay, the console, or focused HUD inputs. Cleared on plugin unload/crash.
 - `menu_input_flags`: returns a bitmask (`BLSE_MENU_INPUT_TEXT_FOCUS = 1`, `BLSE_MENU_INPUT_CAPTURE = 2`) while a VGUI menu has text entry focus or key-binding capture active.
 - `chargen_can_accept`: returns 1 when the open character creation sheet satisfies all point-pool and name requirements to start the game.
-- `hud_cursor_image`: loads a Windows `.cur` file from a game/mod path (`NULL` or `""` restores the system arrow) as the native hardware cursor in menus and cursor mode. Restored on plugin unload/crash.
+- `hud_cursor_image`: loads a Windows `.cur` file from a game/mod path (`NULL` or `""` restores the system arrow) as the native hardware cursor in menus and cursor mode. Returns 0 if the file is missing or not a `.cur`: the pointer stays as it was. Restored on plugin unload/crash.
 - `game_hud_suppressed`: non-zero bitmask while the game suppresses the HUD (`1` camera override/cutscene, `2` `HIDEHUD_ALL`, `4` cinematic bars, `8` `v_hidevgui`).
 - `transition_defer` / `transition_commit` & `BLSE_MSG_TRANSITION_REQUEST`: defers `Load Game` (`"load_game"`) and `ChangeLevel` (`"changelevel\0<map>\0<landmark>"`) up to 2.5 s so a UI plugin can fade out before calling `transition_commit()`. Released immediately if the plugin unloads or crashes.
 - `player_name`: copies the live player character name (`CPlayerState::netname`, UTF-8) into `buffer` (single-player / world process).

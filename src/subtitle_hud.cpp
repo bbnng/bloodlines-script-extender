@@ -1,5 +1,6 @@
 // The game's ambient NPC subtitles (CHudChat / CHudChatLine): see subtitle_hud.h.
 #include "subtitle_hud.h"
+#include "dialog_hud.h"
 #include "game_events.h"
 #include "inline_hook.h"
 #include "signature.h"
@@ -335,7 +336,7 @@ bool read_subtitle_state(BLSE_SubtitleState& out) {
     for (int i = 0; i < count; ++i) {
         const Item& it = items[static_cast<std::size_t>(i)];
         BLSE_SubtitleLine& dst = out.lines[i];
-        std::snprintf(dst.text, sizeof(dst.text), "%s", it.text.c_str());
+        copy_utf8(it.text, dst.text, sizeof(dst.text));
         dst.alpha = it.alpha;
         dst.r = it.r;
         dst.g = it.g;

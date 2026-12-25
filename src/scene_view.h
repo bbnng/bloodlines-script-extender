@@ -116,6 +116,8 @@ struct SceneWorldLight {
     float view_yaw = 0;             // the player's view yaw when sampled (turn 'view')
     std::string status = "not sampled yet"; // why not active ("" when active)
     // 0.8: split-link world entity/player position mirrored from BLSE_SPLIT_WORLD to BLSE_SPLIT_SCREEN.
+    // A scene made in the window's process (a plugin) asks the world for it at every sample.
+    bool remote_pos_known = false;  // an answer came
     bool remote_pos_valid = false;
     float remote_pos[3] = {0, 0, 0};
     long long remote_pos_sent = 0;

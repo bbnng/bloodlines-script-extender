@@ -19,6 +19,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 namespace blse {
 // Remembers client.dll; the camera is bound (and its code checked) at the first use.
 bool init_camera(HMODULE client_dll);
@@ -70,6 +72,9 @@ bool init_sound(HMODULE engine_dll);
 // 0x2000 (+0x9d) while the game is paused; music_tick, once per painted frame, sets it for the music.
 bool music_while_paused(Owner owner, bool on); // false: this engine.dll is another one
 void music_while_paused_remove_owner(Owner owner);
+void waiting_sounds_tick(); // each painted frame: sounds that waited for the loading screen to close
+void sound_level_shutdown(); // sounds still waiting for the level that ends are dropped
+void sound_level_started();  // before the mods hear of the new level
 void music_tick();
 // Exposed for tests: "music/..." after the sound prefix characters and an optional "sound/".
 bool is_music_file(const char* name);
@@ -81,7 +86,8 @@ bool play_sound(const char* file, float volume, int pitch, Owner owner = 0);
 // an interface sound, the way the game's main menu plays its own (IEngineSoundClient003 slot 10
 // EmitAmbientSound, flags 0x2800), also on the main menu with no level loaded and over the paused
 // Esc menu. If slot 10's code differs, it falls back to play_sound's way (slot 3). Main thread. Button sounds (menu_sounds.h) play with it.
-bool play_ui_sound(const char* file, float volume, int pitch);
+bool play_ui_sound(const char* file, float volume, int pitch, Owner owner);
+bool play_ui_sound_here(const char* file, float volume, int pitch); // in this process, whatever the split
 bool ui_sound_uses_ambient(); // true when slot 10 was found (else play_ui_sound uses slot 3)
 // b0.5.31: from a point in the world, or following an entity (by index); attenuation 0 is heard
 // everywhere, 0.8 is normal, larger fades faster.
@@ -106,11 +112,13 @@ struct CameraLinkMessage {
     float angles[3] = {0, 0, 0};
     bool keep_mode = false;
     bool third = false;
+    bool mirrored = false; // as in SoundLinkMessage
 };
 std::string encode_camera_link(const CameraLinkMessage& m);
 bool decode_camera_link(const void* data, std::size_t size, CameraLinkMessage& out);
 
-enum SoundLinkOp : std::uint8_t { sound_op_play = 0, sound_op_at = 1, sound_op_on = 2, sound_op_stop = 3 };
+enum SoundLinkOp : std::uint8_t { sound_op_play = 0, sound_op_at = 1, sound_op_on = 2, sound_op_stop = 3, sound_op_ui = 4,
+                                  sound_op_level_end = 5 }; // the world's level ended: its waiting sounds go
 struct SoundLinkMessage {
     std::uint8_t op = sound_op_play;
     std::string owner;
@@ -120,10 +128,68 @@ struct SoundLinkMessage {
     float attenuation = 0.0f;
     float origin[3] = {0, 0, 0};
     std::uint16_t entity_index = 0;
+    // Asked for from an event that both processes have (split_mirrored). A plugin, or a mod that runs in both,
+    // makes the same call in the window; a script that runs only in the world (the normal case) does not.
+    // The window leaves it out only if its own copy just made it.
+    bool mirrored = false;
 };
 std::string encode_sound_link(const SoundLinkMessage& m);
 bool decode_sound_link(const void* data, std::size_t size, SoundLinkMessage& out);
 std::uint64_t sound_dedupe_key(const SoundLinkMessage& m);
+// The same call by the other process's copy: its volume, pitch and place may differ a little (random pitch).
+std::uint64_t sound_twin_key(const SoundLinkMessage& m);
+
+// Split mode, in the window: which sound calls the two copies of a mod share. One entry is one call, waiting
+// for the other side's: a call from an event both processes have (SoundLinkMessage::mirrored) is matched by its
+// twin key, any other by all its values. Matching uses the entry up, so a later call is heard again.
+class SharedSoundCalls {
+public:
+    static constexpr std::size_t capacity = 64;
+    static constexpr double window_seconds = 1.0;
+    bool window_call(const SoundLinkMessage& m, double now); // true: the world's copy already had it played
+    bool world_call(const SoundLinkMessage& m, double now);  // true: the window's copy already played it
+    // The window's level starts, up to many seconds after the world's: calls the world made since `since`
+    // count as made now.
+    void renew_world_calls(double since, double now);
+    void clear() { for (auto& c : calls_) c = Call(); next_ = 0; }
+private:
+    struct Call { std::uint64_t exact = 0, twin = 0; double time = 0; bool from_world = false, mirrored = false, used = false; };
+    bool take(std::uint64_t exact, std::uint64_t twin, double now, bool from_world, bool mirrored);
+    Call calls_[capacity] = {};
+    std::size_t next_ = 0;
+};
+
+// The window's own camera calls, per operation and owner: the world's copy of the same call is left out.
+// The other way round nothing is left out, as repeating a camera call does no harm.
+class WindowCameraCalls {
+public:
+    void note(std::uint64_t key, double now);
+    bool take(std::uint64_t key, double now); // true: made less than a second ago; once per call
+    void clear() { calls_.clear(); }
+private:
+    std::vector<std::pair<std::uint64_t, double>> calls_;
+};
+
+// Sounds asked for while a level loads; they start when its loading screen closes. In split mode the
+// world's level starts first, so its sounds can come before the window has a level at all, and they end
+// with the world's level, not with the window's. A mod that runs in both processes asks in both: the
+// second request, from the other side, is the same sound.
+class WaitingSounds {
+public:
+    static constexpr std::size_t capacity = 32;
+    void add(SoundLinkMessage m, bool from_world);
+    void stop(const char* file, int entity_index); // as stop_sound
+    void end_level(bool from_world);               // drops that side's sounds
+    bool empty() const { return list_.empty(); }
+    std::size_t size() const { return list_.size(); }
+    std::vector<SoundLinkMessage> take();
+private:
+    struct Entry { SoundLinkMessage message; std::uint64_t key; bool from_world; bool paired; };
+    std::vector<Entry> list_;
+};
+#ifdef BLSE_OFFLINE_TESTS
+std::size_t waiting_sounds_for_tests();
+#endif
 bool camera_thread_allows_fov(int role, unsigned long cam_thread, unsigned long snd_thread, unsigned long current_thread);
 }
 #endif

@@ -272,7 +272,7 @@ A newer BLSE has a longer structure; that is fine. Never compare `struct_size` w
 
 #### Strings you pass in
 
-Text is UTF-8 and NUL-terminated. BLSE copies strings you pass before the function returns (unless an entry says otherwise), so you may free or reuse your buffers afterwards. Pointers you pass as `user` are kept as they are and handed back to your callback: they must stay valid as long as the callback is registered.
+Text is UTF-8 and NUL-terminated. (Some functions hand out the game's own text as it is, in the system's old Windows code page: `item_info`, `cvar_get`, `player_trait`'s name, the lines of dialogue filters and of `blse.dialog_line` and `blse.dialog_choice`, and `blse.console.line`. That matters only for letters with accents and other alphabets.) BLSE copies strings you pass before the function returns (unless an entry says otherwise), so you may free or reuse your buffers afterwards. Pointers you pass as `user` are kept as they are and handed back to your callback: they must stay valid as long as the callback is registered.
 
 #### Strings and payloads you receive
 

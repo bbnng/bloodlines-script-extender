@@ -4,6 +4,7 @@
 #include "module_check.h"
 #include "inline_hook.h"
 #include "game_files.h"
+#include "menus.h"
 #include "split_bridge.h"
 #include "split_link.h"
 #include <algorithm>
@@ -17,6 +18,7 @@ namespace {
 // ---------------------------------------------------------------- camera
 constexpr std::uint32_t rva_input_pointer = 0x27ba58, rva_input_vtable = 0x224d4c;
 constexpr int slot_toggle_camera = 36;
+constexpr std::uint32_t rva_toggle_camera = 0xff800; // the game's function in that slot
 constexpr std::size_t input_third_person = 0xf0;
 // push ebp; push esi; push edi; mov esi,ecx; push 0; mov ecx, <cvar>
 const unsigned char code_toggle[8] = {0x55, 0x56, 0x57, 0x8B, 0xF1, 0x6A, 0x00, 0xB9};
@@ -24,7 +26,7 @@ constexpr std::size_t player_fov_field = 0x1e40 + 0x38; // m_Local.m_iFOV
 
 HMODULE camera_module = nullptr;
 unsigned char* input_object = nullptr;
-void* toggle_fn = nullptr;
+void** toggle_slot = nullptr; // in the vtable of the game's input object
 DWORD camera_thread = 0;
 
 typedef void (__fastcall* ToggleFn)(void*, void*);
@@ -229,10 +231,17 @@ bool bind_camera() {
     if (!object || !module_contains(client, object)) return false;
     void** vtable = static_cast<void**>(pointer_at(object));
     if (vtable != reinterpret_cast<void**>(base + rva_input_vtable)) return false;
+    // The game's own code decides whether this is the analyzed client.dll. What stands in the slot, or
+    // jumps from the function's start, may be a camera mod's (CaineCam): BLSE calls it as the game does,
+    // so that mod's rules apply.
+    unsigned char* original = base + rva_toggle_camera;
+    if (!is_module_code(client, original)) return false;
+    if (!matches(original, code_toggle, nullptr, sizeof(code_toggle)) &&
+        !(read_byte(original) == 0xE9 && matches(original + 5, code_toggle + 5, nullptr, sizeof(code_toggle) - 5))) return false;
     void* fn = pointer_at(&vtable[slot_toggle_camera]);
-    if (!is_module_code(client, fn) || !matches(fn, code_toggle, nullptr, sizeof(code_toggle))) return false;
+    if (fn != original && !is_code(fn)) return false;
     input_object = object;
-    toggle_fn = fn;
+    toggle_slot = &vtable[slot_toggle_camera];
     return true;
 }
 }
@@ -242,7 +251,7 @@ void forget_camera_shifts();
 
 bool init_camera(HMODULE client) {
     input_object = nullptr;
-    toggle_fn = nullptr;
+    toggle_slot = nullptr;
     forget_camera_shifts(); // a new engine: plugins ask again
     camera_module = client;
     camera_thread = GetCurrentThreadId();
@@ -262,12 +271,17 @@ bool switch_mode(bool third) {
     const int now = camera_third_person();
     if (now < 0) return false;
     if ((now != 0) == third) return true;
-    return call_toggle(toggle_fn, input_object) && (camera_third_person() != 0) == third;
+    return call_toggle(pointer_at(toggle_slot), input_object) && (camera_third_person() != 0) == third;
 }
 bool switched_third_person = false; // BLSE switched to third person for a placed camera
 bool restore_pending = false;       // ... and switches back at the next game frame (the level changed)
 int restore_tries = 0;
-OneShotDedupe sound_dedupe;
+SharedSoundCalls sound_calls;
+WindowCameraCalls camera_calls;
+CameraLinkMessage pending_mode;  // the world's camera mode for a level the window does not have yet
+bool mode_pending = false;
+int mode_tries = 0;
+double world_level_ended = 0.0;  // when the world said its level ended; 0 once the window's new one started
 
 double sound_now_seconds() {
     LARGE_INTEGER now, freq;
@@ -293,6 +307,7 @@ void write_camera_link(LinkWriter& w, const CameraLinkMessage& m) {
     } else if (m.op == camera_op_mode) {
         w.u8(m.third ? 1u : 0u);
     }
+    w.u8(m.mirrored ? 1u : 0u);
 }
 
 bool read_camera_link(LinkReader& r, CameraLinkMessage& out) {
@@ -310,6 +325,7 @@ bool read_camera_link(LinkReader& r, CameraLinkMessage& out) {
     } else if (out.op != camera_op_clear && out.op != camera_op_owner_gone) {
         return false;
     }
+    out.mirrored = r.u8() != 0;
     return r.at_end();
 }
 
@@ -328,6 +344,7 @@ void write_sound_link(LinkWriter& w, const SoundLinkMessage& m) {
     w.f32(m.attenuation);
     w.vec3(m.origin);
     w.u16(m.entity_index);
+    w.u8(m.mirrored ? 1u : 0u);
 }
 
 bool read_sound_link(LinkReader& r, SoundLinkMessage& out) {
@@ -340,7 +357,8 @@ bool read_sound_link(LinkReader& r, SoundLinkMessage& out) {
     out.attenuation = r.f32();
     r.vec3(out.origin);
     out.entity_index = r.u16();
-    if (out.op > sound_op_stop) return false;
+    out.mirrored = r.u8() != 0;
+    if (out.op > sound_op_level_end) return false;
     return r.at_end();
 }
 
@@ -350,28 +368,62 @@ void send_sound_msg(const SoundLinkMessage& m) {
     split_bridge_send("sound", w);
 }
 
-bool emit_play_sound(const char* file, float volume, int pitch) {
+// Sounds asked for while a level is there but its loading screen is still up (blse.level_init,
+// blse.after_load): the game stops every sound when play begins, so they start once it closes.
+WaitingSounds waiting_sounds;
+// False while the window still shows the level that the world has left already: what the world asks for then
+// belongs to its next level. At most 5 seconds, should the window's level have started before the news came.
+bool window_in_worlds_level() {
+    return level_running() && !(world_level_ended > 0.0 && sound_now_seconds() - world_level_ended < 5.0);
+}
+bool loading_screen_up() { return screen_open([](const char* name) { return std::strcmp(name, "loading") == 0; }); }
+bool sound_waits(SoundLinkMessage&& m) {
+    if (!level_running() || !loading_screen_up()) return false;
+    try { waiting_sounds.add(std::move(m), false); } catch (...) {}
+    return true;
+}
+SoundLinkMessage sound_message(SoundLinkOp op, const std::string& owner, const char* file, float volume, int pitch, float attenuation) {
+    SoundLinkMessage m;
+    m.op = op;
+    m.owner = owner;
+    m.file = file;
+    m.volume = volume;
+    m.pitch = pitch;
+    m.attenuation = attenuation;
+    return m;
+}
+
+// `owner`: as over the link; only needed where the two copies of a mod may ask for the same sound.
+bool emit_play_sound(const char* file, float volume, int pitch, const std::string& owner = std::string()) {
     if (!sound_ready() || !valid_file(file)) return false;
     float attenuation = 0.0f;
     clamp_sound(volume, pitch, attenuation);
+    if (sound_waits(sound_message(sound_op_play, owner, file, volume, pitch, attenuation))) return true;
     return call_emit(view_entity, channel_auto, file, volume, 0.0f, snd_play_flags, pitch, nullptr, true);
 }
 
-bool emit_play_sound_at(const char* file, const float (&origin)[3], float volume, int pitch, float attenuation) {
+bool emit_play_sound_at(const char* file, const float (&origin)[3], float volume, int pitch, float attenuation, const std::string& owner = std::string()) {
     if (!sound_ready() || !valid_file(file) || !level_running()) return false;
     for (float v : origin) if (!(v == v) || v > 1e6f || v < -1e6f) return false;
     clamp_sound(volume, pitch, attenuation);
+    SoundLinkMessage m = sound_message(sound_op_at, owner, file, volume, pitch, attenuation);
+    std::memcpy(m.origin, origin, sizeof(m.origin));
+    if (sound_waits(std::move(m))) return true;
     return call_emit(world_entity, channel_static, file, volume, attenuation, 0, pitch, origin, false);
 }
 
-bool emit_play_sound_on(const char* file, int entity_index, float volume, int pitch, float attenuation) {
+bool emit_play_sound_on(const char* file, int entity_index, float volume, int pitch, float attenuation, const std::string& owner = std::string()) {
     if (!sound_ready() || !valid_file(file) || !level_running() || entity_index < 1 || entity_index >= 8192) return false;
     clamp_sound(volume, pitch, attenuation);
+    SoundLinkMessage m = sound_message(sound_op_on, owner, file, volume, pitch, attenuation);
+    m.entity_index = static_cast<std::uint16_t>(entity_index);
+    if (sound_waits(std::move(m))) return true;
     return call_emit(entity_index, channel_auto, file, volume, attenuation, 0, pitch, nullptr, true);
 }
 
 bool emit_stop_sound(const char* file, int entity_index) {
     if (!sound_ready() || !valid_file(file)) return false;
+    waiting_sounds.stop(file, entity_index);
     if (entity_index >= 1) return call_emit(entity_index, channel_auto, file, 0.0f, 0.0f, snd_stop, 100, nullptr, true);
     const bool a = call_emit(view_entity, channel_auto, file, 0.0f, 0.0f, snd_stop, 100, nullptr, true);
     const float zero[3] = {0, 0, 0};
@@ -417,18 +469,102 @@ std::uint64_t sound_dedupe_key(const SoundLinkMessage& m) {
     return h;
 }
 
+void WaitingSounds::add(SoundLinkMessage m, bool from_world) {
+    const std::uint64_t key = sound_twin_key(m);
+    for (auto& w : list_)
+        if (w.key == key && w.from_world != from_world && !w.paired) { w.paired = true; return; }
+    if (list_.size() < capacity) list_.push_back({std::move(m), key, from_world, false});
+}
+void WaitingSounds::stop(const char* file, int entity_index) {
+    if (!file) return;
+    list_.erase(std::remove_if(list_.begin(), list_.end(), [&](const Entry& w) {
+        const SoundLinkMessage& m = w.message;
+        return (m.op == sound_op_on ? m.entity_index == entity_index : entity_index < 1) && !_stricmp(m.file.c_str(), file);
+    }), list_.end());
+}
+void WaitingSounds::end_level(bool from_world) {
+    if (from_world) // asked for by the window's copy too: that request stays
+        for (auto& w : list_) if (w.from_world && w.paired) w.from_world = w.paired = false;
+    list_.erase(std::remove_if(list_.begin(), list_.end(), [&](const Entry& w) { return w.from_world == from_world; }), list_.end());
+}
+std::vector<SoundLinkMessage> WaitingSounds::take() {
+    std::vector<SoundLinkMessage> out;
+    for (auto& w : list_) out.push_back(std::move(w.message));
+    list_.clear();
+    return out;
+}
+
+std::uint64_t sound_twin_key(const SoundLinkMessage& m) {
+    return fnv1a_u32(fnv1a_str(fnv1a_str(fnv1a_u32(fnv1a_begin(), m.op), m.owner), m.file), m.entity_index);
+}
+
+bool SharedSoundCalls::take(std::uint64_t exact, std::uint64_t twin, double now, bool from_world, bool mirrored) {
+    for (auto& c : calls_) {
+        const double age = now - c.time;
+        if (!c.used || c.from_world == from_world || age < 0.0 || age >= window_seconds) continue;
+        if ((from_world ? mirrored : c.mirrored) ? c.twin != twin : c.exact != exact) continue; // the world's call decides
+        c.used = false;
+        return true;
+    }
+    calls_[next_] = {exact, twin, now, from_world, mirrored, true};
+    next_ = (next_ + 1) % capacity;
+    return false;
+}
+bool SharedSoundCalls::window_call(const SoundLinkMessage& m, double now) { return take(sound_dedupe_key(m), sound_twin_key(m), now, false, false); }
+bool SharedSoundCalls::world_call(const SoundLinkMessage& m, double now) { return take(sound_dedupe_key(m), sound_twin_key(m), now, true, m.mirrored); }
+void SharedSoundCalls::renew_world_calls(double since, double now) {
+    for (auto& c : calls_) if (c.used && c.from_world && c.time >= since) c.time = now;
+}
+void WindowCameraCalls::note(std::uint64_t key, double now) {
+    for (auto& c : calls_) if (c.first == key) { c.second = now; return; }
+    if (calls_.size() < 256) calls_.push_back({key, now});
+}
+bool WindowCameraCalls::take(std::uint64_t key, double now) {
+    for (auto it = calls_.begin(); it != calls_.end(); ++it) {
+        if (it->first != key) continue;
+        const bool recent = now - it->second >= 0.0 && now - it->second < 1.0;
+        calls_.erase(it);
+        return recent;
+    }
+    return false;
+}
+
+namespace {
+std::uint64_t camera_call_key(std::uint8_t op, const std::string& owner) { return fnv1a_str(fnv1a_u32(fnv1a_begin(), op), owner); }
+bool camera_call_from_link = false; // on_camera_msg is carrying out the world's call
+void window_camera_call(std::uint8_t op, Owner owner) {
+    if (camera_call_from_link || split_role() != split_screen || !split_linked()) return;
+    camera_calls.note(camera_call_key(op, sound_owner_name(owner)), sound_now_seconds());
+}
+bool camera_call_done(const CameraLinkMessage& m) {
+    return m.mirrored && camera_calls.take(camera_call_key(m.op, m.owner), sound_now_seconds());
+}
+}
+
 bool set_camera_third_person(bool third) {
     if (split_role() == split_world) {
         if ((camera_thread && GetCurrentThreadId() != camera_thread) || !world_level_running()) return false;
         CameraLinkMessage m;
         m.op = camera_op_mode;
+        m.owner = sound_owner_name(0);
         m.third = third;
-        if (!split_mirrored()) send_camera_msg(m); // the window copy made the same call
+        m.mirrored = split_mirrored();
+        send_camera_msg(m);
         return true;
     }
     // A mod choosing the mode itself: BLSE does not switch it back later.
-    switched_third_person = restore_pending = false;
-    return switch_mode(third);
+    switched_third_person = restore_pending = mode_pending = false;
+    if (!switch_mode(third)) {
+        // From blse.level_init the player cannot switch yet: at the first game frame that can (camera_tick).
+        if (GetCurrentThreadId() != camera_thread || !level_running() || !loading_screen_up() || !bind_camera()) return false;
+        pending_mode = CameraLinkMessage();
+        pending_mode.op = camera_op_mode;
+        pending_mode.third = third;
+        mode_pending = true;
+        mode_tries = 0;
+    }
+    window_camera_call(camera_op_mode, 0);
+    return true;
 }
 
 int player_fov() {
@@ -525,6 +661,40 @@ bool music_while_paused(Owner owner, bool on) {
 
 void music_while_paused_remove_owner(Owner owner) { music_while_paused(owner, false); }
 
+#ifdef BLSE_OFFLINE_TESTS
+std::size_t waiting_sounds_for_tests() { return waiting_sounds.size(); }
+#endif
+
+void waiting_sounds_tick() {
+    if (waiting_sounds.empty()) return;
+    if (!level_running()) { waiting_sounds.end_level(false); return; } // the world's wait for the window's level
+    if (loading_screen_up() || !window_in_worlds_level()) return;
+    if (!waiting_sounds.size()) return;
+    sound_calls.clear(); // calls the two copies made while the level loaded were matched in waiting_sounds
+    for (const auto& m : waiting_sounds.take()) {
+        if (m.op == sound_op_play) emit_play_sound(m.file.c_str(), m.volume, m.pitch, m.owner);
+        else if (m.op == sound_op_at) emit_play_sound_at(m.file.c_str(), m.origin, m.volume, m.pitch, m.attenuation, m.owner);
+        else if (m.op == sound_op_on) emit_play_sound_on(m.file.c_str(), m.entity_index, m.volume, m.pitch, m.attenuation, m.owner);
+    }
+}
+
+void sound_level_shutdown() {
+    if (split_role() == split_world) {
+        SoundLinkMessage m;
+        m.op = sound_op_level_end;
+        if (split_linked()) send_sound_msg(m);
+        return;
+    }
+    waiting_sounds.end_level(false);
+    if (!split_linked()) mode_pending = false; // in split mode the world's may be for the next level already
+}
+
+void sound_level_started() {
+    if (split_role() != split_screen) return;
+    if (world_level_ended > 0.0) sound_calls.renew_world_calls(world_level_ended, sound_now_seconds());
+    world_level_ended = 0.0;
+}
+
 void music_tick() {
     static bool was_on = false;
     const bool on = !music_owners.empty();
@@ -534,6 +704,7 @@ void music_tick() {
 }
 
 bool init_sound(HMODULE engine) {
+    waiting_sounds.take(); // a new engine: no level yet
     channel_table = nullptr;
     if (engine) find_channels(engine);
     sound_iface = nullptr;
@@ -558,7 +729,7 @@ bool init_sound(HMODULE engine) {
     return true;
 }
 
-bool play_ui_sound(const char* file, float volume, int pitch) {
+bool play_ui_sound_here(const char* file, float volume, int pitch) {
     if (!sound_ready() || !valid_file(file)) return false;
     float attenuation = 0.0f;
     clamp_sound(volume, pitch, attenuation);
@@ -566,15 +737,37 @@ bool play_ui_sound(const char* file, float volume, int pitch) {
     return call_emit(view_entity, channel_auto, file, volume, 0.0f, snd_play_flags, pitch, nullptr, true); // play_sound's way
 }
 
+bool play_ui_sound(const char* file, float volume, int pitch, Owner owner) {
+    if (split_role() == split_world || (split_role() == split_screen && split_linked())) {
+        if (!split_linked() || (sound_thread && GetCurrentThreadId() != sound_thread) || !valid_file(file)) return false;
+        const bool world = split_role() == split_world;
+        float attenuation = 0.0f;
+        clamp_sound(volume, pitch, attenuation);
+        SoundLinkMessage m;
+        m.op = sound_op_ui;
+        m.mirrored = split_mirrored();
+        m.owner = sound_owner_name(owner);
+        m.file = file;
+        m.volume = volume;
+        m.pitch = pitch;
+        if (world) {
+            send_sound_msg(m);
+            return true;
+        }
+        if (sound_calls.window_call(m, sound_now_seconds())) return true;
+    }
+    return play_ui_sound_here(file, volume, pitch);
+}
+
 bool ui_sound_uses_ambient() { return ambient_fn != nullptr; }
 
 bool play_sound(const char* file, float volume, int pitch, Owner owner) {
     if (split_role() == split_world) {
-        if (!split_linked() || (sound_thread && GetCurrentThreadId() != sound_thread) || !valid_file(file)) return false;
-        if (split_mirrored()) return true;
+        if (!split_linked() || (sound_thread && GetCurrentThreadId() != sound_thread) || !valid_file(file) || !world_level_running()) return false;
         float attenuation = 0.0f;
         clamp_sound(volume, pitch, attenuation);
         SoundLinkMessage m;
+        m.mirrored = split_mirrored();
         m.op = sound_op_play;
         m.owner = sound_owner_name(owner);
         m.file = file;
@@ -588,23 +781,24 @@ bool play_sound(const char* file, float volume, int pitch, Owner owner) {
         float attenuation = 0.0f;
         clamp_sound(volume, pitch, attenuation);
         SoundLinkMessage m;
+        m.mirrored = split_mirrored();
         m.op = sound_op_play;
         m.owner = sound_owner_name(owner);
         m.file = file;
         m.volume = volume;
         m.pitch = pitch;
-        if (sound_dedupe.drop(sound_dedupe_key(m), sound_now_seconds(), false)) return true;
+        if (sound_calls.window_call(m, sound_now_seconds())) return true;
     }
-    return emit_play_sound(file, volume, pitch);
+    return emit_play_sound(file, volume, pitch, split_role() == split_none ? std::string() : sound_owner_name(owner));
 }
 
 bool play_sound_at(const char* file, const float (&origin)[3], float volume, int pitch, float attenuation, Owner owner) {
     if (split_role() == split_world) {
         if (!split_linked() || (sound_thread && GetCurrentThreadId() != sound_thread) || !valid_file(file) || !world_level_running()) return false;
         for (float v : origin) if (!(v == v) || v > 1e6f || v < -1e6f) return false;
-        if (split_mirrored()) return true;
         clamp_sound(volume, pitch, attenuation);
         SoundLinkMessage m;
+        m.mirrored = split_mirrored();
         m.op = sound_op_at;
         m.owner = sound_owner_name(owner);
         m.file = file;
@@ -620,6 +814,7 @@ bool play_sound_at(const char* file, const float (&origin)[3], float volume, int
         for (float v : origin) if (!(v == v) || v > 1e6f || v < -1e6f) return false;
         clamp_sound(volume, pitch, attenuation);
         SoundLinkMessage m;
+        m.mirrored = split_mirrored();
         m.op = sound_op_at;
         m.owner = sound_owner_name(owner);
         m.file = file;
@@ -627,9 +822,9 @@ bool play_sound_at(const char* file, const float (&origin)[3], float volume, int
         m.pitch = pitch;
         m.attenuation = attenuation;
         std::memcpy(m.origin, origin, sizeof(m.origin));
-        if (sound_dedupe.drop(sound_dedupe_key(m), sound_now_seconds(), false)) return true;
+        if (sound_calls.window_call(m, sound_now_seconds())) return true;
     }
-    return emit_play_sound_at(file, origin, volume, pitch, attenuation);
+    return emit_play_sound_at(file, origin, volume, pitch, attenuation, split_role() == split_none ? std::string() : sound_owner_name(owner));
 }
 
 bool play_sound_on(const char* file, int entity_index, float volume, int pitch, float attenuation, Owner owner) {
@@ -637,9 +832,9 @@ bool play_sound_on(const char* file, int entity_index, float volume, int pitch, 
         if (!split_linked() || (sound_thread && GetCurrentThreadId() != sound_thread) || !valid_file(file) || !world_level_running() ||
             entity_index < 1 || entity_index >= 8192)
             return false;
-        if (split_mirrored()) return true;
         clamp_sound(volume, pitch, attenuation);
         SoundLinkMessage m;
+        m.mirrored = split_mirrored();
         m.op = sound_op_on;
         m.owner = sound_owner_name(owner);
         m.file = file;
@@ -654,6 +849,7 @@ bool play_sound_on(const char* file, int entity_index, float volume, int pitch, 
         if (!valid_file(file) || !level_running() || entity_index < 1 || entity_index >= 8192) return false;
         clamp_sound(volume, pitch, attenuation);
         SoundLinkMessage m;
+        m.mirrored = split_mirrored();
         m.op = sound_op_on;
         m.owner = sound_owner_name(owner);
         m.file = file;
@@ -661,15 +857,14 @@ bool play_sound_on(const char* file, int entity_index, float volume, int pitch, 
         m.pitch = pitch;
         m.attenuation = attenuation;
         m.entity_index = static_cast<std::uint16_t>(entity_index);
-        if (sound_dedupe.drop(sound_dedupe_key(m), sound_now_seconds(), false)) return true;
+        if (sound_calls.window_call(m, sound_now_seconds())) return true;
     }
-    return emit_play_sound_on(file, entity_index, volume, pitch, attenuation);
+    return emit_play_sound_on(file, entity_index, volume, pitch, attenuation, split_role() == split_none ? std::string() : sound_owner_name(owner));
 }
 
 bool stop_sound(const char* file, int entity_index, Owner owner) {
     if (split_role() == split_world) {
         if (!split_linked() || (sound_thread && GetCurrentThreadId() != sound_thread) || !valid_file(file)) return false;
-        if (split_mirrored()) return true;
         SoundLinkMessage m;
         m.op = sound_op_stop;
         m.owner = sound_owner_name(owner);
@@ -841,6 +1036,18 @@ void on_camera_msg(LinkReader& r) {
     if (split_role() != split_screen) return;
     CameraLinkMessage m;
     if (!read_camera_link(r, m)) return;
+    if (m.op == camera_op_mode && (!window_in_worlds_level() || loading_screen_up())) { // camera_tick
+        pending_mode = std::move(m);
+        mode_pending = true;
+        mode_tries = 0;
+        return;
+    }
+    if ((m.op != camera_op_view || level_running()) && camera_call_done(m)) return;
+    struct FromLink {
+        const bool before = camera_call_from_link;
+        FromLink() { camera_call_from_link = true; }
+        ~FromLink() { camera_call_from_link = before; }
+    } from_link;
     switch (m.op) {
     case camera_op_view:
         if (!level_running()) return; // snapshot after shown brings it
@@ -863,13 +1070,24 @@ void on_sound_msg(LinkReader& r) {
     if (split_role() != split_screen) return;
     SoundLinkMessage m;
     if (!read_sound_link(r, m)) return;
-    if (!level_running()) return;
-    if (m.op != sound_op_stop && sound_dedupe.drop(sound_dedupe_key(m), sound_now_seconds(), true)) return;
+    if (m.op == sound_op_level_end) {
+        waiting_sounds.end_level(true);
+        mode_pending = false;
+        world_level_ended = sound_now_seconds();
+        return;
+    }
+    if (m.op != sound_op_ui && (!window_in_worlds_level() || loading_screen_up())) { // interface sounds: also in the main menu
+        if (m.op != sound_op_stop) { waiting_sounds.add(std::move(m), true); return; }
+        waiting_sounds.stop(m.file.c_str(), m.entity_index);
+        if (!level_running()) return;
+    }
+    if (m.op != sound_op_stop && sound_calls.world_call(m, sound_now_seconds())) return;
     switch (m.op) {
     case sound_op_play: emit_play_sound(m.file.c_str(), m.volume, m.pitch); break;
     case sound_op_at: emit_play_sound_at(m.file.c_str(), m.origin, m.volume, m.pitch, m.attenuation); break;
     case sound_op_on: emit_play_sound_on(m.file.c_str(), m.entity_index, m.volume, m.pitch, m.attenuation); break;
     case sound_op_stop: emit_stop_sound(m.file.c_str(), m.entity_index); break;
+    case sound_op_ui: play_ui_sound_here(m.file.c_str(), m.volume, m.pitch); break;
     default: break;
     }
 }
@@ -890,7 +1108,15 @@ void on_camera_snapshot() {
 void on_camera_sound_drop() {
     if (split_role() != split_screen) return;
     if (camera_from_link) clear_camera_view();
-    sound_dedupe.clear();
+    sound_calls.clear();
+    camera_calls.clear();
+    // Not the waiting sounds: this also runs when the window shows a new level, for which the world asked for them.
+}
+void on_sound_link_down() {
+    if (split_role() != split_screen) return;
+    waiting_sounds.end_level(true);
+    mode_pending = false;
+    world_level_ended = 0.0;
 }
 }
 
@@ -901,6 +1127,7 @@ void ensure_camera_sound_split() {
     split_bridge_on("sound", on_sound_msg);
     split_bridge_snapshot(on_camera_snapshot);
     split_bridge_on_drop(on_camera_sound_drop);
+    split_bridge_on_link(nullptr, on_sound_link_down);
 }
 
 bool set_camera_view(Owner owner, const float* origin, const float* angles, bool keep_mode) {
@@ -922,10 +1149,13 @@ bool set_camera_view(Owner owner, const float* origin, const float* angles, bool
         m.has_angles = o.angles;
         std::memcpy(m.angles, o.a, sizeof(m.angles));
         m.keep_mode = keep_mode;
-        if (!split_mirrored()) send_camera_msg(m); // the window copy made the same call (shadow kept for snapshots)
+        m.mirrored = split_mirrored();
+        send_camera_msg(m);
         return true;
     }
-    return set_camera_view_local(owner, origin, angles, keep_mode, false);
+    if (!set_camera_view_local(owner, origin, angles, keep_mode, false)) return false;
+    window_camera_call(camera_op_view, owner);
+    return true;
 }
 
 void clear_camera_view() {
@@ -935,9 +1165,12 @@ void clear_camera_view() {
         shadow_keep_mode = false;
         CameraLinkMessage m;
         m.op = camera_op_clear;
-        if (!split_mirrored()) send_camera_msg(m);
+        m.owner = sound_owner_name(0);
+        m.mirrored = split_mirrored();
+        send_camera_msg(m);
         return;
     }
+    window_camera_call(camera_op_clear, 0);
     view_override.origin = view_override.angles = false;
     camera_owner = 0;
     camera_from_link = false;
@@ -953,10 +1186,12 @@ void clear_camera_view_of(Owner owner) {
             CameraLinkMessage m;
             m.op = camera_op_owner_gone;
             m.owner = split_owner_name(owner);
+            m.mirrored = split_mirrored();
             send_camera_msg(m);
         }
         return;
     }
+    window_camera_call(camera_op_owner_gone, owner);
     if (camera_view_overridden() && camera_owner == owner) clear_camera_view();
 }
 
@@ -1082,7 +1317,19 @@ void camera_level_changed() {
     switched_third_person = false;
 }
 
+namespace {
+// The camera mode asked for while the level was loading: once the window's player can switch.
+void pending_mode_tick() {
+    if (!mode_pending || GetCurrentThreadId() != camera_thread || !window_in_worlds_level() || loading_screen_up()) return;
+    if (!mode_tries && camera_call_done(pending_mode)) { mode_pending = false; return; }
+    mode_pending = false;
+    switched_third_person = restore_pending = false;
+    if (!switch_mode(pending_mode.third)) mode_pending = ++mode_tries < 100;
+}
+}
+
 void camera_tick() {
+    pending_mode_tick();
     if (!restore_pending || GetCurrentThreadId() != camera_thread || !level_running()) return;
     if (camera_third_person() != 1) { restore_pending = false; return; } // first person already
     if (!(split_role() == split_screen && split_linked()) && !entity_by_index(1)) return;

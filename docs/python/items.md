@@ -24,7 +24,7 @@ Important, before you start:
 - **The inventory events and `blse.inventory()` need a recognized game build** (`blse.build_id()` is not `None`).
 - **Item data is loaded when the game first needs it** (a level's items, a merchant's goods when the trade screen opens). Before that, `item_classes()` does not list an item, but `item_info()` reads it from its file, and `set_item` remembers your change until it loads.
 - **Changes made with `set_item` are not saved**: they last for this session. Set them again at startup.
-- **A save holding an item a mod added cannot be loaded without that mod** (the game crashes). See [New items and weapons](#new-items-and-weapons).
+- **A save loaded without a mod loses the items that mod added.** The rest of the save is fine. See [New items and weapons](#new-items-and-weapons).
 
 ## Words used on this page
 
@@ -168,7 +168,7 @@ The game's own values again for every field changed from Python on that item. Re
 
 (b0.5.49) A mod can add items beside the game's own, without replacing any. No code is needed: [Start here](../start-here.md#step-3-add-a-new-item-a-sword-of-your-own) walks through a new sword, step by step, from the item file to a merchant selling it.
 
-> **Important:** a save that holds an item a mod added cannot be loaded without that mod (the game crashes). Tell players to keep the mod while they play a game they started with it. Details under *Limits* below.
+> **Important:** a save loaded without your mod loses the items the mod added. Tell players to keep the mod while they play a game they started with it. Details under *Limits* below.
 
 Each of the game's items is a class in vampire.dll; BLSE lets a mod name a new class that **behaves like one of them** (the template) and reads **its own data** from `vdata/items/<new class>.txt`:
 
@@ -248,8 +248,8 @@ VendorData
 **Templates**: 184 of the game's 202 item classes, those whose create function has the common form. Not usable as templates: the containers (`item_container`, `item_container_animated`, `item_container_lock`, `item_container_one_item_filtered`), `item_g_keyring`, `item_g_astrolite`, `item_p_occult_regen`, `item_i_written`, `item_d_holy_light`, `item_w_remington_m_700` (use `item_w_steyr_aug` for a rifle with a scope), `item_w_unarmed`, `item_w_flamethrower`, `item_w_torch` and the boss weapons `item_w_chang_energy_ball`, `item_w_chang_ghost`, `item_w_mingxiao_melee`, `item_w_mingxiao_tentacle`, `item_w_tzimisce_melee`. An added class can be named as a template, also one registered later (another line or mod): its own template is used.
 
 Limits:
-- **Saves need the mod.** A save holding a mod's item loads only while the class is registered. With the mod (or BLSE) removed, the game itself crashes loading that save: it creates each saved entity by its classname and does not check for a failure (vampire.dll 0x101a2ec5). Register in `blse/items.txt` or a script, which run before any save loads. A class in a mod's `blse/items.txt` stays registered even if a script registers it again and later fails (the script's template is used while it runs).
+- **Saves need the mod to keep the items.** With the mod (or BLSE) removed, a save still loads, but the game leaves out every item whose class nobody registered: from the inventory, from the player's hand and from the floor. Saved again like that, they are gone for good. Register in `blse/items.txt` or a script, which run before any save loads. A class in a mod's `blse/items.txt` stays registered even if a script registers it again and later fails (the script's template is used while it runs).
 - The game's code that checks for one item by name (a quest asking for `item_w_katana`, special cases in a few weapons) does not see a new class as that item.
-- The item file must exist: a registered class whose `vdata/items/<class>.txt` is missing is not created (logged once). A save holding such an item crashes the game on load, as for a missing mod.
+- The item file must exist: a registered class whose `vdata/items/<class>.txt` is missing is not created (logged once). A save holding such an item loads without it, as for a missing mod.
 - Keep a class's template once saves hold its items: a save stores the item's fields as its template's class has them.
 - **Split mode (0.7.2):** both `set_item` / `reset_item` changes and new item classes (`add_item_class` / `blse/items.txt`) sync from the world process to the game window automatically, so barter prices, names and inventory icons match. See [Two game processes](process-split.md).

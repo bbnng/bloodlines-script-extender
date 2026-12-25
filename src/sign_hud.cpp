@@ -546,8 +546,8 @@ bool read_sign_state(BLSE_SignState& out) {
         out.is_popup = 1;
         if (hide_popups) suppress_sign_in_module(m);
     }
-    std::snprintf(out.text, sizeof(out.text), "%s", body.c_str());
-    std::snprintf(out.prompt, sizeof(out.prompt), "%s", prompt.c_str());
+    copy_utf8(body, out.text, sizeof(out.text));
+    copy_utf8(prompt, out.prompt, sizeof(out.prompt));
     return true;
 }
 

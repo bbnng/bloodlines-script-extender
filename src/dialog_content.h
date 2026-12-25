@@ -37,7 +37,7 @@ struct DialogRow {
 
 // Parses .dlg text. Rows with an empty male text are skipped (as the game does). False with `error`
 // on a malformed row, a bad number, a duplicate number or a too long field.
-bool parse_dlg_rows(const std::string& text, std::vector<DialogRow>& out, std::string& error);
+bool parse_dlg_rows(const std::string& text, std::vector<DialogRow>& out, std::string& error, bool any_number = false);
 // "dlg/Chinatown/Ox.dlg" -> "dlg/chinatown/ox.dlg" (lowercase, '\' -> '/', trimmed): how the game
 // stores the name it loads (CDialog::get_dialog_filename lowercases the NPC's dialogname).
 std::string normalized_dialog_name(const char* name);

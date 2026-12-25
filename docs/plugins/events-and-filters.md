@@ -503,7 +503,7 @@ These events follow the player through the new-game character sheet and its ques
 | `blse.chargen_history` (`BLSE_MSG_CHARGEN_HISTORY`) | The history was set | Its number (`"-1"`: none) |
 | `blse.chargen_points` (`BLSE_MSG_CHARGEN_POINTS`) | A point was spent or taken back | `"buy"` or `"sell"`; the stat; the count |
 | `blse.chargen_autolevel` (`BLSE_MSG_CHARGEN_AUTOLEVEL`) | The questionnaire spent the points by a template | The template's arguments |
-| `blse.chargen_finished` (`BLSE_MSG_CHARGEN_FINISHED`) | Accept: the game starts (the level change to `sp_theatre` follows) | Clan number; clan name; gender; the character's name; history; how it was made (`"questionnaire"`, `"manual"` or `"hunter"`); `"1"`. Experience was set to 0 just before: give any now |
+| `blse.chargen_finished` (`BLSE_MSG_CHARGEN_FINISHED`) | Accept: the game starts (the level change to `sp_theatre` follows) | Clan number; clan name; gender; the character's name (UTF-8); history; how it was made (`"questionnaire"`, `"manual"` or `"hunter"`); `"1"`. Experience was set to 0 just before: give any now |
 | `blse.chargen_cancelled` (`BLSE_MSG_CHARGEN_CANCELLED`) | Character creation ended without Accept | `"cancel"` (back to the main menu) or `"level_shutdown"` (the level ended otherwise) |
 
 ```c
