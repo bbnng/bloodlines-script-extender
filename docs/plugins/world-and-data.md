@@ -1282,6 +1282,14 @@ if (host->player_motion(host->context, &m, sizeof(m)) == 1) {
 }
 ```
 
+### camera_turn
+
+```c
+int camera_turn(void *context, float delta_yaw, float delta_pitch);
+```
+
+Turns the player's view angles by `(delta_yaw, delta_pitch)` degrees (positive yaw turns left, positive pitch looks down; pitch is clamped to `[-89, 89]` and yaw wrapped to `[-180, 180]`). Useful for controller look or head-tracking plugins. Main thread, running level, window process only. Returns 1, or 0 if unavailable or given a non-finite number. Check `BLSE_HOST_HAS(host, camera_turn)` first.
+
 ### play_sound, stop_sound, play_ui_sound
 
 ```c

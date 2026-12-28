@@ -156,8 +156,8 @@ bool cursor_on = false; // the mouse is released for the cursor
 bool cursor_checked = false; // install_cursor succeeded or failed for good (per engine start)
 bool level_hooked = false;
 // Cursor mode is on and a mod hid the pointer (0.7). Not while the game's own UI is up (the Esc menu,
-// its dialogs, the console, a game screen such as the inventory or a conversation): those need their pointer.
-// The loading screen does not count: it is still listed while it fades out over the game, and
+// its dialogs, the console, a game screen such as the inventory or a conversation): those need their pointer
+// (audit 7). The loading screen does not count: it is still listed while it fades out over the game, and
 // cursor mode ends with the level anyway.
 bool is_loading(const char* screen) { return std::strcmp(screen, "loading") == 0; }
 bool input_tried = false; // install_input ran for the engine.dll that is loaded

@@ -156,7 +156,11 @@ blse.hide_game_hud(0)                                                 # let go (
 | `clip_size` | how many rounds its clip holds, `-1` if it uses no ammunition |
 | `reserve` | rounds carried for it besides the clip, `-1` if it uses no ammunition |
 
-**`blse.selected_discipline()`** tells you which Discipline the player has selected, the one the cast key uses. It returns `(name, level)`, for example `('celerity', 3)`. The name is the one in stats.txt, in lower case, and it is `''` when none is selected. It returns `None` when no level is running.
+**`blse.selected_discipline()`** tells you which Discipline the player has selected, the one the cast key uses. It returns `(name, level)`, for example `('dementation', 2)`. The name is the one in stats.txt, in lower case, and it is `''` when none is selected. The level says which power of the Discipline is chosen, and it counts from 0: `2` is the third power (Vision of Death). Disciplines without separate powers, such as Celerity, give `0` or `-1`; `blse.discipline_list()` tells you the level the character has. It returns `None` when no level is running.
+
+**`blse.discipline_list()`** tells you what the game's Available Disciplines list (`slot1`) shows: a dict with `open` (`1` while up), `highlighted` (row index, or `-1`), and `entries` (a list of `(name, level, usable, selected, stat_id)` tuples in the game's `F1`–`F7` order), or `None` outside a level. **`blse.hide_discipline_list(1)`** hides the game's own list while keeping selection working (`0` restores it; without an argument it returns `1` if hidden).
+
+**`blse.camera_turn(delta_yaw, delta_pitch)`** turns the player's view angles by the given degrees (positive yaw turns left, positive pitch looks down; pitch is clamped to `[-89, 89]`). Returns `1` or `0`.
 
 ```python
 import blse

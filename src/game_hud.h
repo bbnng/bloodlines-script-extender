@@ -8,6 +8,7 @@
 // subtitles at the top left (CHudChat, hidden while hidehud has bit 4); cl_drawhud is set to 0 too.
 // Parts are switched off and their panels hidden at once (switching off alone fades over 2 s), again each
 // frame (some parts switch themselves on). BLSE's own HUD overlay, scenes and effects stay.
+// Method found for the Lock Mod (Lock Mod/plugin/blse_locks.cpp, tested in game 2026-11-18).
 //
 // Each owner (Python, each plugin) asks or lets go; the HUD comes back when the last request goes. Only the
 // parts and panels BLSE hid are shown again, and the two console variables get their values from before
@@ -92,6 +93,8 @@ bool game_hud_hidden_by(Owner owner);
 int game_hud_suppressed();
 // 0.8: find a CHudManager-owned panel pointer (IManagedHudElement* - 0x170) by its BLSE_HUD_PART_* flag.
 void* game_hud_find_part_panel(int part_flag);
+// 0.8.6+: last 3D world aim point passed to DrawThirdPersonTarget (if active within the last 100 ms).
+bool game_hud_tp_target(float out_pos[3]);
 // Each painted frame (main thread): hides again the parts that switched themselves on.
 void game_hud_tick();
 void game_hud_remove_owner(Owner owner);

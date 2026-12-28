@@ -65,6 +65,10 @@ void clear_camera_shift_of(Owner owner);
 void shift_view(const CameraShift& shift, float (&origin)[3], float (&angles)[3], float (*hands)[2][3], int hands_count);
 struct PlayerMotion { float velocity[3]; float frame_time; int flags; };
 bool player_motion(PlayerMotion& out);
+// Turns the player's view angles by (delta_yaw, delta_pitch) degrees (positive yaw turns left, positive pitch looks down).
+bool camera_turn(float delta_yaw, float delta_pitch);
+// Pure, for tests: applies relative yaw/pitch turn with pitch clamped to [-89, 89] and yaw wrapped to [-180, 180].
+void apply_view_turn(float (&angles)[3], float delta_yaw, float delta_pitch);
 
 bool init_sound(HMODULE engine_dll);
 // Music (files below sound/music/) goes on while a menu pauses the game, as long as an owner asks for it.
@@ -83,9 +87,10 @@ constexpr int sound_channels = 128, sound_channel_size = 0xa0;
 void mark_music_channels(unsigned char* channels, int count, bool on, const void* (&marked)[sound_channels]);
 // Heard by the player without position (also while the game is paused by a menu or the console).
 bool play_sound(const char* file, float volume, int pitch, Owner owner = 0);
-// an interface sound, the way the game's main menu plays its own (IEngineSoundClient003 slot 10
+// C33: an interface sound, the way the game's main menu plays its own (IEngineSoundClient003 slot 10
 // EmitAmbientSound, flags 0x2800), also on the main menu with no level loaded and over the paused
-// Esc menu. If slot 10's code differs, it falls back to play_sound's way (slot 3). Main thread. Button sounds (menu_sounds.h) play with it.
+// Esc menu. If slot 10's code differs, it falls back to play_sound's way (slot 3, which very likely
+// also plays there: not tried in game). Main thread. Button sounds (menu_sounds.h) play with it.
 bool play_ui_sound(const char* file, float volume, int pitch, Owner owner);
 bool play_ui_sound_here(const char* file, float volume, int pitch); // in this process, whatever the split
 bool ui_sound_uses_ambient(); // true when slot 10 was found (else play_ui_sound uses slot 3)

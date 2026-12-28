@@ -517,7 +517,7 @@ SceneResult SceneStore::set_light(Owner owner, const char* id, int n, const floa
     Scene* s = find(owner, id);
     if (!s) return SceneResult::no_scene;
     if (n < 0 || n >= max_scene_lights) return SceneResult::invalid;
-    // Checked before anything changes: a refused light keeps the automatic one.
+    // Checked before anything changes: a refused light keeps the automatic one (audit5).
     if (position && (!coordinate3(position) || !std::isfinite(range) || range < 0 || range > max_scene_range || !std::isfinite(intensity) ||
                      intensity < 0 || intensity > max_scene_intensity))
         return SceneResult::invalid;
@@ -697,7 +697,7 @@ const char* const p_find_name = "8B 86 04 20 0C 00 85 C0 89 5C 24 14 7E 29 8D 7E
 const char* const p_find_free = "33 DB 8D 56 04 80 3A 00 89 54 24 14 74 1A 43 81 C2 84 01 00 00 81 FB 00 04 00 00";
 const char* const p_find_count = "40 3D 00 04 00 00 89 86 04 20 0C 00 7E 16";
 constexpr std::size_t loader_count = 0xC2004, loader_table = 4, loader_entry = 0x184;
-// Light from the world. CModelRender slot 20 GetLightsOnModel
+// Light from the world (docs/research/scene-lighting.md 1.2). CModelRender slot 20 GetLightsOnModel
 // (0x200A8230; scope name `mov [edx], offset name` at +0x29) calls LightcacheGet(origin, state,
 // lights, minlight) (cdecl, 0x200ABF70) at +0x105. LightcacheGet starts with its cvar checks and
 // calls the per-frame part (0x200AC400) at +0x1DF, which reads the world's brush data pointer at
@@ -1140,7 +1140,7 @@ float* tail_scale(void* object) { return reinterpret_cast<float*>(static_cast<un
 
 void __fastcall scaled_build(void* self, void* edx, void* positions, void* rotations, float* parent) {
     // Per-object scale: the model-to-world matrix's 3x3 part is scaled before the bones are built.
-    // Later: per-bone overrides change `positions` / `rotations` (local bone space) here.
+    // Phase 2b: per-bone overrides change `positions` / `rotations` (local bone space) here.
     const float scale = *tail_scale(self);
     if (scale != 1.0f && parent) {
         appearance_note_scaled_bones(); // the eyes are drawn with the scaled bones: their fix is needed
@@ -2031,7 +2031,7 @@ SceneResult scene_body_groups(const char* model, std::vector<SceneBodyGroup>& ou
     if (!on_main() || !engine_ready()) return SceneResult::unavailable;
     const SceneResult file = check_model_file(path);
     if (file != SceneResult::ok) return file;
-    // From the file: a list must not take a slot in the engine's model table. Body parts
+    // From the file: a list must not take a slot in the engine's model table (audit5 #11). Body parts
     // and skins are the same in the loaded model (model_anims only adds includes and renames sequences).
     std::string data;
     if (game_files_available() && read_game_file(path.c_str(), data, max_listed_model_file))

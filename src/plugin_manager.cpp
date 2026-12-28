@@ -141,13 +141,14 @@ const char* const game_state = "plain data with no pointer into the manager; und
                                "camera, item data, conversations), which goes away with the process";
 const char* const own_records = "the manager's own records, destroyed with it";
 const char* const keep_saved = "data that calls no plugin code, and saves may name it: an item of a removed class crashes "
-                               "the game on load, a removed outfit takes the player's clothes off. It ends when the "
+                               "the game on load (audit3), a removed outfit takes the player's clothes off. It ends when the "
                                "plugin declines to load or its manager goes";
 const char* const still_running = "the game may be running inside its patches (plugins/hooks-and-crashes.md); its detours "
                                   "keep being called";
 }
 
-// The one cleanup table (there were three hand-kept lists that had drifted apart). Global registries come before the manager's records they point at (clan, draw,
+// The one cleanup table (audit follow-up 2026-11-12: there were three hand-kept lists that had
+// drifted apart). Global registries come before the manager's records they point at (clan, draw,
 // input and animation filters).
 const std::vector<PluginManager::Release>& PluginManager::releases() {
     static const std::vector<Release> table = {
@@ -251,7 +252,7 @@ void PluginManager::release(Session& s, Ending why) {
 }
 
 PluginManager::~PluginManager() {
-    // Global registries must not keep pointers to its records, and model animations and button sounds go too;
+    // Global registries must not keep pointers to its records, and C32/C33 data goes too (audit2);
     // the table says what runs here.
     for (const auto& s : sessions_) release(*s, ending_shutdown);
     auto& v = named();
@@ -936,7 +937,8 @@ LoadResult PluginManager::load(const std::wstring& path, DWORD* system_error) {
               transition_defer, transition_commit, game_hud_suppressed, chargen_can_accept, menu_input_flags,
               hud_cursor_image, player_name, sign_state, barter_state, barter_action, hud_live_state,
               fx_prop_highlight, menu_block_key, close_sign, set_inventory_cap, music_while_paused, weapon_ammo,
-              hud_prepare_image, camera_shift, player_motion, hud_text_arc, player_trait};
+              hud_prepare_image, camera_shift, player_motion, hud_text_arc, player_trait,
+              discipline_list, hide_discipline_list, camera_turn};
     const BLSE_HostAPI* api = &s->api;
     int accepted = 0;
     bool ok = true;
@@ -1187,7 +1189,7 @@ std::string where_is(const void* address) {
 bool read_bytes(const void* from, void* to, std::size_t n) {
     __try { std::memcpy(to, from, n); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
-// True if a plugin's call or pointer patch is still what it wrote. BLSE chains its own
+// True if a plugin's call or pointer patch is still what it wrote (prerelease-a). BLSE chains its own
 // pointer hooks over whatever is in a slot (game events), so a slot can hold BLSE's hook on top of a
 // plugin's: writing the plugin's original back would silently remove BLSE's.
 bool still_written(const Patch& p) {
@@ -2867,7 +2869,7 @@ int PluginManager::run_animation_filter(void* user, uint32_t entity, int activit
     }
     return result;
 }
-// ---------------------------------------------------------------- More animation choices, model animation events
+// ---------------------------------------------------------------- More animation choices (C18b), model animation events (C35)
 int BLSE_CALL PluginManager::add_animation_filter_ex(void* ctx, BLSE_AnimationFilterExFn filter, void* user, unsigned kinds) {
     HostCallScope host_call_("add_animation_filter_ex");
     auto* s = session(ctx);
@@ -3098,7 +3100,7 @@ int BLSE_CALL PluginManager::activity_name(void* ctx, int activity, char* buffer
     } catch (...) { return 0; }
 }
 
-// ---------------------------------------------------------------- drawing with Direct3D 9 (b0.5.49)
+// ---------------------------------------------------------------- drawing with Direct3D 9 (b0.5.49, C31)
 int BLSE_CALL PluginManager::add_draw_callback(void* ctx, int when, BLSE_DrawFn callback, void* user) {
     HostCallScope host_call_("add_draw_callback");
     auto* s = session(ctx);
@@ -3183,7 +3185,7 @@ void PluginManager::run_device_event(void* user, int event, void* device) {
     if (!guarded(call, fault)) s->manager->disable(*s, event == BLSE_DEVICE_LOST ? "its device-lost callback" : "its device-reset callback", fault, before);
 }
 
-// ---------------------------------------------------------------- 3D scenes (scene_view.h)
+// ---------------------------------------------------------------- 3D scenes (phase 2a; scene_view.h)
 namespace {
 int scene_ok(SceneResult r) { return r == SceneResult::ok ? 1 : 0; }
 }
@@ -3889,6 +3891,24 @@ int BLSE_CALL PluginManager::player_trait(void* ctx, const char* trait, int rank
     auto* s = session(ctx);
     if (!s || !out || !s->manager->on_thread()) return 0; // in the split both processes have an answer
     try { return read_player_trait(trait, rank, *out) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::discipline_list(void* ctx, BLSE_DisciplineList* out) {
+    HostCallScope host_call_("discipline_list");
+    auto* s = session(ctx);
+    if (!s || !out || !s->manager->on_thread() || out->struct_size < sizeof(BLSE_DisciplineList)) return 0;
+    try { return read_discipline_list(*out) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::hide_discipline_list(void* ctx, int hide) {
+    HostCallScope host_call_("hide_discipline_list");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread()) return 0;
+    try { return set_discipline_list_hidden(s->owner, hide != 0) ? 1 : 0; } catch (...) { return 0; }
+}
+int BLSE_CALL PluginManager::camera_turn(void* ctx, float delta_yaw, float delta_pitch) {
+    HostCallScope host_call_("camera_turn");
+    auto* s = session(ctx);
+    if (!s || !s->manager->on_thread() || refuse_world_input()) return 0;
+    try { return blse::camera_turn(delta_yaw, delta_pitch) ? 1 : 0; } catch (...) { return 0; }
 }
 int BLSE_CALL PluginManager::hud_live_state(void* ctx, BLSE_HudLiveState* out) {
     HostCallScope host_call_("hud_live_state");

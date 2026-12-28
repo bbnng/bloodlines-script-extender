@@ -109,7 +109,10 @@ constexpr std::size_t off_panel_vpanel       = 0x04;
 constexpr std::size_t off_panel_paint_border = 0x28;
 constexpr std::size_t off_panel_paint_bg     = 0x29;
 constexpr std::size_t off_panel_paint        = 0x2A;
+constexpr std::size_t off_player_history     = 0x14C0; // 5312 (m_iVHistoryID, -1 none)
 constexpr std::size_t off_player_money       = 0x14C8; // 5320
+constexpr std::size_t off_player_draw_crosshair = 0x16A8; // 5800 (m_bDrawCrosshair: 1 when weapon wants 3rd-person reticle)
+constexpr int slot_world_to_screen           = 81;     // IVEngineClient::WorldToScreenMatrix (+0x144)
 constexpr std::size_t off_player_te_count    = 0x10E0; // 4320 (m_tEffectList.m_iCount, 0..32)
 constexpr std::size_t off_player_te_ids      = 0x10E4; // 4324 (m_tEffectList.m_teIDList[32])
 constexpr std::size_t off_player_active_disc = 0x13A8; // 5032 (m_iVActiveDisciplinesBase[17])
@@ -1333,9 +1336,10 @@ void read_pickup_target_raw(unsigned char* base, void* player, BLSE_HudLiveState
     }
 }
 
-bool read_hud_live_state_raw(HMODULE m, BLSE_HudLiveState& out, bool include_status_effects, bool include_active_discs, bool include_progress, bool include_pickup, bool include_view) {
+bool read_hud_live_state_raw(HMODULE m, BLSE_HudLiveState& out, bool include_status_effects, bool include_active_discs, bool include_progress, bool include_pickup, bool include_view, bool include_ext) {
     auto* base = reinterpret_cast<unsigned char*>(m);
     __try {
+        if (include_ext) out.player_history = -1;
         void* player = *reinterpret_cast<void**>(base + rva_local_player);
         if (!player) return true;
         auto* pbytes = static_cast<unsigned char*>(player);
@@ -1444,10 +1448,10 @@ bool read_hud_live_state_raw(HMODULE m, BLSE_HudLiveState& out, bool include_sta
         // The vtmb-ironsights.vtm stub at client.dll+0x63D79:
         //   stub + 14 (0x106D0024) is a scratch variable (often non-zero during hipfire, so it tells nothing).
         //   stub + 23 (0x106D0018) is float g_ironsight_blend (0.0f hipfire, >0.0f..1.0f aiming down sights).
-        bool aiming = false;
         const int cur_fov = *reinterpret_cast<int*>(pbytes + off_player_fov);
-        if (cur_fov > 0 && cur_fov < 55) aiming = true;
-        if (!aiming) {
+        const bool scoped = (cur_fov > 0 && cur_fov < 55);
+        bool ironsights_active = false;
+        {
             const unsigned char* patch_site = base + rva_ironsights_hook;
             if (patch_site[0] == 0xE9) {
                 std::int32_t rel = 0;
@@ -1460,13 +1464,13 @@ bool read_hud_live_state_raw(HMODULE m, BLSE_HudLiveState& out, bool include_sta
                     if (ads_blend) {
                         const float blend = *ads_blend;
                         if (std::isfinite(blend) && blend > 0.05f && blend <= 1.05f) {
-                            aiming = true;
+                            ironsights_active = true;
                         }
                     }
                 }
             }
         }
-        out.aiming_sights = aiming ? 1 : 0;
+        out.aiming_sights = (scoped || ironsights_active) ? 1 : 0;
         if (include_status_effects) {
             read_status_effects_raw(base, pbytes, engine_now, out);
         }
@@ -1486,6 +1490,32 @@ bool read_hud_live_state_raw(HMODULE m, BLSE_HudLiveState& out, bool include_sta
             typedef int(__fastcall* ThirdPersonFn)(void*, void*);
             out.third_person = input && (*reinterpret_cast<ThirdPersonFn**>(input))[slot_is_third_person](input, nullptr) ? 1 : 0;
             out.crosshair = *reinterpret_cast<void**>(base + rva_crosshair) ? 1 : 0;
+        }
+        if (include_ext) {
+            out.scoped_zoom = scoped ? 1 : 0;
+            out.ironsights_ads = ironsights_active ? 1 : 0;
+            out.player_history = *reinterpret_cast<const int*>(pbytes + off_player_history);
+            if (out.third_person && *(pbytes + off_player_draw_crosshair) != 0) {
+                float tp_pos[3] = {};
+                if (engine && game_hud_tp_target(tp_pos)) {
+                    void** evt = *reinterpret_cast<void***>(engine);
+                    typedef const float* (__fastcall* WorldToScreenFn)(void*, void*);
+                    const float* mat = reinterpret_cast<WorldToScreenFn>(evt[slot_world_to_screen])(engine, nullptr);
+                    if (mat) {
+                        const float w = tp_pos[0] * mat[12] + tp_pos[1] * mat[13] + tp_pos[2] * mat[14] + mat[15];
+                        if (w >= 0.001f) {
+                            const float sx = (tp_pos[0] * mat[0] + tp_pos[1] * mat[1] + tp_pos[2] * mat[2] + mat[3]) / w;
+                            const float sy = (tp_pos[0] * mat[4] + tp_pos[1] * mat[5] + tp_pos[2] * mat[6] + mat[7]) / w;
+                            if (std::isfinite(sx) && std::isfinite(sy) &&
+                                sx >= -1.0f && sx <= 1.0f && sy >= -1.0f && sy <= 1.0f) {
+                                out.tp_crosshair = 1;
+                                out.tp_crosshair_x = 0.5f + 0.5f * sx;
+                                out.tp_crosshair_y = 0.5f - 0.5f * sy;
+                            }
+                        }
+                    }
+                }
+            }
         }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1588,6 +1618,7 @@ bool read_hud_live_state(BLSE_HudLiveState& out) {
     constexpr std::size_t kDiscEnd = offsetof(BLSE_HudLiveState, progress_active);
     constexpr std::size_t kProgEnd = offsetof(BLSE_HudLiveState, use_hl_type);
     constexpr std::size_t kPickupEnd = offsetof(BLSE_HudLiveState, third_person);
+    constexpr std::size_t kViewEnd = offsetof(BLSE_HudLiveState, tp_crosshair);
     const std::size_t sz = out.struct_size ? out.struct_size : sizeof(BLSE_HudLiveState);
     if (sz < kMinSize) return false;
     const std::size_t clear_sz = (std::min)(sz, sizeof(BLSE_HudLiveState));
@@ -1595,7 +1626,7 @@ bool read_hud_live_state(BLSE_HudLiveState& out) {
     out.struct_size = static_cast<std::uint32_t>(sz);
     HMODULE m = check_client();
     if (!m) return false;
-    return read_hud_live_state_raw(m, out, sz >= kStatusEnd, sz >= kDiscEnd, sz >= kProgEnd, sz >= kPickupEnd, sz >= sizeof(BLSE_HudLiveState));
+    return read_hud_live_state_raw(m, out, sz >= kStatusEnd, sz >= kDiscEnd, sz >= kProgEnd, sz >= kPickupEnd, sz >= kViewEnd, sz >= sizeof(BLSE_HudLiveState));
 }
 
 } // namespace blse

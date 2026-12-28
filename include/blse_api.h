@@ -880,7 +880,7 @@ typedef int (BLSE_CALL *BLSE_ModelAnimationsFn)(void *context, const char *filte
  * entities made this session). */
 typedef int (BLSE_CALL *BLSE_AddItemClassFn)(void *context, const char *classname, const char *template_class);
 typedef int (BLSE_CALL *BLSE_ItemClassesFn)(void *context, char *buffer, size_t capacity, size_t *size);
-/* Player outfits (docs/python/appearance.md, docs/plugins/world-and-data.md). The game
+/* Player outfits (BLSE C34; docs/python/appearance.md, docs/plugins/world-and-data.md). The game
  * picks the player's model from clan + gender + armor every time a weapon or armor is wielded or put
  * away (also when first / third person changes), so a plain SetModel does not last. BLSE keeps one
  * player model slot: an outfit (registered by id) or a raw model. While it is filled, BLSE puts its
@@ -951,16 +951,16 @@ typedef int (BLSE_CALL *BLSE_SetAnimationRuleFn)(void *context, const char *who,
 typedef int (BLSE_CALL *BLSE_AddAnimationFilterFn)(void *context, BLSE_AnimationFilterFn filter, void *user);
 typedef int (BLSE_CALL *BLSE_ActivityIdFn)(void *context, const char *name);
 typedef int (BLSE_CALL *BLSE_ActivityNameFn)(void *context, int activity, char *buffer, size_t capacity, size_t *size);
-/* More places the game picks a sequence (see docs/python/animation.md). set_animation_rule's
+/* More places the game picks a sequence (C18b; see docs/python/animation.md). set_animation_rule's
  * rules apply at every one of them, by activity: an NPC's activity change (BLSE_ANIM_PICK_ACTIVITY,
- * the only kind before 0.7), a gesture played over the body (GESTURE, CBaseAnimatingOverlay::
+ * the only kind before C18b), a gesture played over the body (GESTURE, CBaseAnimatingOverlay::
  * AddGesture), the melee attack a character picks (MELEE, ChooseMeleeAttackSequence: the NPCs' and
  * the player's), the sequences of a knockback flight that follow the one before it (KNOCKBACK:
  * ACT_KNOCKBACK_FLYING_IDLE, _LAND, _WALL_HIT, _WALL_FALL, _WALL_LAND), and the player's own
  * movement and weapon-layer animations (PLAYER; third person: the player's model is not drawn in
  * first person, whose arms are the weapon's view model). The player is matched only by its
  * classname "player", its name or its handle, never by "*" or "model:".
- * VIEWMODEL: first person, the weapon's view model and the clan hands, picked when a weapon
+ * VIEWMODEL (C36): first person, the weapon's view model and the clan hands, picked when a weapon
  * sends an animation (draw, idle, fire, reload, swing, holster, ...). Only rules whose who is
  * "viewmodel" (any weapon), "viewmodel:<text>" (weapon classname, or text in its model path),
  * "hands" or "hands:<text>" (text in the hands' model path) apply there; those words keep their old
@@ -981,11 +981,11 @@ typedef int (BLSE_CALL *BLSE_ActivityNameFn)(void *context, int activity, char *
 #define BLSE_ANIM_PICK_MELEE 0x04u
 #define BLSE_ANIM_PICK_KNOCKBACK 0x08u
 #define BLSE_ANIM_PICK_PLAYER 0x10u
-#define BLSE_ANIM_PICK_VIEWMODEL 0x20u
+#define BLSE_ANIM_PICK_VIEWMODEL 0x20u /* C36 */
 #define BLSE_ANIM_PICK_ALL 0x3fu
 typedef int (BLSE_CALL *BLSE_AnimationFilterExFn)(void *user, uint32_t entity, int activity, int translated, int sequence, int kind);
 typedef int (BLSE_CALL *BLSE_AddAnimationFilterExFn)(void *context, BLSE_AnimationFilterExFn filter, void *user, unsigned kinds);
-/* Model animation events (docs/python/animation.md#model-animation-events). A model's sequences
+/* Model animation events (C35; docs/python/animation.md#model-animation-events). A model's sequences
  * carry events at points of their cycle: NPC footsteps (2050-2053), script events (1000-1010:
  * scripted sequences' outputs, sounds), weapon events (3000-3999), VTMB's own (4005 a sequence, 4006/4007, 4020, 4100-4102
  * attached models, 2070/2071 physics chains). The server's events (numbers below 5000) of an
@@ -1100,7 +1100,7 @@ typedef int (BLSE_CALL *BLSE_HudImageSizeFn)(void *context, const char *path, in
 typedef int (BLSE_CALL *BLSE_HudPrepareImageFn)(void *context, const char *path);
 typedef int (BLSE_CALL *BLSE_HudCursorPosFn)(void *context, float *x, float *y);
 
-/* 3D scenes in the HUD overlay (docs/plugins/scenes.md). A scene is a HUD element (the
+/* 3D scenes in the HUD overlay (phase 2a; docs/plugins/scenes.md). A scene is a HUD element (the
  * same ids, drawing order, hud_in_menus, hud_clickable and hud_remove as the other elements) in
  * which game models (.mdl) are drawn with the scene's own camera and lights, over the world, every
  * rendered frame, without lag. Models are drawn client-side only: nothing is spawned or saved.
@@ -1418,7 +1418,8 @@ typedef int (BLSE_CALL *BLSE_HideGameHudPartsFn)(void *context, int parts);
  *   active, clip, clip_size and reserve: the weapon in the player's hands and its ammunition, as the
  *   game's own HUD shows them (e.g. 5 / 6 and 24 carried).
  * selected_discipline: the Discipline the player has selected (the one the cast key uses), as its
- *   stats.txt name in lower case ("celerity", "blood_healing"; "" none), and the level chosen for it.
+ *   stats.txt name in lower case ("celerity", "blood_healing"; "" none), and which of its powers is chosen, counted from 0 (0 or -1 for one
+ *   without separate powers; discipline_list has the levels the character owns).
  * Both: main thread, a running level, the game window's process (not the world's in the split).
  * 1, or 0 if unavailable (another client.dll; logged once). */
 typedef struct BLSE_WeaponSelection {
@@ -1649,6 +1650,13 @@ typedef struct BLSE_HudLiveState {
     int32_t crosshair;            /* 1 while the game itself has a crosshair for the middle of the screen (hidden
                                    * or not by hide_game_hud_parts). In third person it normally has none: it marks
                                    * the target in the world instead. */
+    /* 0.8.6+: third-person aim reticle, scope/ADS distinction, and player history */
+    int32_t tp_crosshair;         /* 1 while the game's third-person aiming reticle is active */
+    float tp_crosshair_x;         /* normalized screen X (0..1) where shots aim in third person */
+    float tp_crosshair_y;         /* normalized screen Y (0..1) where shots aim in third person */
+    int32_t scoped_zoom;          /* 1 while zoomed in with a scoped weapon (m_iFOV > 0 && < 55) */
+    int32_t ironsights_ads;       /* 1 while aiming down sights with a compatible ADS mod (vtmb-ironsights.vtm) */
+    int32_t player_history;       /* local player's history index in histories000.txt (-1 none) */
 } BLSE_HudLiveState;
 typedef int (BLSE_CALL *BLSE_HudLiveStateFn)(void *context, BLSE_HudLiveState *out);
 /* D3D9 Gaussian silhouette-outline aura for targeted interactable props (0.8).
@@ -1723,6 +1731,37 @@ typedef struct BLSE_PlayerTrait {
     char name[64];         /* its name on the game's sheet, in the game's own code page */
 } BLSE_PlayerTrait;
 typedef int (BLSE_CALL *BLSE_PlayerTraitFn)(void *context, const char *trait, int rank, BLSE_PlayerTrait *out);
+/* The Available Disciplines selection list (slot1 / category 0 of CHudWeaponSelection, 0.8.6+; for
+ * HUD replacements that draw their own).
+ * discipline_list fills `out` (set struct_size to sizeof(BLSE_DisciplineList) first): open is 1 while
+ *   the Discipline list is open; highlighted is the highlighted row (0..count-1, or -1); entries holds
+ *   the player's Disciplines in the exact F1..F7 order the game lists them, each with its lowercase
+ *   stats.txt name, current rank (0..5), usable (1 if rank > 0), selected (1 if the cast key uses it) and
+ *   internal stat_id. Main thread, a running level. 1, or 0 if unavailable.
+ * hide_discipline_list(1) hides the game's own Available Disciplines list while keeping selection
+ *   and keys working; hide_discipline_list(0) withdraws this plugin's request (also withdrawn when
+ *   the plugin unloads or the level ends).
+ * camera_turn turns the player's view angles by (delta_yaw, delta_pitch) degrees (positive yaw turns
+ *   left, positive pitch looks down, matching Source engine view angles; pitch clamped to [-89, 89]).
+ *   Main thread, running level, game window process. 1, or 0 if unavailable. */
+#define BLSE_DISCIPLINE_LIST_MAX 16
+typedef struct BLSE_DisciplineListEntry {
+    char name[64];
+    int32_t level;
+    int32_t usable;
+    int32_t selected;
+    int32_t stat_id;
+} BLSE_DisciplineListEntry;
+typedef struct BLSE_DisciplineList {
+    uint32_t struct_size;
+    int32_t open;
+    int32_t highlighted;
+    int32_t count;
+    BLSE_DisciplineListEntry entries[BLSE_DISCIPLINE_LIST_MAX];
+} BLSE_DisciplineList;
+typedef int (BLSE_CALL *BLSE_DisciplineListFn)(void *context, BLSE_DisciplineList *out);
+typedef int (BLSE_CALL *BLSE_HideDisciplineListFn)(void *context, int hide);
+typedef int (BLSE_CALL *BLSE_CameraTurnFn)(void *context, float delta_yaw, float delta_pitch);
 /* Main menu and loading screen (0.8; for interface mods that restyle them).
  * menu_backdrop shows an image file (as for hud_sprite: "materials/mymod/menu.jpg"; PNG, JPG, ...) in
  * place of a screen's own picture: "game_menu" (the main menu and the Esc menu: the game's 3D menu scene
@@ -2097,7 +2136,7 @@ typedef struct BLSE_HostAPI {
     /* --- new item classes (b0.5.49) --- */
     BLSE_AddItemClassFn add_item_class;
     BLSE_ItemClassesFn item_classes;
-    /* --- player outfits (0.6) --- */
+    /* --- player outfits (C34) --- */
     BLSE_AddOutfitFn add_outfit;
     BLSE_WearOutfitFn wear_outfit;
     BLSE_WornOutfitFn worn_outfit;
@@ -2110,11 +2149,11 @@ typedef struct BLSE_HostAPI {
      * the same build, so addresses are the profile's, but some code differs. Compare a function's
      * bytes before you hook, call or change it (hook_function does this for you). */
     const char *build_edited;
-    /* --- more animation choices and model animation events --- */
+    /* --- more animation choices (C18b) and model animation events (C35) --- */
     BLSE_AddAnimationFilterExFn add_animation_filter_ex;
     BLSE_SetAnimEventRuleFn set_anim_event_rule;
     BLSE_AddAnimEventFilterFn add_anim_event_filter;
-    /* --- 3D scenes in the HUD overlay --- */
+    /* --- 3D scenes in the HUD overlay (phase 2a) --- */
     BLSE_SceneSetFn scene_set;
     BLSE_SceneCameraFn scene_camera;
     BLSE_SceneProjectionFn scene_projection;
@@ -2234,6 +2273,10 @@ typedef struct BLSE_HostAPI {
     BLSE_HudTextArcFn hud_text_arc;
     /* --- 0.8.3: the player's traits, their limits and prices --- */
     BLSE_PlayerTraitFn player_trait;
+    /* --- 0.8.6+: the Available Disciplines list (slot1) and relative view turning --- */
+    BLSE_DisciplineListFn discipline_list;
+    BLSE_HideDisciplineListFn hide_discipline_list;
+    BLSE_CameraTurnFn camera_turn;
 } BLSE_HostAPI;
 
 typedef int (BLSE_CALL *BLSE_PluginLoadFn)(const BLSE_HostAPI *host);
@@ -2590,20 +2633,20 @@ typedef struct BLSE_PluginInfo {
  * anim_chosen: an NPC's AI picked a sequence for an activity. Payload: handle, classname, name, the
  * activity asked for, the activity after the game's translation (by weapon), the sequence's name
  * and "1" if a rule or filter changed the game's choice (else "0"). Frequent: listen only while
- * needed. Since 0.7 also for the other picks (gestures, melee attacks, knockback flights, the
+ * needed. Since C18b also for the other picks (gestures, melee attacks, knockback flights, the
  * player), with the same fields; for those the translated activity is the activity itself (the
- * player's: the activity asked for, then the one the game translated it to). First person
+ * player's: the activity asked for, then the one the game translated it to). C36, first person
  * (only while a first-person rule, a BLSE_ANIM_PICK_VIEWMODEL filter or a Python request exists):
  * the weapon (handle and classname of the weapon, activity = translated = the one sent) and the
  * hands view model (classname "viewmodel", activity = the weapon's, translated = the hands').
- * anim_event: a model's animation event reached the server. Payload: handle, classname,
+ * anim_event (C35): a model's animation event reached the server. Payload: handle, classname,
  * name, sequence number, sequence name, the event's number, its options text, the cycle ("0.500"),
  * and what BLSE did: "kept", "changed" or "blocked" (the number and options are the model's). */
 #define BLSE_MSG_ANIM_STARTED "blse.anim_started"
 #define BLSE_MSG_ANIM_ENDED "blse.anim_ended"
 #define BLSE_MSG_ANIM_CHOSEN "blse.anim_chosen"
 #define BLSE_MSG_ANIM_EVENT "blse.anim_event"
-/* Player outfits. outfit_changed: the player model slot changed. Payload, NUL-separated: the
+/* Player outfits (C34). outfit_changed: the player model slot changed. Payload, NUL-separated: the
  * outfit now ("" none, "*" a raw model from set_player_model), the one before, the model BLSE set
  * ("" the game's own), the reason: "wear", "remove", "load" (worn again from a save), "missing" (a
  * save's or the worn outfit's model or registration is gone: the game's model is back), "level" (a

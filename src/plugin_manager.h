@@ -356,7 +356,7 @@ private:
     static int BLSE_CALL screen_size(void*, int*, int*);
     static int BLSE_CALL set_chargen_clan_rule(void*, const char*, const char*);
     static int BLSE_CALL add_chargen_clan_filter(void*, BLSE_ChargenClanFilterFn, void*);
-    static int BLSE_CALL set_button_sound(void*, const char*, const char*, const char*, const char*, float, int);
+    static int BLSE_CALL set_button_sound(void*, const char*, const char*, const char*, const char*, float, int); // C33
     static int BLSE_CALL clear_button_sounds(void*);
     static int BLSE_CALL play_ui_sound(void*, const char*, float, int);
     static int BLSE_CALL add_model_animations(void*, const char*, const char*, uint32_t);
@@ -389,7 +389,7 @@ private:
     struct NativeAnimationFilter { BLSE_AnimationFilterFn filter; void* user; Session* session; };
     static int run_animation_filter(void* user, uint32_t entity, int activity, int translated, int sequence);
     std::vector<std::unique_ptr<NativeAnimationFilter>> animation_filters_;
-    // More animation choices and model animation events
+    // More animation choices (C18b) and model animation events (C35)
     static int BLSE_CALL add_animation_filter_ex(void*, BLSE_AnimationFilterExFn, void*, unsigned);
     static int BLSE_CALL set_anim_event_rule(void*, const char*, int, const char*);
     static int BLSE_CALL add_anim_event_filter(void*, BLSE_AnimEventFilterFn, void*);
@@ -399,7 +399,7 @@ private:
     struct NativeAnimEventFilter { BLSE_AnimEventFilterFn filter; void* user; Session* session; };
     static bool run_anim_event_filter(void* user, uint32_t entity, AnimEventInfo& event);
     std::vector<std::unique_ptr<NativeAnimEventFilter>> anim_event_filters_;
-    // 3D scenes in the HUD overlay (scene_view.h)
+    // 3D scenes in the HUD overlay (phase 2a; scene_view.h)
     static int BLSE_CALL scene_set(void*, const char*, float, float, float, float);
     static int BLSE_CALL scene_camera(void*, const char*, const float*, const float*);
     static int BLSE_CALL scene_projection(void*, const char*, float, float, float, float);
@@ -498,10 +498,13 @@ private:
     static int BLSE_CALL player_motion(void*, BLSE_PlayerMotion*, size_t);
     static int BLSE_CALL hud_text_arc(void*, const char*, float, float, float, int);
     static int BLSE_CALL player_trait(void*, const char*, int, BLSE_PlayerTrait*);
+    static int BLSE_CALL discipline_list(void*, BLSE_DisciplineList*);
+    static int BLSE_CALL hide_discipline_list(void*, int);
+    static int BLSE_CALL camera_turn(void*, float, float);
     struct NativeClientBone { BLSE_ClientBonesFn callback; void* user; Session* session; };
     static void run_client_bone(void* user, const ClientBones& bones);
     std::vector<std::unique_ptr<NativeClientBone>> client_bones_;
-    // Drawing with Direct3D 9 (b0.5.49; draw_callbacks.h)
+    // Drawing with Direct3D 9 (b0.5.49, C31; draw_callbacks.h)
     static int BLSE_CALL add_draw_callback(void*, int, BLSE_DrawFn, void*);
     static int BLSE_CALL remove_draw_callback(void*, int, BLSE_DrawFn, void*);
     static void* BLSE_CALL d3d9_device(void*);

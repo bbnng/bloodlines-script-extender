@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.6 (2026-12-28)
+
+- **Available Disciplines list (`slot1`):** plugins (`discipline_list`, `hide_discipline_list`) and Python (`blse.discipline_list()`, `blse.hide_discipline_list(on)`) can read and hide the game's Available Disciplines list (`category 0` of `CHudWeaponSelection`) in the game's exact `F1`–`F7` order, in one process and in split mode.
+- **Third-person aim reticle, scoped zoom and player history:** `hud_live_state` now also reports the projected screen coordinates of the game's third-person 3D targeting point (`tp_crosshair`, `tp_crosshair_x`, `tp_crosshair_y`), distinguishes scoped zoom (`scoped_zoom`) from iron-sights ADS (`ironsights_ads`), and exposes the local player's history index (`player_history`).
+- **Relative camera turning:** plugins (`camera_turn`) and Python (`blse.camera_turn(delta_yaw, delta_pitch)`) can turn the player's view angles smoothly in degrees (with pitch clamped to `[-89, 89]` and yaw wrapped to `[-180, 180]`), e.g. for controller look or head-tracking mods.
+
 ## 0.8.5 (2026-12-25)
 
 This version fixes functions that did not work as documented, in one process and in split mode:

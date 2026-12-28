@@ -440,7 +440,7 @@ void publish_click(void* self) {
         }
     } catch (...) {}
 }
-// Menu sounds (the section at the end of this file).
+// Menu sounds (C33; the section at the end of this file).
 void button_event(void* self, ButtonEvent e);
 void add_sound_slots(void** slots, void* const* original);
 void __fastcall on_button_fire(void* self, void*) {
@@ -481,7 +481,7 @@ bool prepare_entry_vtable(const unsigned char* base) {
 bool prepare_button_vtable(const unsigned char* base) {
     if (!prepare_vtable(base, rva_button_vtable, button_vtable, button_slots, button_type)) return false;
     button_vtable[1 + slot_fire_action] = reinterpret_cast<void*>(&on_button_fire);
-    add_sound_slots(&button_vtable[1], reinterpret_cast<void* const*>(base + rva_button_vtable)); // hover and press
+    add_sound_slots(&button_vtable[1], reinterpret_cast<void* const*>(base + rva_button_vtable)); // C33: hover and press
     return true;
 }
 
@@ -1025,7 +1025,7 @@ MenuResult add_widget(Widget kind, Owner owner, const char* screen, const char* 
     case Widget::checkbox:
         make = base + rva_check_ctor; size = check_size;
         ready = code_is(make, code_check_ctor, sizeof(code_check_ctor)) && prepare_vtable(base, rva_check_vtable, check_vtable, check_slots, check_type);
-        if (ready) add_sound_slots(&check_vtable[1], reinterpret_cast<void* const*>(base + rva_check_vtable));
+        if (ready) add_sound_slots(&check_vtable[1], reinterpret_cast<void* const*>(base + rva_check_vtable)); // C33
         break;
     case Widget::slider:
         make = base + rva_slider_ctor; size = slider_size;
@@ -1437,7 +1437,7 @@ MenuResult menu_set_image(const char* screen, const char* path, const char* imag
     return set_image_of(object, image);
 }
 
-namespace { const void* without_sounds(const void* vtable); } // a sound copy's original vtable
+namespace { const void* without_sounds(const void* vtable); } // C33: a sound copy's original vtable
 MenuResult menu_press(const char* screen, const char* path) {
     if (world_py_call()) {
         if (!screen || !*screen) return MenuResult::failed;
@@ -1692,7 +1692,7 @@ struct Style {
 };
 std::vector<Style>& styles() { static std::vector<Style> v; return v; }
 
-const void* without_sounds(const void* vtable); // a sound copy's original vtable
+const void* without_sounds(const void* vtable); // C33: a sound copy's original vtable
 bool style_alive(const Style& s) {
     if (!s.object || without_sounds(pointer_at(s.object, 0)) != without_sounds(s.vtable)) return false;
     void* vpanel = pointer_at(s.object, panel_vpanel);
@@ -2343,7 +2343,7 @@ void destroy_everything() {
 void __fastcall hook_client_shutdown(void* self, void* edx) {
     if (on_menu_thread()) {
         try { destroy_everything(); } catch (...) {}
-        try { scenes_client_shutdown(); } catch (...) {} // scene renderables are client.dll objects
+        try { scenes_client_shutdown(); } catch (...) {} // phase 2a: scene renderables are client.dll objects
     }
     original_client_shutdown(self, edx);
 }
@@ -2408,7 +2408,7 @@ bool screen_rect(unsigned vpanel, int& x, int& y, int& w, int& h, int& root_w, i
     return false;
 }
 
-bool set_armed_ok(void* fn);
+bool set_armed_ok(void* fn); // C33
 void menu_sounds_tick();
 bool any_button_added() {
     for (const auto& a : added()) if (a.vtable == &button_vtable[1]) return true;
@@ -2427,8 +2427,8 @@ void menu_tick() {
         } catch (...) {}
         for (Owner o : gone) remove_menu_labels(o);
     }
-    adopt_shown_main_menu(); // the first main menu was never listed open
-    try { menu_sounds_tick(); } catch (...) {} // one quick check unless sounds or hover listeners exist
+    adopt_shown_main_menu(); // C33 test: the first main menu was never listed open
+    try { menu_sounds_tick(); } catch (...) {} // C33: one quick check unless sounds or hover listeners exist
     // Panels that are gone are forgotten; clicks VGUI delivered since the last paint are published
     // (here, not inside the game's click code: a subscriber may remove the button).
     auto& v = added();
@@ -2503,14 +2503,14 @@ void menu_tick() {
                           px * rw >= x && py * rh >= y && px * rw < x + w && py * rh < y + h;
         const bool pressed = over && down && press_x >= 0 && press_x * rw >= x && press_y * rh >= y && press_x * rw < x + w && press_y * rh < y + h;
         if (over != a.armed) {
-            void* fn = slot_of(a.object, slot_set_armed); // BLSE's sound wrapper, which calls the game's
+            void* fn = slot_of(a.object, slot_set_armed); // BLSE's sound wrapper (C33), which calls the game's
             if (set_armed_ok(fn) && call_bool(fn, a.object, over)) a.armed = over;
         }
         if (pressed != a.pressed) {
             void* fn = slot_of(a.object, slot_force_depressed);
             if (code_is(fn, code_force_depressed, sizeof(code_force_depressed)) && call_bool(fn, a.object, pressed)) {
                 a.pressed = pressed;
-                if (pressed) button_event(a.object, ButtonEvent::press); // VGUI does not see this press
+                if (pressed) button_event(a.object, ButtonEvent::press); // VGUI does not see this press (C33)
             }
         }
     }
@@ -2541,7 +2541,7 @@ void menu_tick() {
         }
     } catch (...) { return; }
     for (void* object : hit) {
-        button_event(object, ButtonEvent::click); // VGUI did not deliver this click (no slot 150)
+        button_event(object, ButtonEvent::click); // C33: VGUI did not deliver this click (no slot 150)
         publish_click(object);
     }
 }
@@ -2965,8 +2965,8 @@ int menu_input_flags() {
     return flags;
 }
 
-// ---------------------------------------------------------------- menu sounds
-// The game's Button (client.dll's and GameUI.dll's copies
+// ---------------------------------------------------------------- menu sounds (C33)
+// Research: docs/research/c33-menu-sounds.md. The game's Button (client.dll's and GameUI.dll's copies
 // of vgui_controls, the same code and slots) has no sounds. Every hover, press and click of a Button
 // goes through three virtual calls: slot 138 SetArmed(bool) (the highlight byte +0xb8; OnCursorEntered
 // and OnCursorExited call it, no class overrides it), slot 87 OnMousePressed(MouseCode) (where the main

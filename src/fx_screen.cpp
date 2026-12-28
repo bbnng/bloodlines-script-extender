@@ -1613,7 +1613,7 @@ void screen_overlays_engine_restart(Owner python) {
     prop_glow_last_ent = 0;
     prop_glow_alpha = 0.0f;
     prop_glow_logged_state = 0;
-    // the material system may have been shut down and loaded again at the same address,
+    // audit6 #2: the material system may have been shut down and loaded again at the same address,
     // which the module handle cannot tell: no material of before is touched again (not even
     // released; a material system that stayed only keeps one reference too many). Looked up anew by
     // screen_overlays_tick.

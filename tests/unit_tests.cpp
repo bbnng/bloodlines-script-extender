@@ -444,7 +444,7 @@ static void test_python_module() {
         CHECK(as_int(r) == 0); py::decref(r);
         CHECK(bus.publish("mod.topic", "z", 1) && got.size() == 1);
 
-        // many subscriptions are logged (a script subscribing again at every load)
+        // audit-core: many subscriptions are logged (a script subscribing again at every load)
         {
             const std::size_t before = mod.python_subscriptions();
             std::vector<Object*> many;
@@ -1300,12 +1300,12 @@ static void test_entity_outputs() {
     CHECK(code[0] == 0xE9 && reinterpret_cast<IntFn>(code)() == 43);   // detour runs and calls the original
     CHECK(test_hook.install(code, body, 6, reinterpret_cast<void*>(detour_plus_one)) == HookResult::already_installed);
     CHECK(reinterpret_cast<IntFn>(code)() == 43);
-    // hooks reinstalled after an engine restart look at the code, not at the address.
+    // prerelease-a: hooks reinstalled after an engine restart look at the code, not at the address.
     CHECK(jumps_to(code, reinterpret_cast<void*>(detour_plus_one)) && !jumps_to(code, reinterpret_cast<void*>(fake_get_map)));
     CHECK(!jumps_to(body, reinterpret_cast<void*>(detour_plus_one)) && !jumps_to(nullptr, code));
     CHECK(!jumps_to(reinterpret_cast<const void*>(0x10), code)); // unreadable: no crash
 
-    // a hook whose code was replaced (its DLL loaded again) is not written back on
+    // prerelease-a: a hook whose code was replaced (its DLL loaded again) is not written back on
     // uninstall; only its patch record goes. A record knows the module it was made in.
     {
         auto* again = static_cast<unsigned char*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
@@ -1355,7 +1355,7 @@ static void test_entity_outputs() {
             CHECK(r.forget_unloaded() == 2 && r.size() == 1 && r.overlapping(kept.address, 1));
         }
         {
-            // was a DLL loaded again at an engine restart? Another address (or none), or a
+            // fix-reload: was a DLL loaded again at an engine restart? Another address (or none), or a
             // patch in it with its original bytes back (the same address).
             static unsigned char slots[4][4] = {{1, 2, 3, 4}, {5, 6, 7, 8}, {1, 1, 1, 1}, {7, 7, 7, 7}};
             const auto exe = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
@@ -1367,7 +1367,7 @@ static void test_entity_outputs() {
             CHECK(!r.module_loaded_again(0, exe) && !r.module_loaded_again(0, 0));
             std::memset(slots[0], 9, 4);                                     // the same address, the original back
             CHECK(r.module_loaded_again(exe, exe) && !r.module_loaded_again(exe + 0x10000, exe + 0x10000));
-            // a pointer patch another mod chained over is kept; the original back drops it.
+            // audit5 finding 10: a pointer patch another mod chained over is kept; the original back drops it.
             Patch ptr = hook; ptr.address = reinterpret_cast<std::uintptr_t>(slots[1]); ptr.kind = PatchKind::pointer;
             ptr.original = {0xA, 0xB, 0xC, 0xD}; ptr.patched.assign(slots[1], slots[1] + 4);
             Patch legacy = ptr; legacy.address = reinterpret_cast<std::uintptr_t>(slots[2]); legacy.original.clear();
@@ -1500,7 +1500,7 @@ static void test_plugin_manager() {
     const std::size_t clan_entries = chargen_clan_entries();
     CHECK(m.load(d + L"reject_plugin.dll") == LoadResult::rejected);
     CHECK(bus.subscriber_count("test.message") == 0); // a rejected plugin's subscription is removed
-    CHECK(chargen_clan_entries() == clan_entries);    // and its clan rule and filter (the filter record is freed)
+    CHECK(chargen_clan_entries() == clan_entries);    // audit-core: and its clan rule and filter (the filter record is freed)
     CHECK(m.load(d + L"no_entry_plugin.dll") == LoadResult::entry_missing);
     CHECK(m.load(d + L"hello_plugin.dll") == LoadResult::loaded && plugin_logs == 1);
     CHECK(plugin_lines.back() == "[hello_plugin] Example plugin initialized");                 // attributed while loading
@@ -2071,7 +2071,7 @@ static bool fake_text(TextKind kind, const char* text) {
     shown.push_back({static_cast<int>(kind), text});
     return true;
 }
-// a model of the MSVC printf state machine (output.c's __lookuptable: normal, percent,
+// Audit 5: a model of the MSVC printf state machine (output.c's __lookuptable: normal, percent,
 // flag, width, dot, precision, size, type) for the pass vguimatsurface makes over the shown text
 // with no arguments. True if that pass reaches a directive that reads memory (%s %S %Z %n).
 static bool printf_pass_reads_memory(const std::string& s) {
@@ -2138,7 +2138,7 @@ static void test_hud_text() {
     const std::string cut = escape_text(utf8.c_str(), c);
     CHECK(cut.size() <= max_text_bytes && (static_cast<unsigned char>(cut.back()) == 0xA9 || cut.back() == 'a'));
     CHECK(escape_text("ab\xE2\x82", con) == "ab\n");                      // console (UTF-8): a truncated sequence is dropped
-    // on screen the text is in the code page, where a last byte above 0x7F is a letter.
+    // Audit 5: on screen the text is in the code page, where a last byte above 0x7F is a letter.
     CHECK(escape_text("ab\xE2\x82", c) == "ab\xE2\x82" && escape_text("Caf\xE9", t) == "Caf\xE9");
     CHECK(escape_text("\xEF\xF0\xE8\xE2\xE5\xF2", c) == "\xEF\xF0\xE8\xE2\xE5\xF2");   // a Cyrillic word (1251) keeps its last letter
     CHECK(escape_text("x\xF0%n", t) == "x\xF0%%\xA0n");                   // a cut lead byte never swallows the '%'
@@ -2148,7 +2148,7 @@ static void test_hud_text() {
     CHECK(escape_text("\xE2\x82%n", con) == "\xE2\x82%%%%n\n");
     CHECK(escape_text("\xF0\x80\x80%n", c) == "\xF0\x80\x80%%%%%%%%\xA0n");
     CHECK(escape_text("caf\xE9 \xC3\xA9", t) == "caf\xE9 \xC3\xA9");
-    // directives the guard missed. '*' followed by digits is still a width or precision;
+    // Audit 5: directives the guard missed. '*' followed by digits is still a width or precision;
     // a directive ending in '%' prints it and the next '%' starts a new one ("%5%" then "%s").
     CHECK(escape_text("%*5s %.*5s %*0n", t) == "%%\xA0*5s %%\xA0.*5s %%\xA0*0n");
     CHECK(escape_text("%5%%s", t) == "%%\xA0" "5%%%%s" && escape_text("% %%s", t) == "%%\xA0%%%%s");
@@ -2271,7 +2271,7 @@ static void test_hud_overlay() {
     fake::reset();
 }
 
-// b0.5.49: lines, polygons, strips, rotation, fonts; the geometry they use.
+// b0.5.49 (C29, C30): lines, polygons, strips, rotation, fonts; the geometry they use.
 static void test_hud_shapes() {
     SECTION("HUD shapes, rotation and fonts");
     auto close_to = [](float a, float b) { return std::fabs(a - b) < 1e-3f; };
@@ -3345,7 +3345,10 @@ static void test_hud_ui_framework() {
               offsetof(BLSE_HostAPI, player_motion) == offsetof(BLSE_HostAPI, camera_shift) + sizeof(void*) &&
               offsetof(BLSE_HostAPI, hud_text_arc) == offsetof(BLSE_HostAPI, player_motion) + sizeof(void*) &&
               offsetof(BLSE_HostAPI, player_trait) == offsetof(BLSE_HostAPI, hud_text_arc) + sizeof(void*) && // 0.8.3
-          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, player_trait) + sizeof(void*));
+              offsetof(BLSE_HostAPI, discipline_list) == offsetof(BLSE_HostAPI, player_trait) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, hide_discipline_list) == offsetof(BLSE_HostAPI, discipline_list) + sizeof(void*) &&
+              offsetof(BLSE_HostAPI, camera_turn) == offsetof(BLSE_HostAPI, hide_discipline_list) + sizeof(void*) &&
+          sizeof(BLSE_HostAPI) == offsetof(BLSE_HostAPI, camera_turn) + sizeof(void*));
     CHECK(BLSE_GRADIENT_NONE == static_cast<int>(HudGradient::none) && BLSE_GRADIENT_HORIZONTAL == static_cast<int>(HudGradient::horizontal) &&
           BLSE_GRADIENT_VERTICAL == static_cast<int>(HudGradient::vertical));
 }
@@ -4711,7 +4714,7 @@ static void test_files_b0535() {
     CHECK(read_game_file_start("cfg/config.cfg", nullptr, -1, total) == -1);
     CHECK(read_game_file("cfg/config.cfg", text, 100) && text == "bind \"w\" \"+forward\"\n");
     CHECK(find_game_files("vdata/items/*.txt", names) && names.size() == 3 && fakefs::find_closed == 1); // the same name twice once
-    // "*.*" is every name, as in Windows (also without an extension), never a control character.
+    // Audit 5: "*.*" is every name, as in Windows (also without an extension), never a control character.
     CHECK(find_game_files("vdata/items/*.*", names) && names.size() == 5 && names.back() == "readme");
     CHECK(find_game_files("vdata/items/README.*", names) && names.size() == 1 && find_game_files("vdata/items/item_g_ring_gold.*", names) &&
           names.size() == 1 && names[0] == "item_g_ring_gold.txt");
@@ -5089,7 +5092,7 @@ static void test_hooks_and_gameplay() {
     CHECK(late.install(f, add_one_code, 6, reinterpret_cast<void*>(&blse_doubles)) == HookResult::conflict && late.conflict() == "hook_plugin");
     CHECK(wrong_bytes(f4) == BLSE_HOOK_BYTES_DIFFER && reinterpret_cast<HookedFn>(f4)(1) == 2);
     CHECK(hook_function(f4) == BLSE_HOOK_OK && reinterpret_cast<HookedFn>(f4)(1) == 4);
-    // f4's code comes back unpatched (its DLL loaded again at the same address after an
+    // prerelease-a: f4's code comes back unpatched (its DLL loaded again at the same address after an
     // engine restart): hooking it again installs the hook anew instead of answering with the stale one.
     std::memcpy(f4, add_one_code, sizeof(add_one_code));
     CHECK(reinterpret_cast<HookedFn>(f4)(1) == 2 && hook_function(f4) == BLSE_HOOK_OK && reinterpret_cast<HookedFn>(f4)(1) == 4);
@@ -5106,7 +5109,7 @@ static void test_hooks_and_gameplay() {
     CHECK(unhook(f4) == 1 && reinterpret_cast<HookedFn>(f4)(1) == 2 && unhook(f4) == 0);
     CHECK(unhook(g + 4) == 1 && reinterpret_cast<HookedFn>(g)(1) == 2);
     CHECK(unhook(&table[0]) == 1 && table[0] == f2);
-    // a pointer hook another hook was put over (BLSE chains its game-event slots) is not
+    // prerelease-a: a pointer hook another hook was put over (BLSE chains its game-event slots) is not
     // written back: that would remove the hook on top too. Only its record goes.
     CHECK(hook_pointer(&table[0]) == BLSE_HOOK_OK);
     table[0] = f4;
@@ -5149,7 +5152,7 @@ static void test_hooks_and_gameplay() {
     type = 2; std::memcpy(v.bytes, &bad, sizeof(bad)); std::memcpy(v.bytes + 16, &type, 4);
     CHECK(variant_text(v).empty()); // unreadable string: contained
 }
-// ---------------------------------------------------------------- Drawing for plugins (b0.5.49)
+// ---------------------------------------------------------------- Drawing for plugins (b0.5.49, C31)
 struct GrowingDraws { int calls = 0; };
 static void growing_draw(void* user, const DrawFrame&) {
     auto& s = *static_cast<GrowingDraws*>(user);
@@ -5258,8 +5261,8 @@ void test_d3d9_state_blocks() {
 }
 
 static void test_draw_callbacks() {
-    SECTION("draw and device callbacks");
-    // the frame plugins get is ABI too (32-bit layout; struct_size lets it grow at the end).
+    SECTION("draw and device callbacks (C31)");
+    // audit2: the frame plugins get is ABI too (32-bit layout; struct_size lets it grow at the end).
     CHECK(offsetof(BLSE_DrawFrame, when) == 4 && offsetof(BLSE_DrawFrame, width) == 8 && offsetof(BLSE_DrawFrame, height) == 12 &&
           offsetof(BLSE_DrawFrame, flags) == 16 && offsetof(BLSE_DrawFrame, overlay_alpha) == 20 && offsetof(BLSE_DrawFrame, device) == 24 &&
           offsetof(BLSE_DrawFrame, frame) == 28 && sizeof(BLSE_DrawFrame) == 32);
@@ -5283,9 +5286,9 @@ static void test_draw_callbacks() {
     CHECK(devices.calls == 3);
     draw_remove_owner(9876);
     CHECK(draw_callback_count() == draws_before && device_callback_count() == devices_before);
-    // the plugin also sets a button sound and model animations.
+    // audit2: the plugin also sets a button sound (C33) and model animations (C32).
     const std::size_t sounds_before = button_sounds().size(), anims_before = model_anim_registrations().size();
-    const std::size_t items_before = item_class_registrations().size(); // and a new item class
+    const std::size_t items_before = item_class_registrations().size(); // audit3: and a new item class
     {
         PluginManager pm(bus, count_log, {"b0.5.49", nullptr});
         // A plugin that adds callbacks and declines: they go with it.
@@ -5343,7 +5346,7 @@ static void test_draw_callbacks() {
                 void* null_vtable = nullptr;
                 CHECK(!device_plausible_for_tests(&null_vtable));
             }
-            // an engine restart checks the device watch again; the callbacks stay.
+            // audit2: an engine restart checks the device watch again; the callbacks stay.
             draw_callbacks_engine_restart();
             CHECK(!d3d9_device_lost() && draw_callback_count() == draws_before + 2 && device_callback_count() == devices_before + 1 &&
                   std::strcmp(d3d9_unavailable_reason(), "MaterialSystem.dll is not loaded") == 0);
@@ -5359,7 +5362,7 @@ static void test_draw_callbacks() {
             f.when = draw_before_overlay; run_draw_callbacks(f);
             CHECK(pm.crashed_count() == crashed + 1 && draw_callback_count() == draws_before && device_callback_count() == devices_before);
             CHECK(button_sounds().size() == sounds_before && model_anim_registrations().size() == anims_before);
-            // its item class stays (a save may hold its items; no plugin code runs for it).
+            // audit3: its item class stays (a save may hold its items; no plugin code runs for it).
             CHECK(item_class_registrations().size() == items_before + 1 && item_class_template("item_w_draw_test_blade") == "item_w_katana");
             set_mode(0);
             run_draw_callbacks(f);
@@ -5371,7 +5374,7 @@ static void test_draw_callbacks() {
     }
     CHECK(draw_callback_count() == draws_before && device_callback_count() == devices_before &&
           item_class_registrations().size() == items_before); // the manager's end drops a disabled plugin's classes
-    // a manager destroyed with the plugin still enabled drops all three as well.
+    // audit2: a manager destroyed with the plugin still enabled drops all three as well.
     {
         PluginManager pm(bus, count_log, {"b0.5.49", nullptr});
         CHECK(pm.load(d + L"draw_plugin.dll") == LoadResult::loaded);
@@ -5418,9 +5421,9 @@ static void test_tasks_and_targets() {
         const std::size_t clan_rules_before = chargen_rule_count(), clan_filters_before = chargen_filter_count();
         CHECK(pm.load(dir_of_exe() + L"task_reject_plugin.dll") == LoadResult::rejected);
         CHECK(pm.queued_tasks() == 0);
-        // its clan rule and filter went with it (the filter's record was freed).
+        // Audit b0.5.49 (appearance): its clan rule and filter went with it (the filter's record was freed).
         CHECK(chargen_rule_count() == clan_rules_before && chargen_filter_count() == clan_filters_before);
-        CHECK(button_sounds().empty()); // its button sound went too
+        CHECK(button_sounds().empty()); // C33: its button sound went too
         pm.run_tasks();
         CHECK(task_events.size() == 3);
     }
@@ -5670,7 +5673,7 @@ static void test_input() {
         const auto list = split_class_list(" prop_doorknob, prop_padlock ,,item_container_lock ");
         CHECK(list.size() == 3 && list[0] == "prop_doorknob" && list[1] == "prop_padlock" && list[2] == "item_container_lock");
         CHECK(split_class_list("").empty() && split_class_list(nullptr).empty() && split_class_list(" , ").empty());
-        // 'use' only when PlayerUse ended it with Use pressed (its per-frame CanAttempt check also ends
+        // audit 7: 'use' only when PlayerUse ended it with Use pressed (its per-frame CanAttempt check also ends
         // attempts: the lockpicks gone, the lock unlocked by a map input); skill_result's word always wins.
         CHECK(std::string(skill_end_reason(nullptr, true, true)) == "use");
         CHECK(std::string(skill_end_reason(nullptr, true, false)) == "game");
@@ -5761,6 +5764,21 @@ static void test_input() {
                   rounds.struct_size == sizeof(rounds) && !read_weapon_ammo(nullptr, rounds) && !read_weapon_ammo("", rounds));
             int lv = 5;
             CHECK(!read_selected_discipline(n, sizeof(n), lv) && n[0] == 0 && lv == 0);
+            // Available Disciplines list (slot1 / category 0) and camera_turn
+            CHECK(!discipline_list_paint_skipped(false, false, 0) && !discipline_list_paint_skipped(true, false, 0) &&
+                  discipline_list_paint_skipped(false, true, 0) && discipline_list_paint_skipped(true, true, 0) &&
+                  discipline_list_paint_skipped(true, false, 1) && !discipline_list_paint_skipped(false, true, 1) &&
+                  !discipline_list_paint_skipped(true, true, 7));
+            BLSE_DisciplineList dl = {};
+            dl.struct_size = sizeof(dl);
+            CHECK(!read_discipline_list(dl) && dl.highlighted == -1 && dl.count == 0 && dl.struct_size == sizeof(dl));
+            CHECK(!set_discipline_list_hidden(42, true) && !discipline_list_hidden());
+            float ang[3] = {80.0f, 170.0f, 0.0f};
+            apply_view_turn(ang, 25.0f, 20.0f);
+            CHECK(ang[0] == 89.0f && std::fabs(ang[1] - (-165.0f)) < 0.01f && ang[2] == 0.0f);
+            apply_view_turn(ang, -30.0f, -200.0f);
+            CHECK(ang[0] == -89.0f && std::fabs(ang[1] - 165.0f) < 0.01f);
+            CHECK(!camera_turn(1.0f, 0.0f)); // no level running
         }
         // 0.8: the dialogue box: reply kinds as the game picks its fonts, the skill dots, UTF-8 texts.
         {
@@ -5827,7 +5845,7 @@ static void test_input() {
             menu_backdrop_remove_owner(91);
             CHECK(loading_progress() == -1); // no engine
         }
-        // an engine start drops the requests and sets host_timescale back (an engine that is not
+        // audit 7 #3: an engine start drops the requests and sets host_timescale back (an engine that is not
         // loaded again keeps it); a restore that could not be written is tried again at the next chance.
         {
             static FakeConVar timescale;
@@ -5888,7 +5906,7 @@ static void test_input() {
     MessageBus bus;
     CHECK(!install_input(nullptr, bus, GetCurrentThreadId(), capture).installed); CHECK(!input_pending() && !input_available());
     CHECK(!install_input("other-build", bus, GetCurrentThreadId(), capture).installed);
-    // an engine restart that loaded engine.dll again drops every pointer
+    // fix-reload (audit5 finding 7): an engine restart that loaded engine.dll again drops every pointer
     // into the old copy before scripts run; one that kept it (Steam) changes nothing.
     {
         static volatile int down[key_count] = {};
@@ -6288,9 +6306,9 @@ static void test_dialog_content() {
     CHECK(!set_keyvalue(1, "targetname", "x") && !set_keyvalue(1, "bad key", "x")); // no level in tests
 }
 
-// the same reply or nodes registered again by one mod are kept once.
-static void test_dialog_content_again() {
-    SECTION("dialogue content registered again");
+// Audit (mod files area, b0.5.49): the same reply or nodes registered again by one mod are kept once.
+static void test_audit_modfiles_dialog_content() {
+    SECTION("audit: dialogue content registered again");
     DialogContent c;
     std::string error;
     const Owner a = 21, b = 22;
@@ -6393,7 +6411,7 @@ void test_animation() {
     }
     animation_remove_owner(python_owner);
     {
-        // the level clean-up (mods' plays, one entity's rules: animation's and the animation events') is
+        // audit5: the level clean-up (mods' plays, one entity's rules: animation's and C35's) is
         // subscribed at BLSE's start, before any plugin or script, once. The bus calls subscribers in
         // order, so a play or entity rule made in a mod's own level_init handler comes after it.
         MessageBus level_bus;
@@ -6418,18 +6436,18 @@ void test_animation() {
           offsetof(BLSE_HostAPI, set_chargen_clan_rule) == offsetof(BLSE_HostAPI, screen_size) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, add_chargen_clan_filter) == offsetof(BLSE_HostAPI, set_chargen_clan_rule) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, set_button_sound) == offsetof(BLSE_HostAPI, add_chargen_clan_filter) + sizeof(void*));
-    // b0.5.49: drawing with Direct3D 9 follows the menu sounds.
+    // b0.5.49 (C31): drawing with Direct3D 9 follows the menu sounds.
     CHECK(offsetof(BLSE_HostAPI, add_draw_callback) == offsetof(BLSE_HostAPI, play_ui_sound) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, remove_draw_callback) == offsetof(BLSE_HostAPI, add_draw_callback) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, d3d9_device) == offsetof(BLSE_HostAPI, remove_draw_callback) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, add_device_callback) == offsetof(BLSE_HostAPI, d3d9_device) + sizeof(void*));
-    // animations added to models follow the drawing functions.
+    // C32: animations added to models follow the drawing functions.
     CHECK(offsetof(BLSE_HostAPI, add_model_animations) == offsetof(BLSE_HostAPI, add_device_callback) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, model_animations) == offsetof(BLSE_HostAPI, add_model_animations) + sizeof(void*));
     // New item classes follow the model animations.
     CHECK(offsetof(BLSE_HostAPI, add_item_class) == offsetof(BLSE_HostAPI, model_animations) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, item_classes) == offsetof(BLSE_HostAPI, add_item_class) + sizeof(void*));
-    // player outfits follow the item classes, in this order, at the end.
+    // C34: player outfits follow the item classes, in this order, at the end.
     CHECK(offsetof(BLSE_HostAPI, add_outfit) == offsetof(BLSE_HostAPI, item_classes) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, wear_outfit) == offsetof(BLSE_HostAPI, add_outfit) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, worn_outfit) == offsetof(BLSE_HostAPI, wear_outfit) + sizeof(void*) &&
@@ -6438,18 +6456,18 @@ void test_animation() {
           offsetof(BLSE_HostAPI, player_model) == offsetof(BLSE_HostAPI, set_player_model) + sizeof(void*));
     // 0.6.3: how the build was recognized, after the outfits.
     CHECK(offsetof(BLSE_HostAPI, build_edited) == offsetof(BLSE_HostAPI, player_model) + sizeof(void*));
-    // more animation choices and model animation events, after build_edited, at the end.
+    // C18b/C35: more animation choices and model animation events, after build_edited, at the end.
     CHECK(offsetof(BLSE_HostAPI, add_animation_filter_ex) == offsetof(BLSE_HostAPI, build_edited) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, set_anim_event_rule) == offsetof(BLSE_HostAPI, add_animation_filter_ex) + sizeof(void*) &&
           offsetof(BLSE_HostAPI, add_anim_event_filter) == offsetof(BLSE_HostAPI, set_anim_event_rule) + sizeof(void*));
-    // (the scene functions follow; test_scenes checks them and the structure's end)
+    // (phase 2a: the scene functions follow; test_scenes checks them and the structure's end)
     CHECK(sizeof(BLSE_AnimEvent) == 84 && offsetof(BLSE_AnimEvent, options) == 20 && offsetof(BLSE_AnimEvent, layer) == 16);
     CHECK(BLSE_ANIM_PICK_ACTIVITY == (1u << pick_activity) && BLSE_ANIM_PICK_GESTURE == (1u << pick_gesture) &&
           BLSE_ANIM_PICK_MELEE == (1u << pick_melee) && BLSE_ANIM_PICK_KNOCKBACK == (1u << pick_knockback) &&
           BLSE_ANIM_PICK_PLAYER == (1u << pick_player) && BLSE_ANIM_PICK_ALL == pick_all);
     CHECK(std::strcmp(BLSE_MSG_ANIM_EVENT, "blse.anim_event") == 0);
     {
-        // the player is matched only by its classname, name or handle; "*" and "model:" are NPCs'.
+        // C18b: the player is matched only by its classname, name or handle; "*" and "model:" are NPCs'.
         std::vector<AnimationRule> r(3);
         r[0].who = "*"; r[0].activity = 1;
         r[1].who = "model:character/pc/"; r[1].activity = 1;
@@ -6470,7 +6488,7 @@ void test_animation() {
         CHECK(std::strcmp(animation_pick_name(pick_melee), "melee") == 0 && std::strcmp(animation_pick_name(pick_player), "player") == 0 &&
               *animation_pick_name(pick_kinds) == 0 && *animation_pick_name(-1) == 0);
 
-        // the first-person kind. Kinds 0-4 keep their numbers; 0x1f (kinds 0-4) excludes it.
+        // C36: the first-person kind. Kinds 0-4 keep their numbers; the old ALL (0x1f) excludes it.
         CHECK(pick_viewmodel == 5 && pick_kinds == 6 && BLSE_ANIM_PICK_VIEWMODEL == (1u << pick_viewmodel) && BLSE_ANIM_PICK_VIEWMODEL == 0x20u &&
               BLSE_ANIM_PICK_ALL == 0x3fu && pick_before_viewmodel == 0x1fu && (0x1fu & BLSE_ANIM_PICK_VIEWMODEL) == 0 &&
               std::strcmp(animation_pick_name(pick_viewmodel), "viewmodel") == 0);
@@ -6515,7 +6533,7 @@ void test_animation() {
             old.push_back(vr[6]);
             CHECK(match_viewmodel_rule(old, 0, 188, 188, "item_w_colt_anaconda", vpistol) == nullptr &&
                   match_viewmodel_rule(old, 1, 188, 188, "viewmodel", hands_mdl) == nullptr);
-            // Kinds 0-4 keep reading "viewmodel" and "hands" as a classname or name, as before 0.7.
+            // Kinds 0-4 keep reading "viewmodel" and "hands" as a classname or name, as before C36.
             std::vector<AnimationRule> npc(3);
             npc[0].who = "viewmodel"; npc[1].who = "hands"; npc[2].who = "viewmodel:x";
             for (auto& r : npc) r.activity = 1;
@@ -6582,7 +6600,7 @@ void test_animation() {
         const CallSite bad = {"test", 0x2000, vcall_full, sizeof(vcall_full), 5, 6};
         CHECK(compare_call_site(vcall_full, at, bad, detour) == SiteState::differs && compare_call_site(nullptr, at, vs, detour) == SiteState::differs);
 
-        // event actions.
+        // C35: event actions.
         AnimEventAction a;
         CHECK(parse_anim_event_action("block", a) && a.block && parse_anim_event_action("  BLOCK", a) && a.block);
         CHECK(parse_anim_event_action("2051", a) && !a.block && a.event == 2051 && !a.set_options);
@@ -6633,7 +6651,7 @@ void test_animation() {
         chargen_remove_owner(7);
     }
     {
-        // the sheet keeps its creating mode after Cancel, so no
+        // Audit b0.5.49 (appearance/chargen): the sheet keeps its creating mode after Cancel, so no
         // creation starts in a game loaded from a save; a fresh map start (New Game, the menu, `map`)
         // allows it again, a level change keeps what the game was.
         CHECK(chargen_game_from_save(false, true, false) && chargen_game_from_save(true, false, true) &&
@@ -6650,7 +6668,7 @@ void test_animation() {
     CHECK(std::strcmp(BLSE_MSG_ANIM_STARTED, "blse.anim_started") == 0 && std::strcmp(BLSE_MSG_ANIM_ENDED, "blse.anim_ended") == 0);
 }
 
-// menu sounds' rules (matching, conflicts, owners) and the plugin table; nothing is attached
+// C33: menu sounds' rules (matching, conflicts, owners) and the plugin table; nothing is attached
 // without the game.
 static void test_menu_sounds() {
     std::printf("[menu sounds: rules, conflicts, owners]\n");
@@ -6747,7 +6765,7 @@ static void test_menu_sounds() {
     // Without the game: no sound, no swaps.
     CHECK(!play_ui_sound("interface/mm_click_on.wav", 1.0f, 100, 0) && !ui_sound_uses_ambient());
 
-    // the Python functions (argument forms, the list, None removes, gone at an engine restart).
+    // audit2: the Python functions (argument forms, the list, None removes, gone at an engine restart).
     fake::reset();
     py::Api api = fake::api();
     MessageBus pybus;
@@ -6785,7 +6803,7 @@ static void test_menu_sounds() {
     CHECK(button_sounds().empty());
 }
 
-// a small synthetic version 2531 studio file: 3 bones, 2 own sequences, `includes` include
+// C32: a small synthetic version 2531 studio file: 3 bones, 2 own sequences, `includes` include
 // entries (each with its bone table), strings at the end.
 namespace {
 void put_i32(std::vector<unsigned char>& f, std::size_t o, int v) { std::memcpy(&f[o], &v, 4); }
@@ -6838,7 +6856,7 @@ std::vector<unsigned char> synthetic_model(int includes) {
 std::string* model_anims_sink = nullptr;
 }
 
-// New item classes from mods: the pure parts and the registry.
+// New item classes from mods (docs/content/new-items.md): the pure parts and the registry.
 void test_item_classes() {
     std::string n;
     CHECK(valid_item_class_name("item_w_MyMod_Sword", n) && n == "item_w_mymod_sword");
@@ -6870,7 +6888,7 @@ void test_item_classes() {
           lines[1].classname == "item_g_mymod_pack" && lines[1].template_class == "item_g_bloodpack");
     CHECK(errors.size() == 4 && errors[0].find("line 5:") == 0 && errors[1].find("line 6:") == 0 && errors[2].find("line 7:") == 0 &&
           errors[3].find("line 8:") == 0);
-    // a template registered after the class that names it (resolved at init): followed to the
+    // audit3: a template registered after the class that names it (resolved at init): followed to the
     // game's class, also over several steps; a loop ends on a registered name.
     {
         std::vector<ItemClassRegistration> regs(4);
@@ -7057,7 +7075,7 @@ void test_model_anims() {
     CHECK(BLSE_ANIMS_REPLACE == model_anims_replace);
     std::size_t seen = 1, files_read = 1;
     model_anims_counts(seen, files_read);
-    CHECK(seen == 0 && files_read == 0); // no model load without the game
+    CHECK(seen == 0 && files_read == 0); // audit2 (blse_debug): no model load without the game
     CHECK(menu_sound_copy_count() == 0);
 
     // After a load: sequence numbers past a model's end.
@@ -7120,7 +7138,7 @@ void test_outfits() {
     CHECK(match_clan_model(clans, "character/pc/female/brujah/armor3/brujah_female_armor_3.mdl", male) == 0 && !male);
     CHECK(match_clan_model(clans, "models/character/pc/male/nosferatu/armor5/nos.mdl", male) == 1 && male);
     CHECK(match_clan_model(clans, "models/character/npc/other.mdl", male) == -1 && match_clan_model(clans, "", male) == -1);
-    // the player's own clan first when several clans list the model
+    // the player's own clan first when several clans list the model (audit4 finding 5)
     std::vector<ClanModels> shared(3);
     shared[0].clan = "NPC_Brujah";
     shared[0].male[0] = "models/character/pc/male/brujah/armor0/brujah_male_armor_0.mdl";
@@ -7134,7 +7152,7 @@ void test_outfits() {
     CHECK(match_clan_model_for(shared, "models/character/pc/male/brujah/armor0/brujah_male_armor_0.mdl", "Player_Gangrel", male) == 0); // ChangeClan: not the player's clan yet
     CHECK(match_clan_model_for(shared, "models/character/pc/female/gangrel/armor1/gangrel_female_armor_1.mdl", "Player_Gangrel", male) == 2 && !male);
     CHECK(match_clan_model_for(shared, "models/character/npc/other.mdl", "Player_Brujah", male) == -1 && match_clan_model_for(shared, "", "Player_Brujah", male) == -1);
-    // the model a save names
+    // the model a save names (audit4 finding 2)
     std::string armor[6];
     CHECK(clan_model_for_save(armor, "") == "" && clan_model_for_save(armor, "models/x.mdl") == "");
     armor[0] = "models/character/pc/male/brujah/armor0/brujah_male_armor_0.mdl";
@@ -7194,7 +7212,7 @@ void test_outfits() {
     CHECK(wear_outfit("nothing", &why) == 0);
 }
 
-// ---------------------------------------------------------------- 3D scenes
+// ---------------------------------------------------------------- 3D scenes (phase 2a)
 namespace scenefs {
 struct File { const char* name; const char* text; std::size_t at; };
 File files[] = {{"models/weapons/lockpicks/world/w_lockpicks.mdl", "IDST\x2c", 0}, {"models/props/not_a_model.mdl", "XXXXXXXX", 0}};
@@ -7263,7 +7281,7 @@ void test_scenes() {
     CHECK(std::fabs(radius - std::sqrt(100.0f + 4.0f + 4.0f)) < 1e-3f);
     CHECK(camera[0] > 10.0f + radius && std::fabs(camera[1]) < 1e-5f && std::fabs(camera[2] - 2.0f) < 1e-5f);
     CHECK(angles[0] == 0 && angles[1] == 180 && angles[2] == 0);
-    // a wide rectangle (3:1) has a third of the vertical view; the sphere must still fit it.
+    // audit5: a wide rectangle (3:1) has a third of the vertical view; the sphere must still fit it.
     const float square_distance = camera[0]; // the centre is at x 0
     frame_bounds(mins, maxs, 40.0f, 3.0f, camera, angles, radius);
     const float wide_distance = camera[0];
@@ -7274,7 +7292,7 @@ void test_scenes() {
     CHECK(std::fabs(camera[0] - square_distance) < 1e-3f);
     frame_bounds(mins, maxs, 40.0f, std::numeric_limits<float>::quiet_NaN(), camera, angles, radius);
     CHECK(std::fabs(camera[0] - square_distance) < 1e-3f);
-    // studio header tables must lie inside the model (cabbie.mdl: includes 0 at 0x320c, length 764292;
+    // audit5: studio header tables must lie inside the model (cabbie.mdl: includes 0 at 0x320c, length 764292;
     // blood_dollasp.mdl: 1 include of 0x74 bytes at 0x4148).
     CHECK(studio_table_fits(0, 0x320C, 0x74, 764292) && studio_table_fits(1, 0x4148, 0x74, 627052) && studio_table_fits(0, 0, 16, 0));
     CHECK(studio_table_fits(2, 100, 16, 132) && !studio_table_fits(2, 100, 16, 131));         // ends exactly at the end / one past
@@ -7282,7 +7300,7 @@ void test_scenes() {
     CHECK(!studio_table_fits(-1, 100, 16, 1000) && !studio_table_fits(1, 0, 16, 1000) && !studio_table_fits(1, 1000, 16, 1000) &&
           !studio_table_fits(1, -5, 16, 1000));
     CHECK(!studio_table_fits(255, 0x7FFFFF00, 0x74, 0x7FFFFFFF));                              // no overflow
-    // the automatic camera uses each model's box turned with the model (Source's AngleMatrix).
+    // audit5: the automatic camera uses each model's box turned with the model (Source's AngleMatrix).
     {
         const float box_min[3] = {0, -1, -2}, box_max[3] = {10, 1, 2}, origin[3] = {100, 0, 0};
         float out_min[3] = {}, out_max[3] = {};
@@ -7394,14 +7412,14 @@ void test_scenes() {
     CHECK(store.set_projection(a, "lp", 0.5f, 0, 1, 10) == SceneResult::invalid && store.set_projection(a, "lp", 40, -1, 1, 10) == SceneResult::invalid &&
           store.set_projection(a, "lp", 40, 0, 10, 10) == SceneResult::invalid && store.set_projection(a, "lp", 200, 0, 1, 10) == SceneResult::invalid);
     CHECK(store.set_projection(a, "lp", 40, 32, 1, 100) == SceneResult::ok && s->ortho == 32);
-    // the checks the Python side runs before scene_set / scene_camera change anything.
+    // audit5: the checks the Python side runs before scene_set / scene_camera change anything.
     CHECK(valid_scene_projection(40, 0, 1, 4096) && valid_scene_projection(1, 0, 0.01f, 0.02f) && valid_scene_projection(170, 1e5f, 1, 2e5f));
     CHECK(!valid_scene_projection(0.5f, 0, 1, 10) && !valid_scene_projection(171, 0, 1, 10) && !valid_scene_projection(40, -1, 1, 10) &&
           !valid_scene_projection(40, 0, 0.001f, 10) && !valid_scene_projection(40, 0, 10, 10) && !valid_scene_projection(40, 0, 1, 3e5f) &&
           !valid_scene_projection(std::numeric_limits<float>::quiet_NaN(), 0, 1, 10));
     CHECK(valid_scene_vector(at) && !valid_scene_vector(far_away) && !valid_scene_vector(not_finite) && !valid_scene_vector(nullptr));
     CHECK(store.set_light(a, "lp", 4, at, 0xFFFFFFFFu, 0, 1) == SceneResult::invalid && !s->lights_set);
-    // a refused light (bad range, intensity or position) keeps the automatic light.
+    // audit5: a refused light (bad range, intensity or position) keeps the automatic light.
     CHECK(store.set_light(a, "lp", 0, at, 0xFFFFFFFFu, 0, 17) == SceneResult::invalid && !s->lights_set);
     CHECK(store.set_light(a, "lp", 0, far_away, 0xFFFFFFFFu, 0, 1) == SceneResult::invalid && !s->lights_set);
     CHECK(store.set_light(a, "lp", 0, at, 0xFFFFFFFFu, -5, 1) == SceneResult::invalid && !s->lights_set);
@@ -7433,7 +7451,7 @@ void test_scenes() {
     CHECK(hud.set_scene(a, "lp", 0.25f, 0.2f, 0.5f, 0.6f) == HudSet::ok && hud.find(a, "lp")->kind == HudKind::scene); // a box can become a scene
     CHECK(store.add(a, "lp") && store.remove(a, "lp") && !store.remove(a, "lp"));
 
-    SECTION("scenes: the engine's model table");
+    SECTION("scenes: the engine's model table (audit5 #11)");
     {
         SceneModelBudget budget;
         // Names the engine has already never take a slot: always allowed, never counted as added.
@@ -7766,7 +7784,7 @@ void test_scenes() {
         CHECK(BLSE_FX_FRAME_NONE == frame_none && BLSE_FX_FRAME_FULL == frame_full && BLSE_FX_FRAME_DELAY == frame_delay);
         CHECK(!screen_overlay_remove(1, "o") && screen_overlay_ids(1).empty());
         fx_remove_owner(1);
-        fx_engine_restart(); // forgets the material system and every overlay's material (no game: nothing to touch)
+        fx_engine_restart(); // audit6 #2: forgets the material system and every overlay's material (no game: nothing to touch)
         CHECK(!screen_overlays_available() && screen_overlay_ids(1).empty());
     }
     {
@@ -7801,7 +7819,7 @@ void test_scenes() {
         CHECK(!code_or_recorded_hook(hooked, expected, nullptr, sizeof(hooked)));
         CHECK(patch_registry().release(other.address, other.owner));
         CHECK(!code_or_recorded_hook(nullptr, expected, nullptr, 4) && !code_or_recorded_hook(hooked, expected, nullptr, 300));
-        // a record whose address is in no loaded module (its DLL was unloaded; another one may
+        // audit6 #3: a record whose address is in no loaded module (its DLL was unloaded; another one may
         // be loaded there) is not trusted.
         std::vector<unsigned char> heap(hooked, hooked + sizeof(hooked));
         Patch stale = hook;
@@ -7816,7 +7834,7 @@ void test_scenes() {
 }
 
 static void test_split_gates() {
-    SECTION("split gates: world_level_running, entity fence and wrong-process refusals (0.7.2)");
+    SECTION("split gates: world_level_running, entity fence and wrong-process refusals (0.7.2 P1)");
     // Role 0 (single player): world_level_running() matches level_running() in every state.
     split_set_role_for_tests(split_none, false);
     set_client_level_running(false);
@@ -7927,7 +7945,7 @@ static void test_split_gates() {
 }
 
 static void test_split_bridge() {
-    SECTION("split bridge core: codec, dedupe, owners, mirrored scope and bus (0.7.2)");
+    SECTION("split bridge core: codec, dedupe, owners, mirrored scope and bus (0.7.2 P2)");
     // Binary codec round trip of every type.
     {
         LinkWriter w;
@@ -8086,7 +8104,7 @@ static void test_split_bridge() {
         fake::reset();
     }
     CHECK(std::strcmp(BLSE_MSG_SPLIT_LINK, "blse.split_link") == 0);
-    // link poll transitions handle drop without draining stale incoming, and fast 1->0->1 reconnects.
+    // R2: link poll transitions handle drop without draining stale incoming, and fast 1->0->1 reconnects.
     {
         bool last_linked = false;
         std::uint64_t last_gen = 0;
@@ -8112,7 +8130,7 @@ static void test_split_bridge() {
 }
 
 static void test_split_appearance() {
-    SECTION("split appearance and player scale bridge (0.7.2)");
+    SECTION("split appearance and player scale bridge (0.7.2 P3)");
     // encode_look / decode_look round trip.
     {
         LinkLook in;
@@ -8238,7 +8256,7 @@ static void test_split_appearance() {
 }
 
 static void test_split_fx() {
-    SECTION("split particle effects and screen overlays bridge (0.7.2)");
+    SECTION("split particle effects and screen overlays bridge (0.7.2 P4)");
     // FxLinkMessage codec for all 5 ops.
     {
         FxLinkMessage in;
@@ -8418,7 +8436,7 @@ static void test_split_fx() {
         CHECK(sent.size() == 1 && sent[0].first == "fx_screen");
         FxLinkMessage decoded;
         CHECK(decode_fx_link(sent[0].second.data(), sent[0].second.size(), decoded) && decoded.op == fx_op_start && decoded.place.screen == FxScreen::border);
-        // fx_list and fx_state include window-started screen effects, and fx_set_options updates state.
+        // R6: fx_list and fx_state include window-started screen effects, and fx_set_options updates state.
         const auto listed = fx_list(python_owner);
         CHECK(listed.size() == 1 && listed[0] == "s_loc");
         FxStateInfo sinfo;
@@ -8435,7 +8453,7 @@ static void test_split_fx() {
         CHECK(sent.size() == 4 && sent[3].first == "fx_screen");
         CHECK(decode_fx_link(sent[3].second.data(), sent[3].second.size(), decoded) && decoded.op == fx_op_stop && decoded.now);
         CHECK(!fx_state(python_owner, "s_loc", sinfo));
-        // snapshot drop keeps window_screen_fx (screen effects survive level changes), while link_down clears it.
+        // R6: snapshot drop keeps window_screen_fx (screen effects survive level changes), while link_down clears it.
         CHECK(fx_start(python_owner, "s_keep", "fire", sc, o) == FxResult::ok);
         split_bridge_run_drop_for_tests();
         CHECK(fx_state(python_owner, "s_keep", sinfo));
@@ -8455,7 +8473,7 @@ static void test_split_fx() {
 }
 
 static void test_split_camera_sound_speed_hud() {
-    SECTION("split camera, sound, game speed and HUD hide bridge (0.7.2)");
+    SECTION("split camera, sound, game speed and HUD hide bridge (0.7.2 P5)");
     // CameraLinkMessage codec for all 4 ops.
     {
         CameraLinkMessage in;
@@ -8605,7 +8623,7 @@ static void test_split_camera_sound_speed_hud() {
         CHECK(!dedupe.drop(k, 14.5, true));  // 2.3 s later: plays again
     }
 
-    // combined_time_scale and time_scale_is_active (including speedups > 1.0).
+    // combined_time_scale and time_scale_is_active (including R4 speedups > 1.0).
     {
         CHECK(combined_time_scale(1.0f, 1.0f) == 1.0f);
         CHECK(combined_time_scale(0.5f, 1.0f) == 0.5f);
@@ -8621,7 +8639,7 @@ static void test_split_camera_sound_speed_hud() {
         CHECK(time_scale_is_active(false, 2.0f));
     }
 
-    // world process allows set_player_fov via sound_thread when init_camera never ran.
+    // R3: world process allows set_player_fov via sound_thread when init_camera never ran.
     {
         CHECK(!camera_thread_allows_fov(split_none, 0, 100, 100));
         CHECK(camera_thread_allows_fov(split_none, 100, 100, 100));
@@ -8676,7 +8694,7 @@ static void test_split_camera_sound_speed_hud() {
         split_set_role_for_tests(split_none, false);
     }
 
-    // HudHides effective state with remote flag, and the window level-end clears remote_hidden.
+    // HudHides effective state with remote flag, and R10 window level-end clears remote_hidden.
     {
         HudHides h;
         CHECK(!game_hud_effective_hidden(h, false));
@@ -8769,7 +8787,7 @@ static void test_split_camera_sound_speed_hud() {
 }
 
 static void test_split_events_and_commands() {
-    SECTION("split window events, key mirror and console command bridge (0.7.2)");
+    SECTION("split window events, key mirror and console command bridge (0.7.2 P6)");
     // Interest computation: external subscribers only, internal ignored, mouse_move excluded.
     {
         MessageBus bus;
@@ -8909,7 +8927,7 @@ static void test_split_events_and_commands() {
         CHECK(!reg.run("no_such_cmd", "", &captured));
     }
 
-    // key_state in world requests on-demand key mirroring even with zero window-event subscriptions.
+    // R7: key_state in world requests on-demand key mirroring even with zero window-event subscriptions.
     {
         static std::vector<std::pair<std::string, std::string>> sent;
         sent.clear();
@@ -8956,7 +8974,7 @@ static void test_split_events_and_commands() {
         split_set_role_for_tests(split_none, false);
     }
 
-    // large world console output is chunked on newline boundaries below LinkWriter's 64 KB string limit.
+    // R9: large world console output is chunked on newline boundaries below LinkWriter's 64 KB string limit.
     {
         CHECK(split_chunk_world_output("").empty());
         const auto one = split_chunk_world_output("short\n", 100);
@@ -8978,7 +8996,7 @@ static void test_split_events_and_commands() {
 }
 
 static void test_split_chargen() {
-    SECTION("split character creation bridge (0.7.2)");
+    SECTION("split character creation bridge (0.7.2 P7)");
     // Codec for all ops 0..9.
     {
         for (std::uint8_t op = chargen_op_started; op <= chargen_op_finished; ++op) {
@@ -9062,7 +9080,7 @@ static void test_split_chargen() {
 }
 
 static void test_split_items() {
-    SECTION("split item changes and new item classes bridge (0.7.2)");
+    SECTION("split item changes and new item classes bridge (0.7.2 P8)");
     // ItemLinkMessage codec (set and reset).
     {
         ItemLinkMessage in{item_op_set, "python", "item_g_bloodpack", "price", "42"};
@@ -9133,7 +9151,7 @@ static void test_split_items() {
         split_set_role_for_tests(split_none, false);
     }
 
-    // snapshot_begin drop hooks on the main thread must not wipe reader-thread iclass entries;
+    // R1: snapshot_begin drop hooks on the main thread must not wipe reader-thread iclass entries;
     // index 0 clears in pipe order, and link-down still clears.
     {
         item_classes_ensure_split_for_tests();
@@ -9824,7 +9842,9 @@ static void test_073_ui_and_fx_helpers() {
           offsetof(BLSE_HudLiveState, progress_active) == 40 + BLSE_MAX_STATUS_EFFECTS * sizeof(BLSE_StatusEffect) + 4 + BLSE_MAX_ACTIVE_DISCS * sizeof(BLSE_ActiveDiscipline) &&
           offsetof(BLSE_HudLiveState, use_hl_type) == offsetof(BLSE_HudLiveState, progress_active) + 20 + 64 &&
           offsetof(BLSE_HudLiveState, third_person) == offsetof(BLSE_HudLiveState, use_hl_type) + 20 + 64 + 96 + 16 &&
-          sizeof(BLSE_HudLiveState) == offsetof(BLSE_HudLiveState, third_person) + 8); // 0.8.3
+          offsetof(BLSE_HudLiveState, tp_crosshair) == offsetof(BLSE_HudLiveState, third_person) + 8 &&
+          offsetof(BLSE_HudLiveState, player_history) == offsetof(BLSE_HudLiveState, tp_crosshair) + 20 &&
+          sizeof(BLSE_HudLiveState) == offsetof(BLSE_HudLiveState, player_history) + 4);
     CHECK(reveal_with_patience(0, 0) == 0 && reveal_with_patience(90, 900) == 90 && reveal_with_patience(20, 1000) == 20 &&
           reveal_with_patience(20, 1150) == 127 && reveal_with_patience(20, 1300) == 255 && reveal_with_patience(255, 0) == 255);
     CHECK(offsetof(BLSE_PlayerTrait, name) == 28 && sizeof(BLSE_PlayerTrait) == 92);
@@ -10522,7 +10542,7 @@ int main() {
     test_disciplines();
     test_dialog_control();
     test_dialog_content();
-    test_dialog_content_again();
+    test_audit_modfiles_dialog_content();
     test_thread_crash_log();
     test_crash_report();
     test_log();
@@ -10546,16 +10566,16 @@ int main() {
     GameVariant pooled = {};
     const int string_type = 2;
     std::memcpy(pooled.bytes + 16, &string_type, 4);
-    CHECK(replace_variant(pooled, "test.retained"));
+    CHECK(replace_variant(pooled, "audit.retained"));
     int inserted = 0;
     for (; inserted < 20001; ++inserted) {
-        const std::string text = "test.unique." + std::to_string(inserted);
+        const std::string text = "audit.unique." + std::to_string(inserted);
         if (!replace_variant(pooled, text.c_str())) break;
     }
     CHECK(inserted > 0 && inserted < 20000);
     const std::string before_refusal = variant_text(pooled);
-    CHECK(!replace_variant(pooled, "test.over-limit") && variant_text(pooled) == before_refusal);
-    CHECK(replace_variant(pooled, "test.retained") && variant_text(pooled) == "test.retained");
+    CHECK(!replace_variant(pooled, "audit.over-limit") && variant_text(pooled) == before_refusal);
+    CHECK(replace_variant(pooled, "audit.retained") && variant_text(pooled) == "audit.retained");
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

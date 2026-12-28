@@ -69,7 +69,7 @@ void* pointer_at(const void* p) {
 // lists the local player (GetRecipientCount slot 2, GetRecipientIndex slot 3; index 1 in single
 // player). Slot 10 EmitAmbientSound (a static channel, no filter) was accepted but never heard.
 constexpr int slot_emit_sound = 3;
-// slot 10 EmitAmbientSound(sample, volume, pitch, flags, sound_time) (ret 0x14): how the game's
+// C33: slot 10 EmitAmbientSound(sample, volume, pitch, flags, sound_time) (ret 0x14): how the game's
 // main menu (= the Esc menu) plays its sounds (client.dll 0x100666d0: pitch 100, flags | 0x2800, time
 // 0), also with no level loaded. The engine plays it on a static channel at the view entity
 // (S_StartStaticSound). BLSE's earlier try of slot 10 was with flags 0 and was never heard.
@@ -96,7 +96,7 @@ public:
 LocalPlayerFilter local_player;
 void* sound_iface = nullptr;
 void* emit_fn = nullptr;
-void* ambient_fn = nullptr; // play_ui_sound
+void* ambient_fn = nullptr; // C33: play_ui_sound
 DWORD sound_thread = 0;
 
 // Positional sounds as client.dll's emitters play them (its EmitSound calls with an origin): the
@@ -969,7 +969,7 @@ bool install_render_hook() {
     if (!camera_module) return false;
     auto* base = reinterpret_cast<unsigned char*>(camera_module);
     // Checked in the code, not by the module's address: an engine restart can load client.dll again
-    // at the same address, unpatched.
+    // at the same address, unpatched (prerelease-a).
     if (render_hook.original() && render_module == camera_module && jumps_to(base + rva_render, reinterpret_cast<void*>(&hook_render))) return true;
     unsigned char expected[5] = {0xA1};
     const std::uint32_t operand = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(base + rva_render_operand));
@@ -1296,6 +1296,36 @@ bool player_motion(PlayerMotion& out) {
         out.flags = *reinterpret_cast<const int*>(player + 0x2CC) & 3; // FL_ONGROUND, FL_DUCKING
         typedef double(__fastcall * FrameTimeFn)(void*, void*, int);
         out.frame_time = static_cast<float>(reinterpret_cast<FrameTimeFn>((*static_cast<void***>(engine))[41])(engine, nullptr, 0));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+void apply_view_turn(float (&angles)[3], float delta_yaw, float delta_pitch) {
+    angles[0] = std::clamp(angles[0] + delta_pitch, -89.0f, 89.0f);
+    float yaw = std::fmod(angles[1] + delta_yaw, 360.0f);
+    if (yaw > 180.0f) yaw -= 360.0f;
+    else if (yaw < -180.0f) yaw += 360.0f;
+    angles[1] = yaw;
+}
+
+bool camera_turn(float delta_yaw, float delta_pitch) {
+    if (split_role() == split_world || !camera_module || GetCurrentThreadId() != camera_thread || !level_running()) return false;
+    if (!finite_value(delta_yaw) || !finite_value(delta_pitch)) return false;
+    if (delta_yaw == 0.0f && delta_pitch == 0.0f) return true;
+    auto* base = reinterpret_cast<unsigned char*>(camera_module);
+    __try {
+        static const unsigned char get_flags[7] = {0x8B, 0x81, 0xCC, 0x02, 0x00, 0x00, 0xC3};
+        if (std::memcmp(base + 0xA2450, get_flags, sizeof(get_flags)) != 0) return false; // another client.dll
+        void* engine = *reinterpret_cast<void**>(base + 0x4A57D4);
+        if (!engine) return false;
+        void** vt = *static_cast<void***>(engine);
+        typedef void(__fastcall* GetAnglesFn)(void*, void*, float*);
+        typedef void(__fastcall* SetAnglesFn)(void*, void*, const float*);
+        float angles[3] = {0.0f, 0.0f, 0.0f};
+        reinterpret_cast<GetAnglesFn>(vt[49])(engine, nullptr, angles);
+        if (!finite_value(angles[0]) || !finite_value(angles[1])) return false;
+        apply_view_turn(angles, delta_yaw, delta_pitch);
+        reinterpret_cast<SetAnglesFn>(vt[50])(engine, nullptr, angles);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }

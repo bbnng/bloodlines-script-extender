@@ -13,8 +13,10 @@
 #include "dialog_hud.h"
 #include "subtitle_hud.h"
 #include "sign_hud.h"
+#include "camera_sound.h"
 #include "barter_hud.h"
 #include "screen_backdrop.h"
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -205,8 +207,23 @@ bool hide_crosshair_now = false;
 // client.dll's code is searched once per engine start, not again at every frame when it differs.
 bool tp_target_missing = false, sprite_crosshair_missing = false;
 void** sprite_crosshair_global = nullptr;
+float tp_target_pos[3] = {0.0f, 0.0f, 0.0f};
+DWORD tp_target_seen_at = 0;
+bool tp_target_active = false;
 
 int __fastcall hook_tp_target_draw(void* self, void* edx, void* pos, int flags) {
+    if (pos) {
+        __try {
+            const auto* p = static_cast<const float*>(pos);
+            if (std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2])) {
+                tp_target_pos[0] = p[0];
+                tp_target_pos[1] = p[1];
+                tp_target_pos[2] = p[2];
+                tp_target_seen_at = GetTickCount();
+                tp_target_active = true;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
     if (hide_crosshair_now) {
         if (tp_target_destroy) return tp_target_destroy();
         return 0;
@@ -378,17 +395,19 @@ int probe_hud_suppressed_raw(HMODULE client, std::uintptr_t client_end) {
 }
 
 bool crosshair_ready = false;
+void prepare_crosshair_hooks() {
+    if (crosshair_ready) return;
+    HMODULE client = crosshair_module ? crosshair_module : GetModuleHandleW(L"client.dll");
+    if (!client) return;
+    ensure_crosshair_hooks(client);
+    // in_place, not original(): that stays set when the hook is taken off for a new client.dll
+    crosshair_ready = (tp_hook_site != nullptr || tp_target_missing) &&
+                      (sprite_crosshair_hook.in_place() || sprite_crosshair_missing);
+}
+
 void set_crosshair_hidden(bool hidden) {
     hide_crosshair_now = hidden;
-    if (hidden && !crosshair_ready) {
-        HMODULE client = crosshair_module ? crosshair_module : GetModuleHandleW(L"client.dll");
-        if (client) {
-            ensure_crosshair_hooks(client);
-            // in_place, not original(): that stays set when the hook is taken off for a new client.dll
-            crosshair_ready = (tp_hook_site != nullptr || tp_target_missing) &&
-                              (sprite_crosshair_hook.in_place() || sprite_crosshair_missing);
-        }
-    }
+    if (hidden) prepare_crosshair_hooks();
 }
 
 // Selective suppression of bottom-center CHudUseIcon context icons (client.dll+0x05E8F0):
@@ -672,6 +691,8 @@ void on_hud_hide_drop() {
 
 void on_level_end(const char*, const void*, std::size_t, void*) {
     clear_part_panel_cache();
+    tp_target_active = false;
+    tp_target_seen_at = 0;
     if (!requests.active() && !applied && !remote_hidden) return;
     const bool was = requests.active();
     requests.clear();
@@ -701,6 +722,8 @@ void game_hud_engine_restart() {
     tp_target_destroy = nullptr;
     tp_target_missing = sprite_crosshair_missing = false;
     sprite_crosshair_global = nullptr;
+    tp_target_active = false;
+    tp_target_seen_at = 0;
     crosshair_ready = false;
     use_icon_module = nullptr;
     use_icon_ready = false;
@@ -794,6 +817,19 @@ void* game_hud_find_part_panel(int part_flag) {
     return nullptr;
 }
 
+bool game_hud_tp_target(float out_pos[3]) {
+    prepare_crosshair_hooks(); // the place is seen as the game draws its mark, also when nobody hides that
+    if (!tp_target_active || !out_pos) return false;
+    if (static_cast<DWORD>(GetTickCount() - tp_target_seen_at) > 100u) {
+        tp_target_active = false;
+        return false;
+    }
+    out_pos[0] = tp_target_pos[0];
+    out_pos[1] = tp_target_pos[1];
+    out_pos[2] = tp_target_pos[2];
+    return true;
+}
+
 void game_hud_tick() {
     if (split_role() == split_world) return;
     if (!applied || GetCurrentThreadId() != main_thread || !level_running()) return;
@@ -808,6 +844,7 @@ void game_hud_tick() {
 }
 
 void game_hud_remove_owner(Owner owner) {
+    discipline_list_remove_owner(owner);
     if (!requests.of(owner)) return;
     requests.remove_owner(owner);
     if (GetCurrentThreadId() == main_thread) {
@@ -890,6 +927,51 @@ py::Object* m_selected_discipline(py::Object*, py::Object* args) {
     return api->BuildValue("(si)", name, level);
 }
 
+// 0.8.6+: blse.discipline_list() -> dict or None
+py::Object* m_discipline_list(py::Object*, py::Object* args) {
+    if (!api->ArgParseTuple(args, ":discipline_list")) return nullptr;
+    BLSE_DisciplineList dl = {};
+    dl.struct_size = sizeof(dl);
+    bool ok = false;
+    try { ok = GetCurrentThreadId() == main_thread && read_discipline_list(dl); } catch (...) {}
+    if (!ok) return none();
+    py::Object* d = api->DictNew();
+    py::Object* entries = api->ListNew(0);
+    if (!d || !entries) { py::decref(d); py::decref(entries); return none(); }
+    for (int i = 0; i < dl.count; ++i) {
+        const auto& e = dl.entries[i];
+        py::Object* row = api->BuildValue("(siiii)", e.name, e.level, e.usable, e.selected, e.stat_id);
+        if (row) { api->ListAppend(entries, row); py::decref(row); }
+    }
+    set_item(d, "open", api->IntFromLong(dl.open));
+    set_item(d, "highlighted", api->IntFromLong(dl.highlighted));
+    set_item(d, "entries", entries);
+    return d;
+}
+
+// 0.8.6+: blse.hide_discipline_list([on]) -> 1 or 0
+py::Object* m_hide_discipline_list(py::Object*, py::Object* args) {
+    py::Object* arg = nullptr;
+    if (!api->ArgParseTuple(args, "|O:hide_discipline_list", &arg)) return nullptr;
+    if (!arg || arg == api->None) return api->IntFromLong(discipline_list_hidden() ? 1 : 0);
+    if (arg->type != api->IntType) {
+        api->ErrSetString(*api->ExcTypeError, "hide_discipline_list([on]): 1 hides the game's Available Disciplines list, 0 lets go");
+        return nullptr;
+    }
+    bool ok = false;
+    try { ok = GetCurrentThreadId() == main_thread && set_discipline_list_hidden(python_owner, api->IntAsLong(arg) != 0); } catch (...) {}
+    return api->IntFromLong(ok ? 1 : 0);
+}
+
+// 0.8.6+: blse.camera_turn(delta_yaw, delta_pitch) -> 1 or 0
+py::Object* m_camera_turn(py::Object*, py::Object* args) {
+    double yaw = 0.0, pitch = 0.0;
+    if (!api->ArgParseTuple(args, "dd:camera_turn", &yaw, &pitch)) return nullptr;
+    bool ok = false;
+    try { ok = GetCurrentThreadId() == main_thread && camera_turn(static_cast<float>(yaw), static_cast<float>(pitch)); } catch (...) {}
+    return api->IntFromLong(ok ? 1 : 0);
+}
+
 // 0.8: blse.dialog_state() -> dict or None, blse.dialog_pick(index) -> 1 or 0 (dialog_hud.cpp)
 py::Object* m_dialog_state(py::Object*, py::Object* args) {
     if (!api->ArgParseTuple(args, ":dialog_state")) return nullptr;
@@ -954,6 +1036,9 @@ py::MethodDef methods[] = {
     {"hide_game_hud", m_hide_game_hud, py::meth_varargs, "hide_game_hud([on[, parts]]) -> with on: 1 or 0. 1 hides the game's own HUD (health, blood, Disciplines, use icon, subtitles; not BLSE's overlay) until hide_game_hud(0) or the level ends; it comes back when no mod asks any more. With parts (a mask of HUD part flags): only those parts hide, and the inventory, menus, weapon selection and first-person hands keep working (for HUD replacements). Without: 1 if some mod has it hidden."},
     {"weapon_selection", m_weapon_selection, py::meth_varargs, "weapon_selection() -> dict or None. The game's weapon selection list: open (1 while it is up), category (0 Disciplines, 1 melee, 2 ranged, 3 thrown, 4 armor, 7 maintenance), index (the highlighted Discipline row), items (the classnames of the weapons the list shows, categories 1-6) highlighted (the row of items the game has highlighted, -1 none), and the weapon in hand: active (classname), clip, clip_size and reserve (-1 if it uses no ammunition). None without a level or when unavailable. Hide the game's list with hide_game_hud(1, 0x400000)."},
     {"selected_discipline", m_selected_discipline, py::meth_varargs, "selected_discipline() -> (name, level) or None. The Discipline the player has selected (stats.txt name in lower case, '' none) and the level chosen for it. None without a level or when unavailable."},
+    {"discipline_list", m_discipline_list, py::meth_varargs, "discipline_list() -> dict or None. The game's Available Disciplines list (slot1 / category 0): open (1 while up), highlighted (row index, -1 none), entries (list of (name, level, usable, selected, stat_id)). None without a level or when unavailable."},
+    {"hide_discipline_list", m_hide_discipline_list, py::meth_varargs, "hide_discipline_list([on]) -> 1 or 0. 1 hides the game's Available Disciplines list (slot1) while keeping selection working; 0 restores it. Without an argument: 1 if hidden."},
+    {"camera_turn", m_camera_turn, py::meth_varargs, "camera_turn(delta_yaw, delta_pitch) -> 1 or 0. Turns the player's view angles by the given degrees (positive yaw turns left, positive pitch looks down; pitch clamped to [-89, 89])."},
     {"dialog_state", m_dialog_state, py::meth_varargs, "dialog_state() -> dict or None. The game's dialogue box: active (1 during a conversation), npc_text, replies (a list of (text, kind, level): kind 0 plain, 1 Persuasion, 2 Intimidation, 3 Seduction, 4 Dominate, 5 Dementation, 6 another skill check; level the skill level it needs, 0 none), replies_shown, picked_shown with picked, picked_text, picked_kind and picked_level (the reply the player picked, shown while the NPC answers), history_shown, malkavian, serial (changes when any of it does). None without a level or when unavailable. Hide the game's box with hide_game_hud(1, 0x100)."},
     {"dialog_pick", m_dialog_pick, py::meth_varargs, "dialog_pick(index) -> 1 or 0. Picks reply index (0-3) of the game's dialogue box, as keys 1-4 do (while the picked reply is shown: skips the NPC's line). 0 if no conversation runs or unavailable."},
     {"menu_backdrop", m_menu_backdrop, py::meth_varargs, "menu_backdrop(screen, image) -> 1 or 0. Shows an image file (as for hud_sprite, e.g. 'materials/mymod/menu.jpg') instead of the picture of screen 'game_menu' (the main menu and Esc menu: the game's 3D scene and title) or 'loading' (the loading screen's art, tip box and bar). The screen's buttons and the dialogs opened over it still show on top. None or '' removes it."},

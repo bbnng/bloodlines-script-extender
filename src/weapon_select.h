@@ -21,6 +21,7 @@
 // paint is hooked and skips the weapon lists (categories 1-6); the Discipline list and category 7 still draw,
 // and the list keeps working (keys, wheel, choosing).
 #include "blse_api.h"
+#include "message_bus.h"
 #include <cstddef>
 namespace blse {
 
@@ -28,6 +29,8 @@ constexpr int hud_part_weapon_list = 0x400000; // BLSE_HUD_PART_WEAPON_LIST
 
 // Pure, for tests: whether a paint of the list is skipped while hiding is asked for.
 bool weapon_list_paint_skipped(bool hide, int category);
+// Pure, for tests: whether a paint of CHudWeaponSelection is skipped when weapon and/or Discipline lists are hidden.
+bool discipline_list_paint_skipped(bool hide_weapons, bool hide_disciplines, int category);
 // Lower-case copy of a stat name into out (at most capacity - 1 characters). Pure, for tests.
 void lower_stat_name(const char* in, char* out, std::size_t capacity);
 
@@ -39,6 +42,12 @@ void weapon_select_level_shutdown();
 void weapon_select_engine_restart();
 // From game_hud's apply(): the weapon lists are hidden while `hide` (installs the hook the first time).
 void set_weapon_list_hidden(bool hide);
+// Per-owner request to hide the game's Available Disciplines list (slot1 / category 0).
+bool set_discipline_list_hidden(Owner owner, bool hide);
+void discipline_list_remove_owner(Owner owner);
+bool discipline_list_hidden();
+// Main thread, window (or single) process (or world process via split mirror). False if unavailable.
+bool read_discipline_list(BLSE_DisciplineList& out);
 // Main thread, window (or single) process. False if unavailable (no level, unknown client.dll, a fault).
 bool read_weapon_selection(BLSE_WeaponSelection& out);
 // The rounds of a weapon the player carries, in hand or not (-1 each: it uses none). False: not carried,

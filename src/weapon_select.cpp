@@ -15,6 +15,11 @@
 namespace blse {
 
 bool weapon_list_paint_skipped(bool hide, int category) { return hide && category >= 1 && category <= 6; }
+bool discipline_list_paint_skipped(bool hide_weapons, bool hide_disciplines, int category) {
+    if (hide_weapons && category >= 1 && category <= 6) return true;
+    if (hide_disciplines && category == 0) return true;
+    return false;
+}
 
 void lower_stat_name(const char* in, char* out, std::size_t capacity) {
     if (!out || !capacity) return;
@@ -40,6 +45,11 @@ const char* const weapon_info_pattern = "66 8B 81 5E 09 00 00 50 E8 ?? ?? ?? ?? 
 const char* const carried_pattern =
     "8B 81 24 16 00 00 BD ?? ?? ?? ?? 85 C0 75 05 BD ?? ?? ?? ?? 8B 5D 0C 33 C0 85 DB 89 6C 24 24 89 44 24 10 0F 8E ?? ?? ?? ?? "
     "8B 7D 00 8D 14 85 00 00 00 00 8B 04 87 83 F8 FF 74 21 8B 35 ?? ?? ?? ?? 8B C8 81 E1 FF 1F 00 00 C1 E8 0D";
+// GetDiscAtIndex (client.dll 0x100A94D0): sub esp,0Ch; push ebx; push ebp; mov eax, offset dword_105F8E70
+const char* const disc_order_pattern =
+    "83 EC 0C 53 55 B8 ?? ?? ?? ?? 56 57 8B D9 C7 44 24 10 00 00 00 00";
+constexpr int max_disc_slots = 17;
+constexpr std::size_t stat_list_values = 8; // CVStatList_t: +8 pointer to pointer to int[] values
 constexpr std::size_t weapon_position = 0x79C; // m_iInvenPos; 255: being taken away
 constexpr int no_position = 255, max_carried = 4096;
 constexpr std::size_t hud_open = 0x1C;
@@ -71,9 +81,12 @@ void** player_global = nullptr;
 WeaponInfoFn weapon_info = nullptr;
 const unsigned char* carried_list = nullptr; // null: not found, weapon_ammo is unavailable
 void** client_entities = nullptr;
+const int* disc_order_table = nullptr; // client.dll's 17-entry F1..F7 discipline display order
 InlineHook paint_hook;
 HMODULE hooked_in = nullptr;
 bool hide_lists = false;
+std::vector<Owner> disc_hide_owners;
+bool remote_hide_disc = false;
 void* hud_element = nullptr;    // CHudWeaponSelection, seen at its paint
 
 int hex_digit(char c) {
@@ -131,10 +144,14 @@ bool find_client() {
                  "selected_discipline and BLSE_HUD_PART_WEAPON_LIST are unavailable");
         carried_list = nullptr;
         client_entities = nullptr;
+        disc_order_table = nullptr;
         if (const unsigned char* code = find_code(m, carried_pattern)) {
             std::memcpy(&carried_list, code + 16, 4);
             std::memcpy(&client_entities, code + 61, 4);
         } else logf("weapon selection: the list of carried items was not found (another client.dll?): weapon_ammo is unavailable");
+        if (const unsigned char* code = find_code(m, disc_order_pattern)) {
+            std::memcpy(&disc_order_table, code + 6, 4);
+        }
     }
     return paint && weapon_info && player_global;
 }
@@ -149,9 +166,10 @@ void* local_player() {
 
 void __fastcall hook_paint(void* self, void* edx, int arg) {
     hud_element = self;
-    if (hide_lists && level_running()) {
+    const bool hide_disc = !disc_hide_owners.empty() || (split_role() == split_screen && remote_hide_disc);
+    if ((hide_lists || hide_disc) && level_running()) {
         void* player = local_player();
-        if (player && weapon_list_paint_skipped(true, category_of(player))) return;
+        if (player && discipline_list_paint_skipped(hide_lists, hide_disc, category_of(player))) return;
     }
     reinterpret_cast<PaintFn>(paint_hook.original())(self, edx, arg);
 }
@@ -271,6 +289,52 @@ bool read_discipline(void* player, char* name, std::size_t capacity, int& level)
     }
 }
 
+bool read_discipline_list_raw(void* player, BLSE_DisciplineList& out) {
+    __try {
+        auto* p = static_cast<unsigned char*>(player);
+        const int cat = *reinterpret_cast<int*>(p + player_category);
+        const bool is_open = hud_element && *(static_cast<unsigned char*>(hud_element) + hud_open) != 0;
+        out.open = (is_open && cat == 0) ? 1 : 0;
+        out.highlighted = *reinterpret_cast<int*>(p + player_index);
+        out.count = 0;
+
+        const int selected_id = *reinterpret_cast<int*>(p + player_discipline);
+        const int list_count = *reinterpret_cast<int*>(p + player_stat_count);
+        void** lists = *reinterpret_cast<void***>(p + player_stat_lists);
+        unsigned char* disc_list = nullptr;
+        for (int i = 0; lists && i < list_count && i < 64; ++i) {
+            auto* list = static_cast<unsigned char*>(lists[i]);
+            if (list && *reinterpret_cast<int*>(list + stat_list_kind) == stat_kind_disciplines) {
+                disc_list = list;
+                break;
+            }
+        }
+        if (!disc_list) return false;
+        const int* const* vals_ptr = *reinterpret_cast<const int* const**>(disc_list + stat_list_values);
+        const int* vals = vals_ptr ? *vals_ptr : nullptr;
+        if (!vals) return false;
+
+        for (int slot = 0; slot < max_disc_slots && out.count < BLSE_DISCIPLINE_LIST_MAX; ++slot) {
+            const int id = disc_order_table ? disc_order_table[slot] : slot;
+            if (id < 0 || id >= max_disc_slots) continue;
+            const int val = vals[id];
+            if (val < 0 || val >= 15) continue; // 15 = 4-bit sentinel for unowned Discipline on client
+            char stat[64] = {};
+            if (!read_stat_name(disc_list, id, stat) || !stat[0]) continue;
+            BLSE_DisciplineListEntry& e = out.entries[out.count++];
+            lower_stat_name(stat, e.name, sizeof(e.name));
+            e.level = val;
+            e.usable = val > 0 ? 1 : 0;
+            e.selected = (id == selected_id) ? 1 : 0;
+            e.stat_id = id;
+        }
+        if (out.highlighted < 0 || out.highlighted >= out.count) out.highlighted = -1;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 // ================================================================ 0.8: split-link weapon selection bridge
 bool weapon_split_wired = false;
 bool world_weapon_watch_wanted = false;
@@ -281,12 +345,15 @@ BLSE_WeaponSelection mirrored_ws = {};
 bool has_mirrored_disc = false;
 std::string mirrored_disc_name;
 int mirrored_disc_level = 0;
+bool has_mirrored_dl = false;
+BLSE_DisciplineList mirrored_dl = {};
 std::uint64_t last_sent_weapon_hash = 0;
 bool last_sent_weapon_valid = false;
 
 enum : std::uint8_t {
     wep_op_watch = 1,
     wep_op_state = 2,
+    wep_op_hide_disc = 3,
 };
 
 void copy_wstr(const std::string& src, char* dst, std::size_t cap) {
@@ -315,6 +382,11 @@ void on_weapon_link_msg(LinkReader& r) {
             screen_weapon_watch = true;
             last_sent_weapon_valid = false;
             weapon_select_tick();
+        } else if (op == wep_op_hide_disc) {
+            const bool hide = r.u8() != 0;
+            if (!r.at_end()) return;
+            remote_hide_disc = hide;
+            if (hide) install_paint_hook();
         }
     } else if (split_role() == split_world) {
         if (op == wep_op_state) {
@@ -343,12 +415,35 @@ void on_weapon_link_msg(LinkReader& r) {
                 dname = r.str();
                 dlevel = r.i32();
             }
+            bool have_dl = false;
+            BLSE_DisciplineList dl = {};
+            dl.struct_size = sizeof(dl);
+            dl.highlighted = -1;
+            if (!r.at_end()) {
+                have_dl = r.u8() != 0;
+                if (have_dl) {
+                    dl.open = r.u8() ? 1 : 0;
+                    dl.highlighted = r.i32();
+                    const std::uint8_t dc = r.u8();
+                    if (dc > BLSE_DISCIPLINE_LIST_MAX) return;
+                    dl.count = dc;
+                    for (std::uint8_t i = 0; i < dc && r.ok(); ++i) {
+                        copy_wstr(r.str(), dl.entries[i].name, sizeof(dl.entries[i].name));
+                        dl.entries[i].level = r.i32();
+                        dl.entries[i].usable = r.u8() ? 1 : 0;
+                        dl.entries[i].selected = r.u8() ? 1 : 0;
+                        dl.entries[i].stat_id = r.i32();
+                    }
+                }
+            }
             if (!r.at_end()) return;
             has_mirrored_ws = have_ws;
             mirrored_ws = ws;
             has_mirrored_disc = have_disc;
             mirrored_disc_name = std::move(dname);
             mirrored_disc_level = dlevel;
+            has_mirrored_dl = have_dl;
+            mirrored_dl = dl;
         }
     }
 }
@@ -356,25 +451,37 @@ void on_weapon_link_msg(LinkReader& r) {
 void on_weapon_link_up() {
     if (split_role() == split_screen) {
         last_sent_weapon_valid = false;
-    } else if (split_role() == split_world && world_weapon_watch_wanted) {
-        LinkWriter w;
-        w.u8(wep_op_watch);
-        world_weapon_watch_sent = split_bridge_send("weapon", w);
+    } else if (split_role() == split_world) {
+        if (world_weapon_watch_wanted) {
+            LinkWriter w;
+            w.u8(wep_op_watch);
+            world_weapon_watch_sent = split_bridge_send("weapon", w);
+        }
+        if (!disc_hide_owners.empty()) {
+            LinkWriter w;
+            w.u8(wep_op_hide_disc);
+            w.u8(1u);
+            split_bridge_send("weapon", w);
+        }
     }
 }
 
 void on_weapon_link_down() {
     if (split_role() == split_screen) {
         screen_weapon_watch = false;
+        remote_hide_disc = false;
         last_sent_weapon_valid = false;
     } else if (split_role() == split_world) {
         world_weapon_watch_sent = false;
         has_mirrored_ws = false;
         has_mirrored_disc = false;
+        has_mirrored_dl = false;
         mirrored_disc_name.clear();
         mirrored_disc_level = 0;
         std::memset(&mirrored_ws, 0, sizeof(mirrored_ws));
         mirrored_ws.highlighted = -1;
+        std::memset(&mirrored_dl, 0, sizeof(mirrored_dl));
+        mirrored_dl.highlighted = -1;
     }
 }
 }
@@ -393,13 +500,27 @@ void init_weapon_select_split() {
 
 void weapon_select_level_shutdown() {
     last_sent_weapon_valid = false;
+    const bool had_disc_hide = !disc_hide_owners.empty();
+    disc_hide_owners.clear();
+    remote_hide_disc = false;
     if (split_role() == split_world) {
+        if (had_disc_hide && split_linked()) {
+            LinkWriter w;
+            w.u8(wep_op_hide_disc);
+            w.u8(0u);
+            split_bridge_send("weapon", w);
+        }
         has_mirrored_ws = false;
         has_mirrored_disc = false;
+        has_mirrored_dl = false;
         mirrored_disc_name.clear();
         mirrored_disc_level = 0;
         std::memset(&mirrored_ws, 0, sizeof(mirrored_ws));
         mirrored_ws.highlighted = -1;
+        std::memset(&mirrored_dl, 0, sizeof(mirrored_dl));
+        mirrored_dl.highlighted = -1;
+    } else if (had_disc_hide) {
+        logf("weapon selection: the game's Available Disciplines list is shown again");
     }
 }
 
@@ -412,18 +533,24 @@ void weapon_select_engine_restart() {
     weapon_info = nullptr;
     carried_list = nullptr;
     client_entities = nullptr;
+    disc_order_table = nullptr;
     hud_element = nullptr;
     hooked_in = nullptr;
+    disc_hide_owners.clear();
+    remote_hide_disc = false;
     // screen_weapon_watch stays: the world process asks once per link, and the link outlives this restart.
     world_weapon_watch_wanted = false;
     world_weapon_watch_sent = false;
     last_sent_weapon_valid = false;
     has_mirrored_ws = false;
     has_mirrored_disc = false;
+    has_mirrored_dl = false;
     mirrored_disc_name.clear();
     mirrored_disc_level = 0;
     std::memset(&mirrored_ws, 0, sizeof(mirrored_ws));
     mirrored_ws.highlighted = -1;
+    std::memset(&mirrored_dl, 0, sizeof(mirrored_dl));
+    mirrored_dl.highlighted = -1;
 }
 
 void weapon_select_tick() {
@@ -434,6 +561,9 @@ void weapon_select_tick() {
     char dname[64] = {};
     int dlevel = 0;
     const bool have_disc = read_selected_discipline(dname, sizeof(dname), dlevel);
+    BLSE_DisciplineList dl = {};
+    dl.struct_size = sizeof(dl);
+    const bool have_dl = read_discipline_list(dl);
     LinkWriter w;
     w.u8(wep_op_state);
     w.u8(have_ws ? 1u : 0u);
@@ -455,12 +585,92 @@ void weapon_select_tick() {
         w.str(dname);
         w.i32(dlevel);
     }
+    w.u8(have_dl ? 1u : 0u);
+    if (have_dl) {
+        w.u8(dl.open ? 1u : 0u);
+        w.i32(dl.highlighted);
+        const int dc = dl.count < 0 ? 0 : (dl.count > BLSE_DISCIPLINE_LIST_MAX ? BLSE_DISCIPLINE_LIST_MAX : dl.count);
+        w.u8(static_cast<std::uint8_t>(dc));
+        for (int i = 0; i < dc; ++i) {
+            w.str(dl.entries[i].name);
+            w.i32(dl.entries[i].level);
+            w.u8(dl.entries[i].usable ? 1u : 0u);
+            w.u8(dl.entries[i].selected ? 1u : 0u);
+            w.i32(dl.entries[i].stat_id);
+        }
+    }
     const std::uint64_t h = fnv1a_bytes(fnv1a_begin(), w.data().data(), w.data().size());
     if (last_sent_weapon_valid && h == last_sent_weapon_hash) return;
     if (split_bridge_send("weapon", w)) {
         last_sent_weapon_valid = true;
         last_sent_weapon_hash = h;
     }
+}
+
+bool set_discipline_list_hidden(Owner owner, bool hide) {
+    if (hide && !level_running() && !(split_role() == split_world && world_level_running())) return false;
+    const bool was = !disc_hide_owners.empty();
+    auto it = disc_hide_owners.end();
+    for (auto p = disc_hide_owners.begin(); p != disc_hide_owners.end(); ++p) {
+        if (*p == owner) { it = p; break; }
+    }
+    if (hide) {
+        if (split_role() != split_world && !install_paint_hook()) return false;
+        if (it == disc_hide_owners.end()) disc_hide_owners.push_back(owner);
+    } else if (it != disc_hide_owners.end()) {
+        disc_hide_owners.erase(it);
+    }
+    const bool now = !disc_hide_owners.empty();
+    if (split_role() == split_world && now != was && split_linked()) {
+        LinkWriter w;
+        w.u8(wep_op_hide_disc);
+        w.u8(now ? 1u : 0u);
+        split_bridge_send("weapon", w);
+    } else if (split_role() != split_world && now != was) {
+        logf(now ? "weapon selection: the game's Available Disciplines list is hidden (a HUD replacement draws its own)"
+                 : "weapon selection: the game's Available Disciplines list is shown again");
+    }
+    return true;
+}
+
+void discipline_list_remove_owner(Owner owner) {
+    const bool was = !disc_hide_owners.empty();
+    for (auto p = disc_hide_owners.begin(); p != disc_hide_owners.end(); ++p) {
+        if (*p == owner) { disc_hide_owners.erase(p); break; }
+    }
+    const bool now = !disc_hide_owners.empty();
+    if (split_role() == split_world && now != was && split_linked()) {
+        LinkWriter w;
+        w.u8(wep_op_hide_disc);
+        w.u8(0u);
+        split_bridge_send("weapon", w);
+    } else if (split_role() != split_world && was && !now) {
+        logf("weapon selection: the game's Available Disciplines list is shown again");
+    }
+}
+
+bool discipline_list_hidden() {
+    return !disc_hide_owners.empty() || (split_role() == split_screen && remote_hide_disc);
+}
+
+bool read_discipline_list(BLSE_DisciplineList& out) {
+    const uint32_t size = out.struct_size;
+    std::memset(&out, 0, sizeof(out));
+    out.struct_size = size;
+    out.highlighted = -1;
+    if (split_role() == split_world) {
+        if (!split_linked() || !world_level_running()) return false;
+        request_weapon_watch();
+        if (!has_mirrored_dl) return false;
+        out = mirrored_dl;
+        out.struct_size = size;
+        return true;
+    }
+    if (!level_running() || !find_client()) return false;
+    install_paint_hook();
+    void* player = local_player();
+    if (!player) return false;
+    return read_discipline_list_raw(player, out);
 }
 
 void set_weapon_list_hidden(bool hide) {
