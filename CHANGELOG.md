@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.7 (2026-12-28)
 
 - **Progress bar restore after lockpicking/hacking (`BLSE_HUD_PART_PROGRESS`):** unhiding HUD parts (for example on level transition or disabling a HUD mod) no longer re-enables `CProgBar` after the game has already ended it, preventing a black-screen hang in `CProgBar::Paint` on uninitialized stack text.
 
