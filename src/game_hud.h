@@ -76,6 +76,9 @@ int hidehud_while_hidden(int saved);
 bool game_hud_effective_hidden(const HudHides& hides, bool remote_hidden);
 // 0.8: a part mask as asked by a mod, limited to the known parts (0 = none).
 int game_hud_parts_request(long long parts);
+// 0.8.6+: CProgBar (BLSE_HUD_PART_PROGRESS) may only be re-enabled if the server still reports an active
+// state that populates Paint's label buffer; otherwise Paint reads uninitialized stack text and hangs.
+bool game_hud_progress_can_restore(unsigned flags);
 
 // Once per engine start: watches level ends; requests from before are dropped.
 void init_game_hud(MessageBus& bus, DWORD main_thread, void (*log)(const char*));

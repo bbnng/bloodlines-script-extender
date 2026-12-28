@@ -54,6 +54,11 @@ int HudHides::parts() const {
 int hidehud_while_hidden(int saved) { return (saved < 0 ? 0 : saved) | 4; }
 bool game_hud_effective_hidden(const HudHides& hides, bool remote_hidden) { return hides.active() || remote_hidden; }
 int game_hud_parts_request(long long parts) { return parts <= 0 ? 0 : static_cast<int>(parts & hud_parts_known); }
+bool game_hud_progress_can_restore(unsigned flags) {
+    constexpr unsigned active_bit = 0x01u;
+    constexpr unsigned text_states = 0x04u | 0x20u | 0x80u; // lockpick, explosive, zombie
+    return (flags & active_bit) != 0 && (flags & text_states) != 0;
+}
 
 namespace {
 HudHides requests;
@@ -569,8 +574,25 @@ void walk(bool hide, int hide_mask) {
                     if (!remembered(panels_hidden, panels_hidden_count, panel) && panels_hidden_count < max_remembered) panels_hidden[panels_hidden_count++] = panel;
                 }
             } else {
-                if (panel && remembered(panels_hidden, panels_hidden_count, panel)) reinterpret_cast<PanelSetVisibleFn>(panel_vtable[slot_set_visible])(panel, nullptr, 1);
-                if (remembered(parts_off, parts_off_count, part)) reinterpret_cast<PartEnableFn>(vtable[5])(part, nullptr, 1);
+                const bool is_progress = (reinterpret_cast<PartFlagsFn>(vtable[4])(part, nullptr) & BLSE_HUD_PART_PROGRESS) != 0;
+                bool allow_restore = true;
+                if (is_progress) {
+                    auto* pb = reinterpret_cast<unsigned char*>(panel);
+                    allow_restore = pb != nullptr && game_hud_progress_can_restore(pb[0x1B4]);
+                    if (!allow_restore && pb) {
+                        // The game ended CProgBar while BLSE had it hidden: do not re-enable or unhide it,
+                        // or CProgBar::Paint runs with an uninitialized stack label buffer and can hang on level change.
+                        pb[0x17C] = 0;
+                        pb[0x17D] = 0;
+                        pb[0x17E] = 0;
+                        float zero = 0.0f;
+                        std::memcpy(pb + 0x178, &zero, sizeof(zero));
+                    }
+                }
+                if (allow_restore) {
+                    if (panel && remembered(panels_hidden, panels_hidden_count, panel)) reinterpret_cast<PanelSetVisibleFn>(panel_vtable[slot_set_visible])(panel, nullptr, 1);
+                    if (remembered(parts_off, parts_off_count, part)) reinterpret_cast<PartEnableFn>(vtable[5])(part, nullptr, 1);
+                }
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {

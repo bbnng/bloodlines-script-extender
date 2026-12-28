@@ -5739,6 +5739,12 @@ static void test_input() {
                   game_hud_parts_request(0x8000000) == 0x8000000 && game_hud_parts_request(0x10000000) == 0x10000000 &&
                   game_hud_parts_request(0x20000000) == 0x20000000 && game_hud_parts_request(0x40000000) == 0x40000000 &&
                   game_hud_parts_request(0x202F) == 0x202F && game_hud_parts_request(0x80000001LL) == 0x1);
+            // CProgBar restore guard: never re-enable/unhide an ended or textless progress bar.
+            CHECK(game_hud_progress_can_restore(0x01u | 0x04u) && game_hud_progress_can_restore(0x01u | 0x20u) &&
+                  game_hud_progress_can_restore(0x01u | 0x80u));
+            CHECK(!game_hud_progress_can_restore(0x00u) && !game_hud_progress_can_restore(0x01u) &&
+                  !game_hud_progress_can_restore(0x04u) && !game_hud_progress_can_restore(0x04u | 0x08u) &&
+                  !game_hud_progress_can_restore(0x20u | 0x40u));
         }
         // 0.8: the weapon selection list is a part too (not a CHudManager one); only weapon lists hide.
         {

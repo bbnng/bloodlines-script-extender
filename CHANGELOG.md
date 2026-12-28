@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Progress bar restore after lockpicking/hacking (`BLSE_HUD_PART_PROGRESS`):** unhiding HUD parts (for example on level transition or disabling a HUD mod) no longer re-enables `CProgBar` after the game has already ended it, preventing a black-screen hang in `CProgBar::Paint` on uninitialized stack text.
+
 ## 0.8.6 (2026-12-28)
 
 - **Available Disciplines list (`slot1`):** plugins (`discipline_list`, `hide_discipline_list`) and Python (`blse.discipline_list()`, `blse.hide_discipline_list(on)`) can read and hide the game's Available Disciplines list (`category 0` of `CHudWeaponSelection`) in the game's exact `F1`–`F7` order, in one process and in split mode.
